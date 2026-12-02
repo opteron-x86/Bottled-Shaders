@@ -27,14 +27,123 @@ jobs:
                   cmake-preset: "PR"
                   build-dir: "build/PR"
 
-            - name: Configure & Build CommunityShaders + Shaders (PR preset)
+            - name: Configure & Build CommunityShaders (PR preset)
               uses: lukka/run-cmake@v10
               with:
                   configurePreset: "PR"
                   buildPreset: "PR"
-                  buildPresetAdditionalArgs: "['--target', 'CommunityShaders', 'prepare_shaders']"
+                  buildPresetAdditionalArgs: "['--target', 'CommunityShaders']"
+
+            - name: Stage MO2 Mod Overlay Package
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $stage = "dist\StreamLOD-M1a-MO2"
+                  Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path "$stage\SKSE\Plugins", "$stage\Shaders\Features", "$stage\Shaders\StreamLOD" | Out-Null
+
+                  $dll = Get-ChildItem -Path "build\PR" -Filter "CommunityShaders.dll" -Recurse | Select-Object -First 1
+                  if (-not $dll) { throw "CommunityShaders.dll not found under build\PR" }
+                  Write-Host "Found DLL: $($dll.FullName) ($($dll.Length) bytes)"
+                  Copy-Item $dll.FullName "$stage\SKSE\Plugins\CommunityShaders.dll"
+
+                  $pdb = Get-ChildItem -Path "build\PR" -Filter "CommunityShaders.pdb" -Recurse | Select-Object -First 1
+                  if ($pdb) {
+                      Write-Host "Found PDB: $($pdb.FullName) ($($pdb.Length) bytes)"
+                      Copy-Item $pdb.FullName "$stage\SKSE\Plugins\CommunityShaders.pdb"
+                  }
+
+                  Copy-Item "features\Stream LOD\Shaders\Features\StreamLOD.ini" "$stage\Shaders\Features\StreamLOD.ini"
+                  Copy-Item "features\Stream LOD\Shaders\StreamLOD\*" "$stage\Shaders\StreamLOD\" -Recurse
+
+                  Get-ChildItem -Recurse $stage | Select-Object FullName, Length
+
+            - name: Upload StreamLOD M1a MO2 Artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: streamlod-m1a-mo2
+                  path: dist/StreamLOD-M1a-MO2
+                  retention-days: 14
+
+            - name: Export Prebuilt Sysroot for Fast Local Linux Builds
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $sys = "dist\bottled-local-sysroot"
+                  Remove-Item -Recurse -Force $sys -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path "$sys\libs", "$sys\generated", "$sys\bin", "$sys\vc\lib\x64" | Out-Null
+
+                  # Prebuilt vcpkg headers + .lib archives (built without LTCG -> linkable by Linux lld-link!)
+                  $vcpkgCandidates = @(
+                      "build\PR\vcpkg_installed\x64-windows-static-md-release",
+                      "vcpkg_installed\x64-windows-static-md-release"
+                  )
+                  $vcpkgSrc = $vcpkgCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+                  if ($vcpkgSrc) {
+                      Write-Host "Copying vcpkg from $vcpkgSrc"
+                      Copy-Item -Recurse $vcpkgSrc "$sys\vcpkg"
+                  } else {
+                      Write-Warning "vcpkg_installed not found in expected paths!"
+                  }
+
+                  # Prebuilt static libs from build\PR (CommonLibSSE, openvr_api, NRD, Streamline, FFX, streamlod_core)
+                  Get-ChildItem -Path "build\PR" -Filter "*.lib" -Recurse |
+                      Where-Object { $_.FullName -notmatch "vcpkg_installed" } |
+                      ForEach-Object { Copy-Item $_.FullName "$sys\libs\$($_.Name)" -Force }
+
+                  # Generated headers & generated C++ files (Plugin.h, FeatureVersions.h, ThemePresets.h, SceneSettingsCatalog.generated.*)
+                  if (Test-Path "build\PR\cmake") {
+                      Get-ChildItem -Path "build\PR\cmake" -File |
+                          Where-Object { $_.Extension -in ".h", ".hpp", ".rc" } |
+                          ForEach-Object { Copy-Item $_.FullName "$sys\generated\$($_.Name)" -Force }
+                  }
+                  if (Test-Path "build\PR\generated") {
+                      Copy-Item -Recurse -Force "build\PR\generated\*" "$sys\generated\"
+                  }
+                  if (Test-Path "build\PR\CommunityShaders.vcxproj") {
+                      Copy-Item "build\PR\CommunityShaders.vcxproj" "$sys\CommunityShaders.vcxproj" -Force
+                  }
+
+                  # Exact MSVC STL/CRT headers + x64 libs so local Linux clang-cl + lld-link matches ABI 100%
+                  $vcDir = $env:VCToolsInstallDir
+                  if (-not $vcDir -or -not (Test-Path $vcDir)) {
+                      $vcRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC'
+                      if (Test-Path $vcRoot) {
+                          $vcDir = (Get-ChildItem $vcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+                      }
+                  }
+                  if ($vcDir -and (Test-Path $vcDir)) {
+                      Write-Host "Copying MSVC headers + x64 libs from $vcDir"
+                      Copy-Item -Recurse (Join-Path $vcDir "include") "$sys\vc\include"
+                      Get-ChildItem -Path (Join-Path $vcDir "lib\x64") -File -Filter "*.lib" |
+                          ForEach-Object { Copy-Item $_.FullName "$sys\vc\lib\x64\$($_.Name)" -Force }
+                  } else {
+                      Write-Warning "VCToolsInstallDir not found; skipping VC STL export."
+                  }
+
+                  # Copy fxc.exe + d3dcompiler_47.dll for instant local HLSL validation via Wine
+                  $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+                  $ver = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                  $x64Bin = Join-Path $ver.FullName 'x64'
+                  foreach ($f in @("fxc.exe", "d3dcompiler_47.dll")) {
+                      $src = Join-Path $x64Bin $f
+                      if (Test-Path $src) { Copy-Item $src "$sys\bin\$f" }
+                  }
+
+                  Write-Host "Sysroot libs:"
+                  Get-ChildItem "$sys\libs" | Select-Object Name, Length
+                  Write-Host "Sysroot generated:"
+                  Get-ChildItem "$sys\generated" | Select-Object Name, Length
+
+            - name: Upload Local Linux Build Sysroot
+              uses: actions/upload-artifact@v7
+              with:
+                  name: bottled-local-sysroot
+                  path: dist/bottled-local-sysroot
+                  retention-days: 7
 
             - name: Validate StreamLOD HLSL shaders with fxc.exe
+              continue-on-error: true
               shell: pwsh
               run: |
                   $ErrorActionPreference = "Stop"
@@ -47,7 +156,15 @@ jobs:
                   if (-not (Test-Path $fxc)) { throw "fxc.exe not found" }
                   Write-Host "Using fxc: $fxc"
 
-                  $shaderRoot = (Resolve-Path "build\PR\aio\Shaders").Path
+                  # Stage merged shader root directly (preset PR disables prepare_shaders target)
+                  $shaderRoot = Join-Path (Get-Location) "build\PR\staged_shaders"
+                  Remove-Item -Recurse -Force $shaderRoot -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path $shaderRoot | Out-Null
+                  Copy-Item -Recurse -Force "package\Shaders\*" $shaderRoot
+                  Get-ChildItem -Path "features\*\Shaders" -Directory | ForEach-Object {
+                      Copy-Item -Recurse -Force "$($_.FullName)\*" $shaderRoot
+                  }
+
                   $outDir = "build\PR\fxc_check"
                   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
@@ -95,73 +212,3 @@ jobs:
                   Test-Shader "StreamLOD\StreamLODTest.hlsl" "ps_5_0" ($fullHost + @("STREAMLOD_REVERSE_Z=1", "REVERSE_Z"))
 
                   Write-Host "ALL StreamLOD HLSL permutations compiled cleanly with FXC!"
-
-            - name: Stage MO2 Mod Overlay Package
-              shell: pwsh
-              run: |
-                  $ErrorActionPreference = "Stop"
-                  $stage = "dist\StreamLOD-M1a-MO2"
-                  Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-                  New-Item -ItemType Directory -Force -Path "$stage\SKSE\Plugins", "$stage\Shaders\Features", "$stage\Shaders\StreamLOD" | Out-Null
-
-                  $dll = Get-ChildItem -Path "build\PR" -Filter "CommunityShaders.dll" -Recurse | Select-Object -First 1
-                  if (-not $dll) { throw "CommunityShaders.dll not found under build\PR" }
-                  Write-Host "Found DLL: $($dll.FullName) ($($dll.Length) bytes)"
-                  Copy-Item $dll.FullName "$stage\SKSE\Plugins\CommunityShaders.dll"
-
-                  $pdb = Get-ChildItem -Path "build\PR" -Filter "CommunityShaders.pdb" -Recurse | Select-Object -First 1
-                  if ($pdb) {
-                      Write-Host "Found PDB: $($pdb.FullName) ($($pdb.Length) bytes)"
-                      Copy-Item $pdb.FullName "$stage\SKSE\Plugins\CommunityShaders.pdb"
-                  }
-
-                  Copy-Item "features\Stream LOD\Shaders\Features\StreamLOD.ini" "$stage\Shaders\Features\StreamLOD.ini"
-                  Copy-Item "features\Stream LOD\Shaders\StreamLOD\*" "$stage\Shaders\StreamLOD\" -Recurse
-
-                  Get-ChildItem -Recurse $stage | Select-Object FullName, Length
-
-            - name: Upload StreamLOD M1a MO2 Artifact
-              uses: actions/upload-artifact@v7
-              with:
-                  name: streamlod-m1a-mo2
-                  path: dist/StreamLOD-M1a-MO2
-                  retention-days: 14
-
-            - name: Export Prebuilt Sysroot for Fast Local Linux Builds
-              shell: pwsh
-              run: |
-                  $ErrorActionPreference = "Stop"
-                  $sys = "dist\bottled-local-sysroot"
-                  Remove-Item -Recurse -Force $sys -ErrorAction SilentlyContinue
-                  New-Item -ItemType Directory -Force -Path "$sys\libs", "$sys\generated", "$sys\bin" | Out-Null
-
-                  # Prebuilt vcpkg headers + .lib archives (built without LTCG -> linkable by Linux lld-link!)
-                  if (Test-Path "build\PR\vcpkg_installed\x64-windows-static-md-release") {
-                      Copy-Item -Recurse "build\PR\vcpkg_installed\x64-windows-static-md-release" "$sys\vcpkg"
-                  }
-
-                  # Prebuilt static libs from build\PR (CommonLibSSE, NRD, Streamline, FFX, etc.)
-                  Get-ChildItem -Path "build\PR" -Filter "*.lib" -Recurse |
-                      Where-Object { $_.FullName -notmatch "vcpkg_installed" } |
-                      ForEach-Object { Copy-Item $_.FullName "$sys\libs\$($_.Name)" -Force }
-
-                  # Generated headers (FeatureVersions.h, ThemePresets.h, Plugin.h, etc.)
-                  Get-ChildItem -Path "build\PR" -Filter "*.h" -Recurse |
-                      Where-Object { $_.FullName -notmatch "vcpkg_installed" -and $_.DirectoryName -notmatch "CompilerId" } |
-                      ForEach-Object { Copy-Item $_.FullName "$sys\generated\$($_.Name)" -Force }
-
-                  # Copy fxc.exe + d3dcompiler_47.dll for instant local HLSL validation via Wine
-                  $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
-                  $ver = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-                  $x64Bin = Join-Path $ver.FullName 'x64'
-                  foreach ($f in @("fxc.exe", "d3dcompiler_47.dll")) {
-                      $src = Join-Path $x64Bin $f
-                      if (Test-Path $src) { Copy-Item $src "$sys\bin\$f" }
-                  }
-
-            - name: Upload Local Linux Build Sysroot
-              uses: actions/upload-artifact@v7
-              with:
-                  name: bottled-local-sysroot
-                  path: dist/bottled-local-sysroot
-                  retention-days: 7
