@@ -1,0 +1,128 @@
+name: "Fast Local Sysroot (vcpkg + NRD + FFX + FXC)"
+
+on:
+    push:
+        branches:
+            - "fast-sysroot"
+    workflow_dispatch:
+
+jobs:
+    sysroot:
+        name: Build Fast Prebuilt Sysroot (VS2022, ~10 min)
+        runs-on: windows-2025
+        permissions:
+            contents: read
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v6
+              with:
+                  submodules: recursive
+                  persist-credentials: false
+
+            - name: Enable Git Long Paths
+              run: git config --system core.longpaths true
+              shell: bash
+
+            - name: Install CMake 4.x
+              uses: lukka/get-cmake@v4.3.3
+              with:
+                  cmakeVersion: "~4.2.0"
+                  useCloudCache: false
+
+            - name: Setup Preinstalled VS 2022 MSVC
+              uses: TheMrMilchmann/setup-msvc-dev@v4.0.0
+              with:
+                  arch: x64
+
+            - name: Setup vcpkg
+              uses: lukka/run-vcpkg@v11.6
+              with:
+                  vcpkgJsonGlob: vcpkg.json
+
+            - name: Configure + Build ONLY NRD & FidelityFX-SDK (skip CommonLibSSE & CommunityShaders)
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  cmake --preset ALL-VS2022 `
+                      -DDEVBENCH_BRIDGE=OFF `
+                      -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF `
+                      -DZIP_TO_DIST=OFF `
+                      -DAIO_ZIP_TO_DIST=OFF
+                  if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+                  cmake --build build/ALL-VS2022 --config Release --target NRD ffx_backend_dx11_x64 ffx_fsr3_x64 ffx_fsr3upscaler_x64 ffx_frameinterpolation_x64 ffx_opticalflow_x64 -- /m
+                  if ($LASTEXITCODE -ne 0) { throw "CMake build of NRD/FFX failed" }
+
+                  # Generate SceneSettingsCatalog.generated.{h,cpp} and FeatureSceneSettingsAdapters.generated.cpp (~0.5s)
+                  New-Item -ItemType Directory -Force -Path "build\ALL-VS2022\generated" | Out-Null
+                  python cmake\generate_scene_settings_catalog.py `
+                      --source-dir . `
+                      --out-dir build\ALL-VS2022\generated `
+                      --min-entries 645 --min-controllable 538 --min-controllable-features 34 `
+                      --feature-floors cmake\scene_settings_catalog_floors.json `
+                      --stamp build\ALL-VS2022\generated\SceneSettingsCatalog.stamp
+                  if ($LASTEXITCODE -ne 0) { throw "SceneSettingsCatalog generation failed" }
+
+            - name: Export Fast Local Sysroot
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $bdir = "build\ALL-VS2022"
+                  $sys = "dist\bottled-local-sysroot"
+                  Remove-Item -Recurse -Force $sys -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path "$sys\libs", "$sys\generated", "$sys\bin", "$sys\vc\lib\x64" | Out-Null
+
+                  $vcpkgCandidates = @(
+                      "$bdir\vcpkg_installed\x64-windows-static-md-release",
+                      "vcpkg_installed\x64-windows-static-md-release"
+                  )
+                  $vcpkgSrc = $vcpkgCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+                  if (-not $vcpkgSrc) { throw "vcpkg_installed not found!" }
+                  Write-Host "Copying vcpkg from $vcpkgSrc"
+                  Copy-Item -Recurse $vcpkgSrc "$sys\vcpkg"
+
+                  Get-ChildItem -Path $bdir -Filter "*.lib" -Recurse |
+                      Where-Object { $_.FullName -notmatch "vcpkg_installed" } |
+                      ForEach-Object { Copy-Item $_.FullName "$sys\libs\$($_.Name)" -Force }
+
+                  if (Test-Path "$bdir\cmake") {
+                      Get-ChildItem -Path "$bdir\cmake" -File |
+                          Where-Object { $_.Extension -in ".h", ".hpp", ".rc" } |
+                          ForEach-Object { Copy-Item $_.FullName "$sys\generated\$($_.Name)" -Force }
+                  }
+                  if (Test-Path "$bdir\generated") {
+                      Copy-Item -Recurse -Force "$bdir\generated\*" "$sys\generated\"
+                  }
+                  if (Test-Path "$bdir\CommunityShaders.vcxproj") {
+                      Copy-Item "$bdir\CommunityShaders.vcxproj" "$sys\CommunityShaders.vcxproj" -Force
+                  }
+
+                  # Exact MSVC headers + x64 libs matching vcpkg/NRD/FFX
+                  $vcDir = $env:VCToolsInstallDir
+                  if ($vcDir -and (Test-Path $vcDir)) {
+                      Write-Host "Copying MSVC headers + x64 libs from $vcDir"
+                      Copy-Item -Recurse (Join-Path $vcDir "include") "$sys\vc\include"
+                      Get-ChildItem -Path (Join-Path $vcDir "lib\x64") -File -Filter "*.lib" |
+                          ForEach-Object { Copy-Item $_.FullName "$sys\vc\lib\x64\$($_.Name)" -Force }
+                  }
+
+                  # Copy fxc.exe + d3dcompiler_47.dll for instant local HLSL validation via Wine
+                  $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+                  $ver = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                  $x64Bin = Join-Path $ver.FullName 'x64'
+                  foreach ($f in @("fxc.exe", "d3dcompiler_47.dll")) {
+                      $src = Join-Path $x64Bin $f
+                      if (Test-Path $src) { Copy-Item $src "$sys\bin\$f" }
+                  }
+
+                  Write-Host "Sysroot libs:"
+                  Get-ChildItem "$sys\libs" | Select-Object Name, Length
+                  Write-Host "Sysroot generated:"
+                  Get-ChildItem "$sys\generated" | Select-Object Name, Length
+
+            - name: Upload Fast Local Sysroot
+              uses: actions/upload-artifact@v7
+              with:
+                  name: bottled-fast-sysroot
+                  path: dist/bottled-local-sysroot
+                  retention-days: 7
