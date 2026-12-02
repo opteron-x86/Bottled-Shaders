@@ -126,3 +126,42 @@ jobs:
                   name: streamlod-m1a-mo2
                   path: dist/StreamLOD-M1a-MO2
                   retention-days: 14
+
+            - name: Export Prebuilt Sysroot for Fast Local Linux Builds
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $sys = "dist\bottled-local-sysroot"
+                  Remove-Item -Recurse -Force $sys -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path "$sys\libs", "$sys\generated", "$sys\bin" | Out-Null
+
+                  # Prebuilt vcpkg headers + .lib archives (built without LTCG -> linkable by Linux lld-link!)
+                  if (Test-Path "build\PR\vcpkg_installed\x64-windows-static-md-release") {
+                      Copy-Item -Recurse "build\PR\vcpkg_installed\x64-windows-static-md-release" "$sys\vcpkg"
+                  }
+
+                  # Prebuilt static libs from build\PR (CommonLibSSE, NRD, Streamline, FFX, etc.)
+                  Get-ChildItem -Path "build\PR" -Filter "*.lib" -Recurse |
+                      Where-Object { $_.FullName -notmatch "vcpkg_installed" } |
+                      ForEach-Object { Copy-Item $_.FullName "$sys\libs\$($_.Name)" -Force }
+
+                  # Generated headers (FeatureVersions.h, ThemePresets.h, Plugin.h, etc.)
+                  Get-ChildItem -Path "build\PR" -Filter "*.h" -Recurse |
+                      Where-Object { $_.FullName -notmatch "vcpkg_installed" -and $_.DirectoryName -notmatch "CompilerId" } |
+                      ForEach-Object { Copy-Item $_.FullName "$sys\generated\$($_.Name)" -Force }
+
+                  # Copy fxc.exe + d3dcompiler_47.dll for instant local HLSL validation via Wine
+                  $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+                  $ver = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                  $x64Bin = Join-Path $ver.FullName 'x64'
+                  foreach ($f in @("fxc.exe", "d3dcompiler_47.dll")) {
+                      $src = Join-Path $x64Bin $f
+                      if (Test-Path $src) { Copy-Item $src "$sys\bin\$f" }
+                  }
+
+            - name: Upload Local Linux Build Sysroot
+              uses: actions/upload-artifact@v7
+              with:
+                  name: bottled-local-sysroot
+                  path: dist/bottled-local-sysroot
+                  retention-days: 7

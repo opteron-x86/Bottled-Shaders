@@ -998,7 +998,7 @@ void StreamLOD::RenderTreeImpostorsPass(
 
 		if (deferredPass) {
 			streamlod::host::BindDeferredGBufferTargets(ctx);
-			const float2 renderSize = Util::ConvertToDynamic({ screenW, screenH });
+			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
 			D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
 			ctx->RSSetViewports(1, &vp);
 		}
@@ -1066,7 +1066,7 @@ void StreamLOD::RenderTreeImpostorsPass(
 			RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET,
 			RE::BSGraphics::ShaderFlags::DIRTY_ALPHA_BLEND,
 			RE::BSGraphics::ShaderFlags::DIRTY_DEPTH_MODE,
-			RE::BSGraphics::ShaderFlags::DIRTY_RASTER_STATE,
+			RE::BSGraphics::ShaderFlags::DIRTY_RASTER_CULL_MODE,
 			RE::BSGraphics::ShaderFlags::DIRTY_VERTEX_DESC,
 			RE::BSGraphics::ShaderFlags::DIRTY_PRIMITIVE_TOPO);
 	}
@@ -1158,7 +1158,7 @@ void StreamLOD::RenderTestScenePass(
 
 		if (deferredPass) {
 			streamlod::host::BindDeferredGBufferTargets(ctx);
-			const float2 renderSize = Util::ConvertToDynamic({ screenW, screenH });
+			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
 			D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
 			ctx->RSSetViewports(1, &vp);
 		}
@@ -1216,7 +1216,7 @@ void StreamLOD::RenderTestScenePass(
 			RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET,
 			RE::BSGraphics::ShaderFlags::DIRTY_ALPHA_BLEND,
 			RE::BSGraphics::ShaderFlags::DIRTY_DEPTH_MODE,
-			RE::BSGraphics::ShaderFlags::DIRTY_RASTER_STATE,
+			RE::BSGraphics::ShaderFlags::DIRTY_RASTER_CULL_MODE,
 			RE::BSGraphics::ShaderFlags::DIRTY_VERTEX_DESC,
 			RE::BSGraphics::ShaderFlags::DIRTY_PRIMITIVE_TOPO);
 	}
