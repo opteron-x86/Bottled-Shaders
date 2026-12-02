@@ -1,0 +1,159 @@
+#ifndef __STREAMLOD_COMMON_HLSLI__
+#define __STREAMLOD_COMMON_HLSLI__
+
+static const float STREAMLOD_CELL_SIZE = 4096.0f;
+static const float STREAMLOD_INV_CELL_SIZE = 1.0f / 4096.0f;
+
+static const uint STREAMLOD_INST_ACTIVE = 1u << 0;
+static const uint STREAMLOD_INST_HAS_ENABLE_PARENT = 1u << 1;
+static const uint STREAMLOD_INST_IS_TREE_IMPOSTOR = 1u << 2;
+static const uint STREAMLOD_INST_IS_STATIC_MESH = 1u << 3;
+static const uint STREAMLOD_INST_IS_DEBUG_MARKER = 1u << 4;
+
+static const uint STREAMLOD_META_READY = 1u << 0;
+static const uint STREAMLOD_META_TRUE_PBR = 1u << 1;
+
+// Byte-for-byte match with `streamlod::GpuInstanceData` (48 bytes, 16-byte aligned).
+struct GpuInstanceData
+{
+	float4 posAndScale;     // xyz = absolute world pos, w = uniform scale
+	float4 rotRadiusIdxFlg; // x = rotZ (rad), y = unscaled boundRadius, z = asfloat(modelIndex), w = asfloat(flags)
+	float4 colorAndFade;    // rgb = tint, w = fadeParam
+};
+
+// Byte-for-byte match with `streamlod::adapter::GpuImpostorModelMeta` (32 bytes, 16-byte aligned).
+struct GpuImpostorModelMeta
+{
+	float4 boundCenterAndRadius; // xyz = local framing sphere center, w = local framing sphere radius
+	uint sliceIndex;
+	uint gridDim;
+	float readyTime;
+	uint flags; // bit 0 = ready, bit 1 = truePbr
+};
+
+// Byte-for-byte match with `streamlod::TestMeshVertex` (48 bytes).
+struct TestMeshVertex
+{
+	float3 position;
+	float3 normal;
+	float2 uv;
+	float4 color;
+};
+
+int2 StreamLODWorldToCell(float2 worldXY)
+{
+	return int2(floor(worldXY * STREAMLOD_INV_CELL_SIZE));
+}
+
+// Mirrors `streamlod::ActiveCellGrid::IsCellAttached` bit-for-bit using uint2(maskLo, maskHi).
+bool StreamLODIsCellAttached(
+	int2 cellCoord,
+	int2 gridOrigin,
+	uint gridLength,
+	uint2 maskLoHi)
+{
+	int2 local = cellCoord - gridOrigin;
+	if (local.x < 0 || local.y < 0 ||
+		(uint)local.x >= gridLength || (uint)local.y >= gridLength) {
+		return false;
+	}
+
+	uint bitIndex = (uint)local.y * gridLength + (uint)local.x;
+	if (bitIndex >= 64u) {
+		return false;
+	}
+
+	uint word = (bitIndex < 32u) ? maskLoHi.x : maskLoHi.y;
+	uint bit = 1u << (bitIndex & 31u);
+	return (word & bit) != 0u;
+}
+
+bool StreamLODIsBitSet(StructuredBuffer<uint> bitset, uint bitIndex)
+{
+	uint word = bitset[bitIndex >> 5u];
+	return (word & (1u << (bitIndex & 31u))) != 0u;
+}
+
+float3 StreamLODRotateZ(float3 v, float radians)
+{
+	float s, c;
+	sincos(radians, s, c);
+	return float3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+}
+
+// ============================================================================
+// Hemi-Octahedral Math (1:1 mirror of `core/src/OctahedralMath.cpp`)
+// ============================================================================
+
+float2 StreamLODEncodeHemiOctahedral(float3 dir)
+{
+	float3 d = normalize(dir);
+	if (d.z < 0.0f) {
+		d.z = 0.0f;
+		float lxy = length(d.xy);
+		d.xy = (lxy > 1e-6f) ? (d.xy / lxy) : float2(1.0f, 0.0f);
+	}
+	float l1 = abs(d.x) + abs(d.y) + d.z;
+	float2 p = d.xy / max(l1, 1e-6f);
+	float2 oct = float2(p.x + p.y, p.x - p.y);
+	return saturate(oct * 0.5f + 0.5f);
+}
+
+float3 StreamLODDecodeHemiOctahedral(float2 uv)
+{
+	float2 oct = saturate(uv) * 2.0f - 1.0f;
+	float px = 0.5f * (oct.x + oct.y);
+	float py = 0.5f * (oct.x - oct.y);
+	float pz = max(0.0f, 1.0f - abs(px) - abs(py));
+	return normalize(float3(px, py, pz));
+}
+
+float3 StreamLODHemiOctahedralGridDir(uint cellX, uint cellY, uint gridDim)
+{
+	float denom = max((float)(gridDim - 1u), 1.0f);
+	float2 uv = float2((float)cellX, (float)cellY) / denom;
+	return StreamLODDecodeHemiOctahedral(uv);
+}
+
+void StreamLODBuildImpostorBasis(float3 viewDir, out float3 outRight, out float3 outUp)
+{
+	float3 fwd = normalize(viewDir);
+	float3 refUp = (abs(fwd.z) < 0.999f) ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+	outRight = normalize(cross(refUp, fwd));
+	outUp = normalize(cross(fwd, outRight));
+}
+
+void StreamLODSampleHemiOctahedralGrid(
+	float3 viewDir,
+	uint gridDim,
+	out uint3 outCellX,
+	out uint3 outCellY,
+	out float3 outWeights)
+{
+	if (gridDim <= 1u) {
+		outCellX = uint3(0u, 0u, 0u);
+		outCellY = uint3(0u, 0u, 0u);
+		outWeights = float3(1.0f, 0.0f, 0.0f);
+		return;
+	}
+
+	float2 uv = StreamLODEncodeHemiOctahedral(viewDir);
+	float maxCoord = (float)(gridDim - 1u);
+	float2 g = clamp(uv * maxCoord, 0.0f, maxCoord);
+	uint ix = min((uint)floor(g.x), gridDim - 2u);
+	uint iy = min((uint)floor(g.y), gridDim - 2u);
+	float fx = saturate(g.x - (float)ix);
+	float fy = saturate(g.y - (float)iy);
+
+	if (fx >= fy) {
+		outCellX = uint3(ix, ix + 1u, ix + 1u);
+		outCellY = uint3(iy, iy, iy + 1u);
+		outWeights = float3(1.0f - fx, fx - fy, fy);
+	} else {
+		outCellX = uint3(ix, ix, ix + 1u);
+		outCellY = uint3(iy, iy + 1u, iy + 1u);
+		outWeights = float3(1.0f - fy, fy - fx, fx);
+	}
+}
+
+#endif // __STREAMLOD_COMMON_HLSLI__

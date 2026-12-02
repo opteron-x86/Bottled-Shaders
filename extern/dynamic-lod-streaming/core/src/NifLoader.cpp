@@ -1,0 +1,1099 @@
+#include "streamlod/NifLoader.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
+
+#include "streamlod/BsaArchive.h"
+
+namespace streamlod
+{
+namespace
+{
+constexpr std::uint32_t kNifVersion20207 = 0x14020007u;
+constexpr std::uint32_t kNifUserVersion = 12u;
+constexpr std::uint32_t kNifBsVersionSse = 100u;
+constexpr std::uint32_t kNifBsVersionLe = 83u;
+
+// BSLightingShaderProperty flags
+constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u;
+constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;
+constexpr std::uint32_t kSf2VertexColors = 0x00000020u;
+constexpr std::uint32_t kSf2TreeAnim = 0x20000000u;
+
+// NiAlphaProperty flags
+constexpr std::uint16_t kAlphaBlendMask = 0x0001u;
+constexpr std::uint16_t kAlphaTestMask = 0x0200u;
+
+[[nodiscard]] bool EndsWith(std::string_view s, std::string_view suffix) noexcept
+{
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+[[nodiscard]] bool IsNormalMarker(std::string_view raw) noexcept
+{
+    std::string_view s = raw;
+    const std::size_t slash = s.find_last_of("/\\");
+    if (slash != std::string_view::npos)
+    {
+        s = s.substr(slash + 1u);
+    }
+    return s.size() == 4u && s[0] == '\b' && s[1] == 'N' && s[2] == 'O' && s[3] == 'R';
+}
+
+// IEEE 754 binary16 (half float) -> binary32 float decoder (handles subnormals, inf, NaN cleanly).
+[[nodiscard]] float HalfToFloat(std::uint16_t h) noexcept
+{
+    const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000u) << 16u;
+    const std::uint32_t exp = (h >> 10u) & 0x1Fu;
+    const std::uint32_t mant = h & 0x03FFu;
+
+    std::uint32_t bits = 0u;
+    if (exp == 0u)
+    {
+        if (mant == 0u)
+        {
+            bits = sign;
+        }
+        else
+        {
+            // Subnormal half -> normalized float
+            std::uint32_t m = mant;
+            std::uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u)
+            {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (e << 23u) | (m << 13u);
+        }
+    }
+    else if (exp == 31u)
+    {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    }
+    else
+    {
+        bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+    }
+
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return std::isfinite(f) ? f : 0.0f;
+}
+
+[[nodiscard]] float DecodeSignedByte(std::uint8_t b) noexcept
+{
+    return (static_cast<float>(b) / 255.0f) * 2.0f - 1.0f;
+}
+
+// 3x4 affine transform storing linear matrix L (rows 0..2) and translation t, applying:
+//   p' = L * p + t
+struct AffineTransform
+{
+    float m[3][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f }
+    };
+    Vec3 t{ 0.0f, 0.0f, 0.0f };
+
+    [[nodiscard]] static AffineTransform FromNif(const float r[9], float scale, const Vec3& trans) noexcept
+    {
+        AffineTransform out{};
+        for (int row = 0; row < 3; ++row)
+        {
+            for (int col = 0; col < 3; ++col)
+            {
+                out.m[row][col] = r[row * 3 + col] * scale;
+            }
+        }
+        out.t = trans;
+        return out;
+    }
+
+    [[nodiscard]] Vec3 TransformPoint(const Vec3& p) const noexcept
+    {
+        return {
+            m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + t.x,
+            m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + t.y,
+            m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + t.z
+        };
+    }
+
+    [[nodiscard]] Vec3 TransformDirection(const Vec3& v) const noexcept
+    {
+        return Normalize({
+            m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+            m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+            m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z
+        });
+    }
+
+    // Composes parent * child: (p -> parent(child(p)))
+    [[nodiscard]] static AffineTransform Compose(const AffineTransform& parent, const AffineTransform& child) noexcept
+    {
+        AffineTransform out{};
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                out.m[r][c] = parent.m[r][0] * child.m[0][c] +
+                              parent.m[r][1] * child.m[1][c] +
+                              parent.m[r][2] * child.m[2][c];
+            }
+        }
+        out.t = parent.TransformPoint(child.t);
+        return out;
+    }
+};
+
+class NifCursor
+{
+public:
+    NifCursor(std::span<const std::uint8_t> data, std::size_t start, std::size_t len) noexcept
+        : data_(data)
+        , start_(start)
+        , pos_(start)
+        , end_(std::min(data.size(), start + len))
+    {
+    }
+
+    [[nodiscard]] std::size_t Pos() const noexcept { return pos_; }
+    [[nodiscard]] std::size_t Remaining() const noexcept { return pos_ <= end_ ? (end_ - pos_) : 0u; }
+
+    bool Seek(std::size_t absPos) noexcept
+    {
+        if (absPos < start_ || absPos > end_) return false;
+        pos_ = absPos;
+        return true;
+    }
+
+    bool Skip(std::size_t n) noexcept
+    {
+        if (n > Remaining()) return false;
+        pos_ += n;
+        return true;
+    }
+
+    template <typename T>
+    bool Read(T& out) noexcept
+    {
+        if (sizeof(T) > Remaining()) return false;
+        std::memcpy(&out, data_.data() + pos_, sizeof(T));
+        pos_ += sizeof(T);
+        return true;
+    }
+
+    bool ReadSizedString(std::string& out)
+    {
+        std::uint32_t len = 0u;
+        if (!Read(len) || len > Remaining()) return false;
+        out.assign(reinterpret_cast<const char*>(data_.data() + pos_), len);
+        pos_ += len;
+        return true;
+    }
+
+    bool SkipExportString() noexcept
+    {
+        std::uint8_t len = 0u;
+        if (!Read(len)) return false;
+        return Skip(len);
+    }
+
+private:
+    std::span<const std::uint8_t> data_;
+    std::size_t start_ = 0u;
+    std::size_t pos_ = 0u;
+    std::size_t end_ = 0u;
+};
+
+struct NifBlockInfo
+{
+    std::string type;
+    std::size_t offset = 0u;
+    std::size_t size = 0u;
+};
+
+struct ParsedNifArchive
+{
+    std::span<const std::uint8_t> bytes;
+    std::uint32_t bsVersion = 0u;
+    std::vector<std::string> strings;
+    std::vector<NifBlockInfo> blocks;
+    std::vector<std::int32_t> roots;
+
+    [[nodiscard]] std::string GetString(std::int32_t idx) const
+    {
+        if (idx >= 0 && static_cast<std::size_t>(idx) < strings.size())
+        {
+            return strings[static_cast<std::size_t>(idx)];
+        }
+        return {};
+    }
+
+    [[nodiscard]] NifCursor CursorFor(std::size_t blockIdx) const noexcept
+    {
+        const NifBlockInfo& b = blocks[blockIdx];
+        return NifCursor(bytes, b.offset, b.size);
+    }
+};
+
+struct AvObjectHeader
+{
+    std::string name;
+    std::uint32_t flags = 0u;
+    AffineTransform local{};
+};
+
+[[nodiscard]] bool ReadAvObject(const ParsedNifArchive& nif, NifCursor& r, AvObjectHeader& out)
+{
+    std::int32_t nameIdx = -1;
+    std::uint32_t numExtra = 0u;
+    std::int32_t controller = -1;
+    if (!r.Read(nameIdx) || !r.Read(numExtra)) return false;
+    if (numExtra > 4096u || !r.Skip(static_cast<std::size_t>(numExtra) * 4u)) return false;
+    if (!r.Read(controller) || !r.Read(out.flags)) return false;
+    (void)controller;
+
+    Vec3 trans{};
+    float rot[9]{};
+    float scale = 1.0f;
+    std::int32_t collisionObj = -1;
+    if (!r.Read(trans.x) || !r.Read(trans.y) || !r.Read(trans.z)) return false;
+    for (int i = 0; i < 9; ++i)
+    {
+        if (!r.Read(rot[i])) return false;
+    }
+    if (!r.Read(scale) || !r.Read(collisionObj)) return false;
+    (void)collisionObj;
+
+    out.name = nif.GetString(nameIdx);
+    out.local = AffineTransform::FromNif(rot, scale, trans);
+    return true;
+}
+
+[[nodiscard]] bool IsNodeBlockType(std::string_view type) noexcept
+{
+    return type == "NiNode" || type == "BSFadeNode" || type == "BSMultiBoundNode" ||
+           type == "BSLeafAnimNode" || type == "BSTreeNode" || type == "BSOrderedNode" ||
+           type == "BSValueNode" || type == "NiBillboardNode" || type == "NiSwitchNode" ||
+           type == "NiLODNode" || type == "BSDebrisNode" || type == "BSBlastNode" ||
+           type == "BSDamageStage" || type == "BSRangeNode" || type == "BSWArray" ||
+           type == "NiSortAdjustNode";
+}
+
+[[nodiscard]] bool IsSseShapeBlockType(std::string_view type) noexcept
+{
+    return type == "BSTriShape" || type == "BSSubIndexTriShape" ||
+           type == "BSMeshLODTriShape" || type == "BSDynamicTriShape";
+}
+
+[[nodiscard]] bool IsLeShapeBlockType(std::string_view type) noexcept
+{
+    return type == "NiTriShape" || type == "BSLODTriShape" || type == "NiTriStrips";
+}
+
+[[nodiscard]] std::string NormalizeNifTexturePath(std::string_view raw)
+{
+    std::string p = NormalizeVfsPath(raw);
+    if (p.empty())
+    {
+        return {};
+    }
+    constexpr std::string_view kTextures = "textures\\";
+    if (p.size() < kTextures.size() || std::string_view(p).substr(0, kTextures.size()) != kTextures)
+    {
+        p.insert(0, kTextures);
+    }
+    return p;
+}
+
+[[nodiscard]] std::optional<NifMaterial> ReadMaterial(
+    const ParsedNifArchive& nif,
+    std::int32_t shaderRef,
+    std::int32_t alphaRef,
+    const TruePbrCatalog* pbrCatalog)
+{
+    if (shaderRef < 0 || static_cast<std::size_t>(shaderRef) >= nif.blocks.size())
+    {
+        return std::nullopt;
+    }
+
+    const NifBlockInfo& sb = nif.blocks[static_cast<std::size_t>(shaderRef)];
+    if (sb.type != "BSLightingShaderProperty")
+    {
+        return std::nullopt;
+    }
+
+    NifCursor r = nif.CursorFor(static_cast<std::size_t>(shaderRef));
+    std::uint32_t shaderType = 0u;
+    std::int32_t nameIdx = -1;
+    std::uint32_t numExtra = 0u;
+    std::int32_t controller = -1;
+    std::uint32_t f1 = 0u;
+    std::uint32_t f2 = 0u;
+    float uvOx = 0.0f, uvOy = 0.0f, uvSx = 1.0f, uvSy = 1.0f;
+    std::int32_t texSetRef = -1;
+
+    if (!r.Read(shaderType) || !r.Read(nameIdx) || !r.Read(numExtra)) return std::nullopt;
+    if (numExtra > 4096u || !r.Skip(static_cast<std::size_t>(numExtra) * 4u)) return std::nullopt;
+    if (!r.Read(controller) || !r.Read(f1) || !r.Read(f2)) return std::nullopt;
+    if (!r.Read(uvOx) || !r.Read(uvOy) || !r.Read(uvSx) || !r.Read(uvSy) || !r.Read(texSetRef))
+    {
+        return std::nullopt;
+    }
+    (void)shaderType;
+    (void)nameIdx;
+    (void)controller;
+
+    NifMaterial mat{};
+    mat.uvOffset[0] = std::isfinite(uvOx) ? uvOx : 0.0f;
+    mat.uvOffset[1] = std::isfinite(uvOy) ? uvOy : 0.0f;
+    mat.uvScale[0] = (std::isfinite(uvSx) && std::abs(uvSx) > 1e-6f) ? uvSx : 1.0f;
+    mat.uvScale[1] = (std::isfinite(uvSy) && std::abs(uvSy) > 1e-6f) ? uvSy : 1.0f;
+    mat.doubleSided = (f2 & kSf2DoubleSided) != 0u;
+    mat.vertexColorsEnabled = (f2 & kSf2VertexColors) != 0u;
+    mat.isTreeAnim = (f2 & kSf2TreeAnim) != 0u;
+    mat.isModelSpaceNormals = (f1 & kSf1ModelSpaceNormals) != 0u;
+
+    if (texSetRef >= 0 && static_cast<std::size_t>(texSetRef) < nif.blocks.size() &&
+        nif.blocks[static_cast<std::size_t>(texSetRef)].type == "BSShaderTextureSet")
+    {
+        NifCursor tr = nif.CursorFor(static_cast<std::size_t>(texSetRef));
+        std::uint32_t texCount = 0u;
+        if (tr.Read(texCount))
+        {
+            const std::uint32_t capped = std::min<std::uint32_t>(texCount, 16u);
+            for (std::uint32_t i = 0; i < capped; ++i)
+            {
+                std::string rawTex;
+                if (!tr.ReadSizedString(rawTex)) break;
+                if (i < mat.textureSlots.size())
+                {
+                    if (i == 1u && IsNormalMarker(rawTex))
+                    {
+                        mat.textureSlots[i].clear();
+                    }
+                    else
+                    {
+                        mat.textureSlots[i] = NormalizeNifTexturePath(rawTex);
+                    }
+                }
+            }
+        }
+    }
+
+    if (mat.textureSlots[0].empty())
+    {
+        return std::nullopt;
+    }
+
+    if (alphaRef >= 0 && static_cast<std::size_t>(alphaRef) < nif.blocks.size() &&
+        nif.blocks[static_cast<std::size_t>(alphaRef)].type == "NiAlphaProperty")
+    {
+        NifCursor ar = nif.CursorFor(static_cast<std::size_t>(alphaRef));
+        std::int32_t aName = -1;
+        std::uint32_t aNumExtra = 0u;
+        std::int32_t aCtrl = -1;
+        std::uint16_t aFlags = 0u;
+        std::uint8_t aThreshold = 128u;
+        if (ar.Read(aName) && ar.Read(aNumExtra) && aNumExtra <= 4096u &&
+            ar.Skip(static_cast<std::size_t>(aNumExtra) * 4u) &&
+            ar.Read(aCtrl) && ar.Read(aFlags) && ar.Read(aThreshold))
+        {
+            mat.alphaBlendEnabled = (aFlags & kAlphaBlendMask) != 0u;
+            mat.alphaTestEnabled = (aFlags & kAlphaTestMask) != 0u;
+            mat.alphaTestThreshold = static_cast<float>(aThreshold) / 255.0f;
+        }
+    }
+
+    // Apply TruePBR / PBRNifPatcher catalog rules + slot6/slot2 RMAOS resolution.
+    mat.pbr.twoSided = mat.doubleSided;
+    mat.pbr.isFoliage = mat.alphaTestEnabled || mat.isTreeAnim;
+    mat.pbr.alphaCutoff = mat.alphaTestEnabled ? mat.alphaTestThreshold : 0.5f;
+
+    std::string explicitRmaos;
+    if (pbrCatalog)
+    {
+        if (const TruePbrRule* rule = pbrCatalog->Match(mat.textureSlots[0]))
+        {
+            mat.pbr.isTruePbr = true;
+            mat.pbr.colorScale = rule->colorScale;
+            mat.pbr.roughnessScale = rule->roughnessScale;
+            mat.pbr.roughnessOffset = rule->roughnessOffset;
+            mat.pbr.specularLevel = rule->specularLevel;
+            mat.pbr.normalOverridePath = rule->normalPath;
+            explicitRmaos = rule->rmaosPath;
+        }
+    }
+
+    mat.pbr.rmaosPath = ResolveRmaosTexturePath(mat, explicitRmaos);
+    if (!mat.pbr.rmaosPath.empty())
+    {
+        mat.pbr.isTruePbr = true;
+    }
+
+    return mat;
+}
+
+void ComputeFallbackFaceNormals(NifSubmesh& submesh)
+{
+    std::vector<Vec3> accum(submesh.vertices.size(), Vec3{ 0.0f, 0.0f, 0.0f });
+    for (std::size_t i = 0; i + 2u < submesh.indices.size(); i += 3u)
+    {
+        const std::uint32_t i0 = submesh.indices[i + 0u];
+        const std::uint32_t i1 = submesh.indices[i + 1u];
+        const std::uint32_t i2 = submesh.indices[i + 2u];
+        const Vec3 fn = Cross(
+            submesh.vertices[i1].position - submesh.vertices[i0].position,
+            submesh.vertices[i2].position - submesh.vertices[i0].position);
+        accum[i0] = accum[i0] + fn;
+        accum[i1] = accum[i1] + fn;
+        accum[i2] = accum[i2] + fn;
+    }
+    for (std::size_t i = 0; i < submesh.vertices.size(); ++i)
+    {
+        submesh.vertices[i].normal = Normalize(accum[i], { 0.0f, 0.0f, 1.0f });
+    }
+}
+
+void FinalizeSubmeshTransformAndBounds(
+    NifSubmesh& submesh,
+    const AffineTransform& worldTransform,
+    bool recomputeNormals)
+{
+    if (recomputeNormals)
+    {
+        ComputeFallbackFaceNormals(submesh);
+    }
+
+    submesh.bounds = {};
+    for (NifVertex& v : submesh.vertices)
+    {
+        v.position = worldTransform.TransformPoint(v.position);
+        v.normal = worldTransform.TransformDirection(v.normal);
+        v.uv.x = v.uv.x * submesh.material.uvScale[0] + submesh.material.uvOffset[0];
+        v.uv.y = v.uv.y * submesh.material.uvScale[1] + submesh.material.uvOffset[1];
+        submesh.bounds.Expand(v.position);
+    }
+}
+
+void ReadSseShape(
+    const ParsedNifArchive& nif,
+    std::size_t blockIdx,
+    const AffineTransform& parentTransform,
+    const TruePbrCatalog* pbrCatalog,
+    std::vector<NifSubmesh>& outSubmeshes)
+{
+    NifCursor r = nif.CursorFor(blockIdx);
+    AvObjectHeader av{};
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u)
+    {
+        return;
+    }
+
+    if (!r.Skip(16u)) return; // bounding sphere
+    std::int32_t skinRef = -1;
+    std::int32_t shaderRef = -1;
+    std::int32_t alphaRef = -1;
+    std::uint64_t desc = 0ull;
+    std::uint16_t numTris = 0u;
+    std::uint16_t numVerts = 0u;
+    std::uint32_t dataSize = 0u;
+    if (!r.Read(skinRef) || !r.Read(shaderRef) || !r.Read(alphaRef) ||
+        !r.Read(desc) || !r.Read(numTris) || !r.Read(numVerts) || !r.Read(dataSize))
+    {
+        return;
+    }
+    (void)skinRef;
+
+    if (numVerts == 0u || numTris == 0u || dataSize == 0u)
+    {
+        return;
+    }
+
+    const auto matOpt = ReadMaterial(nif, shaderRef, alphaRef, pbrCatalog);
+    if (!matOpt)
+    {
+        return;
+    }
+
+    const std::uint32_t attrs = static_cast<std::uint32_t>(desc >> 44u);
+    const std::size_t vertexSize = static_cast<std::size_t>(desc & 0xFu) * 4u;
+    const bool hasPos = (attrs & 0x1u) != 0u;
+    const bool hasUV = (attrs & 0x2u) != 0u;
+    const bool hasNormal = (attrs & 0x8u) != 0u;
+    const bool hasTangent = (attrs & 0x18u) == 0x18u;
+    const bool hasColor = (attrs & 0x20u) != 0u;
+    const bool hasSkin = (attrs & 0x40u) != 0u;
+    const bool hasEye = (attrs & 0x100u) != 0u;
+
+    const bool isDynamic = nif.blocks[blockIdx].type == "BSDynamicTriShape";
+    if ((!hasPos && !isDynamic) || vertexSize == 0u)
+    {
+        return;
+    }
+
+    const std::size_t expectedDataSize =
+        vertexSize * static_cast<std::size_t>(numVerts) + static_cast<std::size_t>(numTris) * 6u;
+    if (dataSize < expectedDataSize || r.Remaining() < dataSize)
+    {
+        return;
+    }
+
+    const std::size_t dataStart = r.Pos();
+    NifSubmesh submesh{};
+    submesh.name = av.name;
+    submesh.material = *matOpt;
+    submesh.vertices.resize(numVerts);
+    submesh.indices.resize(static_cast<std::size_t>(numTris) * 3u);
+
+    for (std::uint16_t i = 0u; i < numVerts; ++i)
+    {
+        const std::size_t vStart = r.Pos();
+        NifVertex& v = submesh.vertices[i];
+
+        if (hasPos)
+        {
+            if (!r.Read(v.position.x) || !r.Read(v.position.y) || !r.Read(v.position.z) || !r.Skip(4u))
+            {
+                return;
+            }
+        }
+        if (hasUV)
+        {
+            std::uint16_t hu = 0u, hv = 0u;
+            if (!r.Read(hu) || !r.Read(hv)) return;
+            v.uv = { HalfToFloat(hu), HalfToFloat(hv) };
+        }
+        if (hasNormal)
+        {
+            std::uint8_t nb[4]{};
+            if (!r.Read(nb)) return;
+            v.normal = Normalize({ DecodeSignedByte(nb[0]), DecodeSignedByte(nb[1]), DecodeSignedByte(nb[2]) });
+        }
+        if (hasTangent)
+        {
+            if (!r.Skip(4u)) return;
+        }
+        if (hasColor)
+        {
+            std::uint8_t cb[4]{};
+            if (!r.Read(cb)) return;
+            v.color = {
+                static_cast<float>(cb[0]) / 255.0f,
+                static_cast<float>(cb[1]) / 255.0f,
+                static_cast<float>(cb[2]) / 255.0f,
+                static_cast<float>(cb[3]) / 255.0f
+            };
+        }
+        if (hasSkin && !r.Skip(12u)) return;
+        if (hasEye && !r.Skip(4u)) return;
+
+        if (!r.Seek(vStart + vertexSize)) return;
+    }
+
+    for (std::size_t i = 0; i < submesh.indices.size(); ++i)
+    {
+        std::uint16_t idx = 0u;
+        if (!r.Read(idx) || idx >= numVerts) return;
+        submesh.indices[i] = idx;
+    }
+
+    if (isDynamic)
+    {
+        if (!r.Seek(dataStart + dataSize)) return;
+        std::uint32_t particleDataSize = 0u;
+        if (!r.Read(particleDataSize)) return;
+        if (particleDataSize != 0u)
+        {
+            if (!r.Skip(static_cast<std::size_t>(numVerts) * 12u + static_cast<std::size_t>(numTris) * 6u))
+            {
+                return;
+            }
+        }
+        std::uint32_t dynBytes = 0u;
+        if (!r.Read(dynBytes) || dynBytes != static_cast<std::uint32_t>(numVerts) * 16u) return;
+        for (std::uint16_t i = 0u; i < numVerts; ++i)
+        {
+            Vec3 p{};
+            float pad = 0.0f;
+            if (!r.Read(p.x) || !r.Read(p.y) || !r.Read(p.z) || !r.Read(pad)) return;
+            submesh.vertices[i].position = p;
+        }
+    }
+
+    const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
+    FinalizeSubmeshTransformAndBounds(submesh, world, !hasNormal);
+    if (submesh.bounds.IsValid())
+    {
+        outSubmeshes.push_back(std::move(submesh));
+    }
+}
+
+void ReadLeShape(
+    const ParsedNifArchive& nif,
+    std::size_t blockIdx,
+    const AffineTransform& parentTransform,
+    const TruePbrCatalog* pbrCatalog,
+    std::vector<NifSubmesh>& outSubmeshes)
+{
+    NifCursor r = nif.CursorFor(blockIdx);
+    AvObjectHeader av{};
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u)
+    {
+        return;
+    }
+
+    std::int32_t dataRef = -1;
+    std::int32_t skinRef = -1;
+    std::uint32_t numMaterials = 0u;
+    std::int32_t activeMat = -1;
+    std::uint8_t matNeedsUpdate = 0u;
+    std::int32_t shaderRef = -1;
+    std::int32_t alphaRef = -1;
+
+    if (!r.Read(dataRef) || !r.Read(skinRef) || !r.Read(numMaterials)) return;
+    if (numMaterials > 4096u || !r.Skip(static_cast<std::size_t>(numMaterials) * 8u)) return;
+    if (!r.Read(activeMat) || !r.Read(matNeedsUpdate) || !r.Read(shaderRef) || !r.Read(alphaRef)) return;
+    (void)skinRef;
+    (void)activeMat;
+    (void)matNeedsUpdate;
+
+    const bool isStrips = nif.blocks[blockIdx].type == "NiTriStrips";
+    if (dataRef < 0 || static_cast<std::size_t>(dataRef) >= nif.blocks.size())
+    {
+        return;
+    }
+    const std::string_view expectedDataType = isStrips ? "NiTriStripsData" : "NiTriShapeData";
+    if (nif.blocks[static_cast<std::size_t>(dataRef)].type != expectedDataType)
+    {
+        return;
+    }
+
+    const auto matOpt = ReadMaterial(nif, shaderRef, alphaRef, pbrCatalog);
+    if (!matOpt)
+    {
+        return;
+    }
+
+    NifCursor d = nif.CursorFor(static_cast<std::size_t>(dataRef));
+    std::int32_t groupId = 0;
+    std::uint16_t numVerts = 0u;
+    std::uint8_t keepFlags = 0u, compressFlags = 0u, hasVerts = 0u;
+    if (!d.Read(groupId) || !d.Read(numVerts) || !d.Read(keepFlags) ||
+        !d.Read(compressFlags) || !d.Read(hasVerts) || numVerts == 0u || hasVerts == 0u)
+    {
+        return;
+    }
+
+    NifSubmesh submesh{};
+    submesh.name = av.name;
+    submesh.material = *matOpt;
+    submesh.vertices.resize(numVerts);
+
+    for (std::uint16_t i = 0u; i < numVerts; ++i)
+    {
+        if (!d.Read(submesh.vertices[i].position.x) ||
+            !d.Read(submesh.vertices[i].position.y) ||
+            !d.Read(submesh.vertices[i].position.z))
+        {
+            return;
+        }
+    }
+
+    std::uint16_t vectorFlags = 0u;
+    std::uint32_t materialCrc = 0u;
+    std::uint8_t hasNormals = 0u;
+    if (!d.Read(vectorFlags) || !d.Read(materialCrc) || !d.Read(hasNormals)) return;
+    (void)materialCrc;
+
+    if (hasNormals != 0u)
+    {
+        for (std::uint16_t i = 0u; i < numVerts; ++i)
+        {
+            Vec3 n{};
+            if (!d.Read(n.x) || !d.Read(n.y) || !d.Read(n.z)) return;
+            submesh.vertices[i].normal = Normalize(n);
+        }
+        if ((vectorFlags & 0x1000u) != 0u)
+        {
+            // Skip tangents + bitangents (2 * numVerts * 12 bytes)
+            if (!d.Skip(static_cast<std::size_t>(numVerts) * 24u)) return;
+        }
+    }
+
+    if (!d.Skip(16u)) return; // bounding sphere
+
+    std::uint8_t hasColors = 0u;
+    if (!d.Read(hasColors)) return;
+    if (hasColors != 0u)
+    {
+        for (std::uint16_t i = 0u; i < numVerts; ++i)
+        {
+            if (!d.Read(submesh.vertices[i].color.x) ||
+                !d.Read(submesh.vertices[i].color.y) ||
+                !d.Read(submesh.vertices[i].color.z) ||
+                !d.Read(submesh.vertices[i].color.w))
+            {
+                return;
+            }
+        }
+    }
+
+    const int numUvSets = vectorFlags & 1;
+    for (int set = 0; set < numUvSets; ++set)
+    {
+        for (std::uint16_t i = 0u; i < numVerts; ++i)
+        {
+            Vec2 uv{};
+            if (!d.Read(uv.x) || !d.Read(uv.y)) return;
+            if (set == 0)
+            {
+                submesh.vertices[i].uv = uv;
+            }
+        }
+    }
+
+    if (!d.Skip(6u)) return; // consistency flags (u16) + additional data (i32)
+
+    std::uint16_t numTris = 0u;
+    if (!d.Read(numTris) || numTris == 0u) return;
+
+    if (isStrips)
+    {
+        std::uint16_t numStrips = 0u;
+        if (!d.Read(numStrips)) return;
+        std::vector<std::uint16_t> stripLens(numStrips);
+        for (std::uint16_t s = 0u; s < numStrips; ++s)
+        {
+            if (!d.Read(stripLens[s])) return;
+        }
+        std::uint8_t hasPoints = 0u;
+        if (!d.Read(hasPoints) || hasPoints == 0u) return;
+        for (const std::uint16_t len : stripLens)
+        {
+            std::vector<std::uint16_t> strip(len);
+            for (std::uint16_t k = 0u; k < len; ++k)
+            {
+                if (!d.Read(strip[k]) || strip[k] >= numVerts) return;
+            }
+            for (std::uint16_t k = 2u; k < len; ++k)
+            {
+                const std::uint16_t a = strip[k - 2u];
+                const std::uint16_t b = (k & 1u) != 0u ? strip[k] : strip[k - 1u];
+                const std::uint16_t c = (k & 1u) != 0u ? strip[k - 1u] : strip[k];
+                if (a != b && b != c && a != c)
+                {
+                    submesh.indices.push_back(a);
+                    submesh.indices.push_back(b);
+                    submesh.indices.push_back(c);
+                }
+            }
+        }
+    }
+    else
+    {
+        std::uint32_t numTriPoints = 0u;
+        std::uint8_t hasTris = 0u;
+        if (!d.Read(numTriPoints) || !d.Read(hasTris) || hasTris == 0u ||
+            numTriPoints != static_cast<std::uint32_t>(numTris) * 3u)
+        {
+            return;
+        }
+        submesh.indices.resize(numTriPoints);
+        for (std::uint32_t i = 0u; i < numTriPoints; ++i)
+        {
+            std::uint16_t idx = 0u;
+            if (!d.Read(idx) || idx >= numVerts) return;
+            submesh.indices[i] = idx;
+        }
+    }
+
+    if (submesh.indices.empty())
+    {
+        return;
+    }
+
+    const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
+    FinalizeSubmeshTransformAndBounds(submesh, world, hasNormals == 0u);
+    if (submesh.bounds.IsValid())
+    {
+        outSubmeshes.push_back(std::move(submesh));
+    }
+}
+
+void WalkNifGraph(
+    const ParsedNifArchive& nif,
+    std::int32_t blockIdx,
+    const AffineTransform& parentTransform,
+    const TruePbrCatalog* pbrCatalog,
+    std::vector<NifSubmesh>& outSubmeshes,
+    std::unordered_set<std::int32_t>& activePath,
+    std::uint32_t& totalVisits,
+    int depth)
+{
+    if (blockIdx < 0 || static_cast<std::size_t>(blockIdx) >= nif.blocks.size()) return;
+    if (depth > 128 || ++totalVisits > 32768u || !activePath.insert(blockIdx).second) return;
+
+    const std::string_view type = nif.blocks[static_cast<std::size_t>(blockIdx)].type;
+    if (IsNodeBlockType(type))
+    {
+        NifCursor r = nif.CursorFor(static_cast<std::size_t>(blockIdx));
+        AvObjectHeader av{};
+        std::uint32_t childCount = 0u;
+        if (ReadAvObject(nif, r, av) && (av.flags & 1u) == 0u && r.Read(childCount) && childCount <= 4096u)
+        {
+            std::vector<std::int32_t> children(childCount);
+            bool ok = true;
+            for (std::uint32_t i = 0u; i < childCount; ++i)
+            {
+                if (!r.Read(children[i]))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (ok && (type == "NiSwitchNode" || type == "NiLODNode"))
+            {
+                std::uint32_t effectCount = 0u;
+                std::uint16_t switchFlags = 0u;
+                std::int32_t activeIdx = -1;
+                if (r.Read(effectCount) && effectCount <= 1024u &&
+                    r.Skip(static_cast<std::size_t>(effectCount) * 4u) &&
+                    r.Read(switchFlags) && r.Read(activeIdx))
+                {
+                    if (activeIdx >= 0 && static_cast<std::uint32_t>(activeIdx) < childCount)
+                    {
+                        children = { children[static_cast<std::size_t>(activeIdx)] };
+                    }
+                    else
+                    {
+                        children.clear();
+                    }
+                }
+            }
+
+            if (ok)
+            {
+                const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
+                for (const std::int32_t child : children)
+                {
+                    WalkNifGraph(nif, child, world, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
+                }
+            }
+        }
+    }
+    else if (IsSseShapeBlockType(type))
+    {
+        ReadSseShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, pbrCatalog, outSubmeshes);
+    }
+    else if (IsLeShapeBlockType(type))
+    {
+        ReadLeShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, pbrCatalog, outSubmeshes);
+    }
+
+    activePath.erase(blockIdx);
+}
+} // namespace
+
+std::string ResolveRmaosTexturePath(
+    const NifMaterial& material,
+    std::string_view explicitPbrRmaos)
+{
+    if (!explicitPbrRmaos.empty())
+    {
+        return NormalizeVfsPath(explicitPbrRmaos);
+    }
+
+    // PenguLOD lesson #2: PBR-patched NIFs place RMAOS in either slot 6 (backlight/PBR)
+    // or slot 2 (glow/emissive slot repurposed for RMAOS).
+    const std::string slot6 = NormalizeVfsPath(material.textureSlots[6]);
+    if (!slot6.empty() && EndsWith(slot6, "_rmaos.dds"))
+    {
+        return slot6;
+    }
+
+    const std::string slot2 = NormalizeVfsPath(material.textureSlots[2]);
+    if (!slot2.empty() && EndsWith(slot2, "_rmaos.dds"))
+    {
+        return slot2;
+    }
+
+    if (material.pbr.isTruePbr && !slot6.empty())
+    {
+        return slot6;
+    }
+    return {};
+}
+
+std::optional<NifModel> NifLoader::LoadFromMemory(
+    std::span<const std::uint8_t> bytes,
+    std::string_view sourcePath,
+    const TruePbrCatalog* pbrCatalog) const
+{
+    if (bytes.size() < 48u)
+    {
+        return std::nullopt;
+    }
+
+    // 1. Parse header line ending in '\n'
+    std::size_t nl = 0u;
+    const std::size_t maxHeaderLine = std::min<std::size_t>(bytes.size(), 64u);
+    while (nl < maxHeaderLine && bytes[nl] != '\n')
+    {
+        ++nl;
+    }
+    if (nl >= maxHeaderLine)
+    {
+        return std::nullopt;
+    }
+    const std::string_view headerLine(reinterpret_cast<const char*>(bytes.data()), nl);
+    if (headerLine.substr(0, 20) != "Gamebryo File Format")
+    {
+        return std::nullopt;
+    }
+
+    NifCursor r(bytes, 0u, bytes.size());
+    if (!r.Seek(nl + 1u)) return std::nullopt;
+
+    std::uint32_t version = 0u;
+    std::uint8_t endian = 0u;
+    std::uint32_t userVersion = 0u;
+    std::uint32_t numBlocks = 0u;
+    std::uint32_t bsVersion = 0u;
+    if (!r.Read(version) || !r.Read(endian) || !r.Read(userVersion) ||
+        !r.Read(numBlocks) || !r.Read(bsVersion))
+    {
+        return std::nullopt;
+    }
+    if (version != kNifVersion20207 || endian != 1u || userVersion != kNifUserVersion ||
+        (bsVersion != kNifBsVersionSse && bsVersion != kNifBsVersionLe) || numBlocks > 100000u)
+    {
+        return std::nullopt;
+    }
+
+    // Export strings (author, process script, export script)
+    if (!r.SkipExportString() || !r.SkipExportString() || !r.SkipExportString())
+    {
+        return std::nullopt;
+    }
+
+    std::uint16_t numTypes = 0u;
+    if (!r.Read(numTypes) || numTypes == 0u) return std::nullopt;
+    std::vector<std::string> blockTypes(numTypes);
+    for (std::uint16_t i = 0u; i < numTypes; ++i)
+    {
+        if (!r.ReadSizedString(blockTypes[i])) return std::nullopt;
+    }
+
+    std::vector<std::uint16_t> typeIndices(numBlocks);
+    for (std::uint32_t i = 0u; i < numBlocks; ++i)
+    {
+        if (!r.Read(typeIndices[i])) return std::nullopt;
+    }
+    std::vector<std::uint32_t> blockSizes(numBlocks);
+    for (std::uint32_t i = 0u; i < numBlocks; ++i)
+    {
+        if (!r.Read(blockSizes[i])) return std::nullopt;
+    }
+
+    std::uint32_t numStrings = 0u;
+    std::uint32_t maxStringLen = 0u;
+    if (!r.Read(numStrings) || !r.Read(maxStringLen) || numStrings > 500000u)
+    {
+        return std::nullopt;
+    }
+    (void)maxStringLen;
+
+    ParsedNifArchive nif{};
+    nif.bytes = bytes;
+    nif.bsVersion = bsVersion;
+    nif.strings.resize(numStrings);
+    for (std::uint32_t i = 0u; i < numStrings; ++i)
+    {
+        if (!r.ReadSizedString(nif.strings[i])) return std::nullopt;
+    }
+
+    std::uint32_t numGroups = 0u;
+    if (!r.Read(numGroups) || numGroups > 100000u || !r.Skip(static_cast<std::size_t>(numGroups) * 4u))
+    {
+        return std::nullopt;
+    }
+
+    nif.blocks.reserve(numBlocks);
+    std::size_t blockOffset = r.Pos();
+    for (std::uint32_t i = 0u; i < numBlocks; ++i)
+    {
+        const std::uint16_t tIdx = typeIndices[i] & 0x7FFFu;
+        if (tIdx >= blockTypes.size() || blockSizes[i] > bytes.size() - blockOffset)
+        {
+            return std::nullopt;
+        }
+        nif.blocks.push_back({ blockTypes[tIdx], blockOffset, blockSizes[i] });
+        blockOffset += blockSizes[i];
+    }
+
+    if (!r.Seek(blockOffset)) return std::nullopt;
+    if (r.Remaining() >= 4u)
+    {
+        std::uint32_t numRoots = 0u;
+        if (r.Read(numRoots) && numRoots <= 4096u)
+        {
+            nif.roots.resize(numRoots);
+            for (std::uint32_t i = 0u; i < numRoots; ++i)
+            {
+                if (!r.Read(nif.roots[i]))
+                {
+                    nif.roots.resize(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (nif.roots.empty() && !nif.blocks.empty())
+    {
+        nif.roots.push_back(0);
+    }
+
+    NifModel model{};
+    model.sourcePath = NormalizeVfsPath(sourcePath);
+    model.bsVersion = bsVersion;
+
+    std::unordered_set<std::int32_t> activePath;
+    std::uint32_t totalVisits = 0u;
+    for (const std::int32_t root : nif.roots)
+    {
+        WalkNifGraph(nif, root, AffineTransform{}, pbrCatalog, model.submeshes, activePath, totalVisits, 0);
+    }
+
+    for (const NifSubmesh& sm : model.submeshes)
+    {
+        if (sm.bounds.IsValid())
+        {
+            model.bounds.Expand(sm.bounds.min);
+            model.bounds.Expand(sm.bounds.max);
+        }
+    }
+
+    return model;
+}
+
+std::optional<NifModel> NifLoader::LoadFromVfs(
+    const VirtualFileSystem& vfs,
+    std::string_view vfsPath,
+    const TruePbrCatalog* pbrCatalog) const
+{
+    const auto bytes = vfs.ReadFile(vfsPath);
+    if (!bytes)
+    {
+        return std::nullopt;
+    }
+    return LoadFromMemory(*bytes, vfsPath, pbrCatalog);
+}
+
+} // namespace streamlod

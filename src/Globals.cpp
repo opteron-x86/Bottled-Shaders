@@ -49,6 +49,7 @@
 #include "Features/Skin.h"
 #include "Features/SnowCover.h"
 #include "Features/SnowDeformation.h"
+#include "Features/StreamLOD.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
 #include "Features/SubsurfaceScattering.h"
@@ -148,6 +149,7 @@ namespace globals
 		DetailMaps detailMaps{};
 		LandscapeSeams landscapeSeams{};
 		SnowDeformation snowDeformation{};
+		StreamLOD streamLOD{};
 		SceneManager sceneManager{};
 
 		namespace llf

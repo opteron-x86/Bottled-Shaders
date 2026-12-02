@@ -23,6 +23,7 @@
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/Skylighting.h"
 #include "Features/SnowDeformation.h"
+#include "Features/StreamLOD.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/Upscaling.h"
@@ -931,6 +932,11 @@ void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumula
 		if (terrainBlending.loaded && terrainBlending.settings.Enabled) {
 			terrainBlending.RenderTerrainBlendingPasses();
 		}
+
+		auto& streamLOD = globals::features::streamLOD;
+		if (streamLOD.loaded && streamLOD.settings.Enabled) {
+			streamLOD.RenderDeferred();
+		}
 	}
 
 	auto& furShells = globals::features::furShells;
@@ -971,6 +977,10 @@ void Deferred::Hooks::BSCubeMapCamera_RenderCubemap::thunk(RE::NiAVObject* camer
 		deferred->ReflectionsPrepasses();
 		state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections);
 		func(camera, a_faces, a3, a_last, a5);
+		auto& streamLOD = globals::features::streamLOD;
+		if (streamLOD.loaded && streamLOD.settings.Enabled && streamLOD.settings.EnableReflectionsPass) {
+			streamLOD.RenderReflections(netimmerse_cast<RE::NiCamera*>(camera));
+		}
 		globals::features::viewAtmosphere.Unbind();
 		state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections);
 	};

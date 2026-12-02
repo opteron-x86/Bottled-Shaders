@@ -63,6 +63,7 @@ struct FurShells;
 struct DetailMaps;
 struct LandscapeSeams;
 struct SnowDeformation;
+struct StreamLOD;
 struct SceneManager;
 
 class State;
@@ -182,6 +183,7 @@ namespace globals
 		extern DetailMaps detailMaps;
 		extern LandscapeSeams landscapeSeams;
 		extern SnowDeformation snowDeformation;
+		extern StreamLOD streamLOD;
 		extern SceneManager sceneManager;
 
 	}

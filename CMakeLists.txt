@@ -174,6 +174,9 @@ if(MSVC)
     target_compile_options(NRD PRIVATE /wd4834)
 endif()
 
+set(STREAMLOD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${CMAKE_SOURCE_DIR}/extern/dynamic-lod-streaming EXCLUDE_FROM_ALL)
+
 find_path(DETOURS_INCLUDE_DIRS "detours/detours.h")
 find_library(DETOURS_LIBRARY detours REQUIRED)
 include(FidelityFX-SDK)
@@ -228,6 +231,7 @@ target_link_libraries(
         Tracy::TracyClient
         Streamline
         NRD
+        streamlod::core
         d3d12.lib
         bcrypt.lib
         Microsoft::DirectX-Headers
