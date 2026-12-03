@@ -26,22 +26,32 @@ cbuffer CullParams : register(b0)
 
 	uint2 ActiveMaskLoHi;
 	uint InstanceCount;
-	uint CullFlags; // bit 0=frustum, bit 1=reverseZ, bit 2=checkModelMeta, bit 3=checkVisibilityBits
+	uint CullFlags; // bit 0=frustum, bit 1=reverseZ, bit 2=checkModelMeta, bit 3=checkVisibilityBits, bit 4=mesh3DEnabled, bit 5=impostorsEnabled
+
+	float Mesh3DMaxDist;    // Outer edge of Tier-0 3D tree ring (fadeEnd)
+	float Mesh3DFadeStart;  // Inner edge of 3D -> impostor cross-fade
+	uint Mesh3DBucketCount; // Active 3D bucket count
+	uint Mesh3DReserved;
 };
 
 StructuredBuffer<GpuInstanceData> Instances : register(t0);
 Texture2D<float> HiZ : register(t1);
 StructuredBuffer<GpuImpostorModelMeta> ModelMeta : register(t2);
 StructuredBuffer<uint> EnableVisibilityBits : register(t3);
+StructuredBuffer<GpuTree3DModelBucket> Tree3DBuckets : register(t4);
 
 RWStructuredBuffer<uint> VisibleIndices : register(u0);
 // Raw UAV windowed onto DrawIndexedInstancedIndirect::InstanceCount (byte offset 4 of args buffer).
 RWByteAddressBuffer VisibleCounter : register(u1);
+RWStructuredBuffer<uint> Mesh3DVisibleIndices : register(u2);
+RWByteAddressBuffer Mesh3DModelCounts : register(u3);
 
 static const uint kCullFlagFrustum = 1u << 0;
 static const uint kCullFlagReverseZ = 1u << 1;
 static const uint kCullFlagCheckModelMeta = 1u << 2;
 static const uint kCullFlagCheckVisibilityBits = 1u << 3;
+static const uint kCullFlagMesh3DEnabled = 1u << 4;
+static const uint kCullFlagImpostorsEnabled = 1u << 5;
 
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
@@ -55,7 +65,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 	if ((instFlags & STREAMLOD_INST_ACTIVE) == 0u)
 		return;
 
-	// 0a. Runtime EnableParent / quest-state visibility bitset check (M1a).
+	// 0a. Runtime EnableParent / quest-state visibility bitset check (M1a/M1b).
 	if ((CullFlags & kCullFlagCheckVisibilityBits) != 0u) {
 		if (!StreamLODIsBitSet(EnableVisibilityBits, idx)) {
 			return;
@@ -65,19 +75,41 @@ void main(uint3 tid : SV_DispatchThreadID)
 	const float3 absWorldPos = inst.posAndScale.xyz;
 	const float scale = max(inst.posAndScale.w, 0.01f);
 	const float rotZ = inst.rotRadiusIdxFlg.x;
+	const uint modelIndex = asuint(inst.rotRadiusIdxFlg.z);
 
-	// 0b. Model residency & baked framing sphere lookup (M1a octahedral trees).
+	const bool checkMeta = (CullFlags & kCullFlagCheckModelMeta) != 0u;
+	const bool impostorsEnabled = (CullFlags & kCullFlagImpostorsEnabled) != 0u;
+	const bool mesh3DEnabled = (CullFlags & kCullFlagMesh3DEnabled) != 0u && Mesh3DMaxDist > 0.0f && Mesh3DBucketCount > 0u;
+
+	// 0b. Model residency & baked framing sphere lookup (M1a impostor + M1b 3D mesh buckets).
 	float3 sphereCenterWorld = absWorldPos + float3(0.0f, 0.0f, max(inst.rotRadiusIdxFlg.y * scale, 1.0f) * 0.5f);
 	float boundRadius = max(inst.rotRadiusIdxFlg.y * scale, 1.0f);
 
-	if ((CullFlags & kCullFlagCheckModelMeta) != 0u) {
-		const uint modelIndex = asuint(inst.rotRadiusIdxFlg.z);
-		const GpuImpostorModelMeta meta = ModelMeta[modelIndex];
-		if ((meta.flags & STREAMLOD_META_READY) == 0u) {
+	bool impReady = false;
+	bool mesh3DReady = false;
+	GpuTree3DModelBucket bucket = (GpuTree3DModelBucket)0;
+	bucket.bucketIndex = STREAMLOD_INVALID_BUCKET;
+
+	if (checkMeta) {
+		if (impostorsEnabled) {
+			const GpuImpostorModelMeta meta = ModelMeta[modelIndex];
+			impReady = (meta.flags & STREAMLOD_META_READY) != 0u;
+			if (impReady) {
+				sphereCenterWorld = absWorldPos + StreamLODRotateZ(meta.boundCenterAndRadius.xyz * scale, rotZ);
+				boundRadius = max(meta.boundCenterAndRadius.w * scale, 1.0f);
+			}
+		}
+		if (mesh3DEnabled) {
+			bucket = Tree3DBuckets[modelIndex];
+			mesh3DReady = (bucket.bucketIndex != STREAMLOD_INVALID_BUCKET) && (bucket.bucketIndex < Mesh3DBucketCount);
+			if (mesh3DReady && !impReady) {
+				sphereCenterWorld = absWorldPos + StreamLODRotateZ(bucket.boundCenterAndRadius.xyz * scale, rotZ);
+				boundRadius = max(bucket.boundCenterAndRadius.w * scale, 1.0f);
+			}
+		}
+		if (!impReady && !mesh3DReady) {
 			return;
 		}
-		sphereCenterWorld = absWorldPos + StreamLODRotateZ(meta.boundCenterAndRadius.xyz * scale, rotZ);
-		boundRadius = max(meta.boundCenterAndRadius.w * scale, 1.0f);
 	}
 
 	// 1. Live active 5x5 (or uGridsToLoad^2) loaded-cell handoff culling.
@@ -163,8 +195,40 @@ void main(uint3 tid : SV_DispatchThreadID)
 		}
 	}
 
-	// 6. Compact surviving instance index into VisibleIndices and increment indirect InstanceCount.
-	uint outSlot = 0u;
-	VisibleCounter.InterlockedAdd(0u, 1u, outSlot);
-	VisibleIndices[outSlot] = idx;
+	// 6. Dual-tier LOD routing:
+	//   - Near ring (dist <= Mesh3DMaxDist) with resident 3D model -> Tier-0 3D mesh bucket.
+	//   - Cross-fade band [Mesh3DFadeStart, Mesh3DMaxDist] -> BOTH tiers with complementary screen-door dither.
+	//   - Far ring (dist > Mesh3DMaxDist) or non-resident 3D model -> Tier-1 octahedral impostor (1 draw call).
+	bool emit3D = false;
+	bool emitImpostor = false;
+
+	if (!checkMeta) {
+		emitImpostor = true;
+	} else if (mesh3DReady) {
+		if (dist <= Mesh3DMaxDist) {
+			emit3D = true;
+		}
+		if (impReady && dist >= Mesh3DFadeStart) {
+			emitImpostor = true;
+		}
+	} else if (impReady) {
+		emitImpostor = true;
+	}
+
+	if (emit3D) {
+		uint localSlot = 0u;
+		Mesh3DModelCounts.InterlockedAdd(bucket.bucketIndex * 4u, 1u, localSlot);
+		if (localSlot < bucket.instanceCapacity) {
+			Mesh3DVisibleIndices[bucket.instanceOffset + localSlot] = idx;
+		} else if (impReady) {
+			// Overflow safety: fall back to impostor instead of dropping trees.
+			emitImpostor = true;
+		}
+	}
+
+	if (emitImpostor) {
+		uint outSlot = 0u;
+		VisibleCounter.InterlockedAdd(0u, 1u, outSlot);
+		VisibleIndices[outSlot] = idx;
+	}
 }

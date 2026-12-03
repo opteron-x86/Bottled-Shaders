@@ -27,17 +27,22 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Core Library (100% OS- and shader-fork-agnostic C++23; zero D3D11/SKSE/CS headers)
 # ---------------------------------------------------------------------------
 add_library(streamlod_core STATIC
+    core/src/BosSwapCatalog.cpp
     core/src/BsaArchive.cpp
     core/src/Decompress.cpp
     core/src/DiskCache.cpp
     core/src/FoliageAlpha.cpp
     core/src/ImpostorCacheFormat.cpp
+    core/src/MeshOptimizerImpl.cpp
     core/src/MeshSimplifier.cpp
     core/src/NifLoader.cpp
     core/src/OctahedralMath.cpp
     core/src/PbrCatalog.cpp
     core/src/PluginScanner.cpp
+    core/src/StaticObjectTypes.cpp
+    core/src/TerrainBuilder.cpp
     core/src/TestSceneGenerator.cpp
+    core/src/TreeMeshCacheFormat.cpp
     core/src/Types.cpp
     core/src/WorldIndex.cpp
 )
@@ -91,13 +96,17 @@ if(STREAMLOD_BUILD_TESTS)
 
     add_executable(streamlod_tests
         tests/ActiveCellGridTests.cpp
+        tests/BosSwapCatalogTests.cpp
         tests/BsaNifTests.cpp
         tests/DecompressTests.cpp
         tests/DiskCacheTests.cpp
         tests/FoliageAlphaTests.cpp
         tests/ImpostorCacheFormatTests.cpp
+        tests/MeshSimplifierTests.cpp
         tests/OctahedralMathTests.cpp
         tests/PluginScannerTests.cpp
+        tests/StaticScannerTests.cpp
+        tests/TerrainWorldTests.cpp
         tests/TestSceneGeneratorTests.cpp
         tests/WorldIndexTests.cpp
     )

@@ -113,6 +113,12 @@ public:
         std::string_view vfsPrefix,
         std::string_view extension = {}) const;
 
+    // Fast non-recursive enumeration of top-level files directly under `Data/` (loose roots +
+    // root BSA entries) matching an optional case-insensitive suffix (e.g. "_swap.ini").
+    // Avoids walking hundreds of thousands of nested asset files under MO2 USVFS.
+    [[nodiscard]] std::vector<std::string> EnumerateRootFiles(
+        std::string_view suffix = {}) const;
+
     [[nodiscard]] std::size_t MountedBsaCount() const noexcept { return archives_.size(); }
 
 private:

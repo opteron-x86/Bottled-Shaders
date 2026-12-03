@@ -4,14 +4,18 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "streamlod/BsaArchive.h"
 #include "streamlod/Decompress.h"
+#include "streamlod/PathUtf8.h"
+#include "streamlod/TerrainBuilder.h"
 
 namespace streamlod
 {
@@ -19,7 +23,10 @@ namespace
 {
 constexpr std::uint32_t kRecFlagDeleted = 0x00000020u;
 constexpr std::uint32_t kRecFlagEslLight = 0x00000200u;
+constexpr std::uint32_t kRecFlagPersistent = 0x00000400u;
 constexpr std::uint32_t kRecFlagInitiallyDisabled = 0x00000800u;
+constexpr std::uint32_t kRecFlagIgnored = 0x00001000u;
+constexpr std::uint32_t kRecFlagHasDistantLod = 0x00008000u;
 constexpr std::uint32_t kRecFlagCompressed = 0x00040000u;
 
 constexpr std::size_t kRecordHeaderSize = 24u;
@@ -46,6 +53,24 @@ struct GrupHeader
     std::uint32_t unknown = 0u;
 };
 static_assert(sizeof(GrupHeader) == kRecordHeaderSize);
+
+struct WorldCellKey
+{
+    WorldspaceId worldspaceId = kInvalidFormId;
+    CellCoord cell{};
+
+    [[nodiscard]] constexpr bool operator==(const WorldCellKey&) const noexcept = default;
+};
+
+struct WorldCellKeyHash
+{
+    [[nodiscard]] std::size_t operator()(const WorldCellKey& k) const noexcept
+    {
+        std::size_t h = CellCoordHash{}(k.cell);
+        h ^= static_cast<std::size_t>(k.worldspaceId) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        return h;
+    }
+};
 
 [[nodiscard]] std::string_view TrimAscii(std::string_view s) noexcept
 {
@@ -75,7 +100,7 @@ static_assert(sizeof(GrupHeader) == kRecordHeaderSize);
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
 
-[[nodiscard]] std::string NormalizeTreeModelPath(std::string_view rawModl)
+[[nodiscard]] std::string NormalizeModelPath(std::string_view rawModl)
 {
     std::string norm = NormalizeVfsPath(rawModl);
     if (norm.empty())
@@ -89,6 +114,27 @@ static_assert(sizeof(GrupHeader) == kRecordHeaderSize);
         norm.insert(0, kMeshesPrefix);
     }
     return norm;
+}
+
+[[nodiscard]] std::string NormalizeTexturePath(std::string_view rawTex)
+{
+    std::string norm = NormalizeVfsPath(rawTex);
+    if (norm.empty())
+    {
+        return norm;
+    }
+    constexpr std::string_view kTexturesPrefix = "textures\\";
+    if (norm.size() < kTexturesPrefix.size() ||
+        std::string_view(norm).substr(0, kTexturesPrefix.size()) != kTexturesPrefix)
+    {
+        norm.insert(0, kTexturesPrefix);
+    }
+    return norm;
+}
+
+[[nodiscard]] bool IsValidWaterOrLandHeight(float v) noexcept
+{
+    return std::isfinite(v) && std::abs(v) < 10000000.0f;
 }
 
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadWholeFile(const std::filesystem::path& p)
@@ -113,7 +159,6 @@ static_assert(sizeof(GrupHeader) == kRecordHeaderSize);
     return bytes;
 }
 
-// Helper to iterate TES4 subrecords cleanly, handling `XXXX` oversized subrecords.
 template <typename Callback>
 void ForEachSubrecord(std::span<const std::uint8_t> payload, Callback&& cb)
 {
@@ -157,12 +202,21 @@ void ForEachSubrecord(std::span<const std::uint8_t> payload, Callback&& cb)
 
 [[nodiscard]] std::string ReadZString(std::span<const std::uint8_t> data)
 {
-    std::size_t len = data.size();
-    while (len > 0u && data[len - 1u] == 0u)
+    const char* begin = reinterpret_cast<const char*>(data.data());
+    const char* end = begin + data.size();
+    const char* nul = std::find(begin, end, '\0');
+    return std::string(begin, nul);
+}
+
+[[nodiscard]] std::string ReadFixedString260(std::span<const std::uint8_t> data, std::size_t slotIndex)
+{
+    const std::size_t offset = slotIndex * 260u;
+    if (offset >= data.size())
     {
-        --len;
+        return {};
     }
-    return std::string(reinterpret_cast<const char*>(data.data()), len);
+    const std::size_t maxLen = std::min<std::size_t>(260u, data.size() - offset);
+    return ReadZString(data.subspan(offset, maxLen));
 }
 
 [[nodiscard]] std::optional<std::span<const std::uint8_t>> ResolveRecordPayload(
@@ -189,6 +243,51 @@ void ForEachSubrecord(std::span<const std::uint8_t> payload, Callback&& cb)
     return std::span<const std::uint8_t>(scratchDecompressed);
 }
 
+void ParseModsSubrecord(
+    std::span<const std::uint8_t> subData,
+    const PluginSlot& selfSlot,
+    std::span<const PluginSlot* const> masterSlots,
+    std::vector<AlternateTextureSlot>& outSlots)
+{
+    if (subData.size() < 4u)
+    {
+        return;
+    }
+    std::uint32_t count = 0u;
+    std::memcpy(&count, subData.data(), 4u);
+    std::size_t pos = 4u;
+
+    for (std::uint32_t i = 0u; i < count && pos + 4u <= subData.size(); ++i)
+    {
+        std::uint32_t nameLen = 0u;
+        std::memcpy(&nameLen, subData.data() + pos, 4u);
+        pos += 4u;
+        if (nameLen > subData.size() - pos || (subData.size() - pos - nameLen) < 8u)
+        {
+            break;
+        }
+
+        std::string name(reinterpret_cast<const char*>(subData.data() + pos), nameLen);
+        while (!name.empty() && name.back() == '\0')
+        {
+            name.pop_back();
+        }
+        pos += nameLen;
+
+        std::uint32_t rawTxst = 0u;
+        std::uint32_t shapeIdx = 0u;
+        std::memcpy(&rawTxst, subData.data() + pos, 4u);
+        std::memcpy(&shapeIdx, subData.data() + pos + 4u, 4u);
+        pos += 8u;
+
+        AlternateTextureSlot slot{};
+        slot.shapeName = std::move(name);
+        slot.shapeIndex = shapeIdx;
+        slot.textureSetFormId = ResolvePluginFormId(rawTxst, selfSlot, masterSlots);
+        outSlots.push_back(std::move(slot));
+    }
+}
+
 struct ParsedTreeRecord
 {
     FormId formId = kInvalidFormId;
@@ -199,10 +298,49 @@ struct ParsedTreeRecord
     bool deleted = false;
 };
 
+struct ParsedStaticRecord
+{
+    FormId formId = kInvalidFormId;
+    BaseFormKind kind = BaseFormKind::Static;
+    std::string modelPath;
+    Aabb localBounds{};
+    StaticModelExtra extra{};
+    bool hasModel = false;
+    bool hasBounds = false;
+    bool hasMnam = false;
+    bool hasMods = false;
+    bool hasDnam = false;
+    bool deleted = false;
+};
+
+struct ParsedTxstRecord
+{
+    IndexedTextureSet data{};
+    bool deleted = false;
+};
+
+struct ParsedLtexRecord
+{
+    IndexedLandTexture data{};
+    bool deleted = false;
+};
+
+struct ParsedMatoRecord
+{
+    FormId formId = kInvalidFormId;
+    std::string editorIdLower;
+    bool deleted = false;
+};
+
 struct ParsedWorldRecord
 {
     WorldspaceId worldspaceId = kInvalidFormId;
     std::string editorId;
+    bool hasDefaultHeights = false;
+    float defaultLandHeight = -2048.0f;
+    float defaultWaterHeight = 0.0f;
+    WorldspaceId parentWorldspaceId = kInvalidFormId;
+    std::uint16_t parentUseFlags = 0u;
 };
 
 struct Pass1PluginOutput
@@ -210,31 +348,100 @@ struct Pass1PluginOutput
     bool loaded = false;
     std::vector<const PluginSlot*> masterSlots;
     std::vector<ParsedTreeRecord> trees;
+    std::vector<ParsedStaticRecord> statics;
+    std::vector<ParsedTxstRecord> txsts;
+    std::vector<ParsedLtexRecord> ltexs;
+    std::vector<ParsedMatoRecord> matos;
     std::vector<ParsedWorldRecord> worlds;
-    // Byte range of top-level WRLD GRUP in this plugin so Pass 2 jumps directly there without re-scanning.
     std::size_t wrldGrupOffset = 0u;
     std::size_t wrldGrupEnd = 0u;
+};
+
+enum class RefrTargetKind : std::uint8_t
+{
+    None = 0,
+    Tree = 1,
+    Static = 2,
 };
 
 struct ParsedRefrOp
 {
     WorldspaceId worldspaceId = kInvalidFormId;
     FormId refFormId = kInvalidFormId;
-    FormId baseTreeFormId = kInvalidFormId;
+    FormId baseFormId = kInvalidFormId;
     FormId enableParentFormId = kInvalidFormId;
     Vec3 position{};
     Vec3 rotation{};
     float scale = 1.0f;
     std::uint16_t flags = 0u;
-    bool hasBaseName = false;
-    bool hasData = false;
+    RefrTargetKind targetKind = RefrTargetKind::None;
     bool isDeletedTombstone = false;
+};
+
+struct ParsedCellInfo
+{
+    WorldspaceId worldspaceId = kInvalidFormId;
+    FormId cellFormId = kInvalidFormId;
+    CellCoord grid{};
+    float waterHeight = std::numeric_limits<float>::quiet_NaN();
+    bool hasGrid = false;
+    bool sawXclw = false;
+    bool hasWaterHeight = false;
+    bool isPersistentCell = false;
+};
+
+struct ParsedLandRecord
+{
+    WorldspaceId worldspaceId = kInvalidFormId;
+    FormId parentCellFormId = kInvalidFormId;
+    bool hasInlineGrid = false;
+    CellCoord inlineGrid{};
+    LandCellData data{};
 };
 
 struct Pass2PluginOutput
 {
     std::vector<ParsedRefrOp> ops;
+    std::vector<ParsedCellInfo> cells;
+    std::vector<ParsedLandRecord> lands;
 };
+
+template <typename RecordFn>
+void WalkTopLevelGrupRecords(
+    std::span<const std::uint8_t> fileBytes,
+    std::size_t grupStart,
+    std::size_t grupEnd,
+    FourCC expectedType,
+    RecordFn&& fn)
+{
+    std::size_t rPos = grupStart;
+    while (rPos + kRecordHeaderSize <= grupEnd)
+    {
+        RecordHeader rh{};
+        std::memcpy(&rh, fileBytes.data() + rPos, sizeof(rh));
+        if (rh.type == kTagGRUP)
+        {
+            GrupHeader subGh{};
+            std::memcpy(&subGh, fileBytes.data() + rPos, sizeof(subGh));
+            if (subGh.groupSize < kRecordHeaderSize || rPos + subGh.groupSize > grupEnd)
+            {
+                break;
+            }
+            rPos += subGh.groupSize;
+            continue;
+        }
+        const std::size_t nextRPos = rPos + kRecordHeaderSize + rh.dataSize;
+        if (nextRPos <= rPos || nextRPos > grupEnd)
+        {
+            break;
+        }
+        if (rh.type == expectedType)
+        {
+            fn(rh, fileBytes.subspan(rPos + kRecordHeaderSize, rh.dataSize));
+        }
+        rPos = nextRPos;
+    }
+}
 
 void ParseWrldTopGrupHeaders(
     std::span<const std::uint8_t> fileBytes,
@@ -265,7 +472,7 @@ void ParseWrldTopGrupHeaders(
         RecordHeader rh{};
         std::memcpy(&rh, fileBytes.data() + pos, sizeof(rh));
         const std::size_t nextPos = pos + kRecordHeaderSize + rh.dataSize;
-        if (nextPos > end)
+        if (nextPos <= pos || nextPos > end)
         {
             break;
         }
@@ -282,7 +489,26 @@ void ParseWrldTopGrupHeaders(
                     if (subTag == kTagEDID)
                     {
                         wr.editorId = ReadZString(subData);
-                        return false;
+                    }
+                    else if (subTag == kTagDNAM && subData.size() >= 8u)
+                    {
+                        float landH = -2048.0f;
+                        float waterH = 0.0f;
+                        std::memcpy(&landH, subData.data(), 4u);
+                        std::memcpy(&waterH, subData.data() + 4u, 4u);
+                        if (IsValidWaterOrLandHeight(landH)) wr.defaultLandHeight = landH;
+                        if (IsValidWaterOrLandHeight(waterH)) wr.defaultWaterHeight = waterH;
+                        wr.hasDefaultHeights = true;
+                    }
+                    else if (subTag == kTagWNAM && subData.size() >= 4u)
+                    {
+                        std::uint32_t rawParent = 0u;
+                        std::memcpy(&rawParent, subData.data(), 4u);
+                        wr.parentWorldspaceId = ResolvePluginFormId(rawParent, selfSlot, masterSlots);
+                    }
+                    else if (subTag == kTagPNAM && subData.size() >= 2u)
+                    {
+                        std::memcpy(&wr.parentUseFlags, subData.data(), 2u);
                     }
                     return true;
                 });
@@ -299,7 +525,7 @@ void ParseWrldTopGrupHeaders(
 Pass1PluginOutput RunPass1OnPlugin(
     const PluginSlot& selfSlot,
     const std::unordered_map<std::string, const PluginSlot*>& slotByLowerName,
-    bool scanTrees)
+    const PluginScanOptions& options)
 {
     Pass1PluginOutput out{};
     const auto fileBytesOpt = ReadWholeFile(selfSlot.fullPath);
@@ -310,7 +536,6 @@ Pass1PluginOutput RunPass1OnPlugin(
     const std::span<const std::uint8_t> fileBytes(*fileBytesOpt);
     out.loaded = true;
 
-    // 1. Parse TES4 header record to resolve MAST master table.
     RecordHeader tes4{};
     std::memcpy(&tes4, fileBytes.data(), sizeof(tes4));
     if (tes4.type != kTagTES4 || kRecordHeaderSize + tes4.dataSize > fileBytes.size())
@@ -333,7 +558,8 @@ Pass1PluginOutput RunPass1OnPlugin(
         });
     }
 
-    // 2. Walk top-level GRUPs, jumping over everything except TREE and WRLD in O(1).
+    const bool wantTxst = options.scanLandscape || options.scanStatics;
+
     std::size_t pos = kRecordHeaderSize + tes4.dataSize;
     while (pos + kRecordHeaderSize <= fileBytes.size())
     {
@@ -362,79 +588,251 @@ Pass1PluginOutput RunPass1OnPlugin(
         const std::size_t grupStart = pos + kRecordHeaderSize;
         const std::size_t grupEnd = pos + gh.groupSize;
 
-        if (gh.groupType == 0 && gh.label == kTagTREE && scanTrees)
+        if (gh.groupType == 0)
         {
-            std::size_t rPos = grupStart;
-            while (rPos + kRecordHeaderSize <= grupEnd)
+            if (gh.label == kTagTREE && options.scanTrees)
             {
-                RecordHeader rh{};
-                std::memcpy(&rh, fileBytes.data() + rPos, sizeof(rh));
-                if (rh.type == kTagGRUP)
-                {
-                    GrupHeader subGh{};
-                    std::memcpy(&subGh, fileBytes.data() + rPos, sizeof(subGh));
-                    if (subGh.groupSize < kRecordHeaderSize || rPos + subGh.groupSize > grupEnd)
-                    {
-                        break;
-                    }
-                    rPos += subGh.groupSize;
-                    continue;
-                }
-                const std::size_t nextRPos = rPos + kRecordHeaderSize + rh.dataSize;
-                if (nextRPos > grupEnd)
-                {
-                    break;
-                }
-                if (rh.type == kTagTREE)
-                {
-                    ParsedTreeRecord tr{};
-                    tr.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
-                    tr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
-                    if (!tr.deleted)
-                    {
-                        if (const auto payload = ResolveRecordPayload(
-                                rh, fileBytes.subspan(rPos + kRecordHeaderSize, rh.dataSize), scratch))
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagTREE,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        ParsedTreeRecord tr{};
+                        tr.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        tr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!tr.deleted && (rh.flags & kRecFlagIgnored) == 0u)
                         {
-                            ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
-                                if (subTag == kTagMODL)
-                                {
-                                    tr.modelPath = NormalizeTreeModelPath(ReadZString(subData));
-                                    tr.hasModel = !tr.modelPath.empty();
-                                }
-                                else if (subTag == kTagOBND && subData.size() >= 12u)
-                                {
-                                    std::int16_t b[6]{};
-                                    std::memcpy(b, subData.data(), 12u);
-                                    tr.localBounds = {};
-                                    tr.localBounds.Expand({
-                                        static_cast<float>(b[0]),
-                                        static_cast<float>(b[1]),
-                                        static_cast<float>(b[2])
-                                    });
-                                    tr.localBounds.Expand({
-                                        static_cast<float>(b[3]),
-                                        static_cast<float>(b[4]),
-                                        static_cast<float>(b[5])
-                                    });
-                                    tr.hasBounds = true;
-                                }
-                                return true;
-                            });
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagMODL)
+                                    {
+                                        tr.modelPath = NormalizeModelPath(ReadZString(subData));
+                                        tr.hasModel = !tr.modelPath.empty();
+                                    }
+                                    else if (subTag == kTagOBND && subData.size() >= 12u)
+                                    {
+                                        std::int16_t b[6]{};
+                                        std::memcpy(b, subData.data(), 12u);
+                                        tr.localBounds = {};
+                                        tr.localBounds.Expand({ static_cast<float>(b[0]), static_cast<float>(b[1]), static_cast<float>(b[2]) });
+                                        tr.localBounds.Expand({ static_cast<float>(b[3]), static_cast<float>(b[4]), static_cast<float>(b[5]) });
+                                        tr.hasBounds = true;
+                                    }
+                                    return true;
+                                });
+                            }
                         }
-                    }
-                    if (tr.formId != kInvalidFormId)
-                    {
-                        out.trees.push_back(std::move(tr));
-                    }
-                }
-                rPos = nextRPos;
+                        if (tr.formId != kInvalidFormId && (rh.flags & kRecFlagIgnored) == 0u)
+                        {
+                            out.trees.push_back(std::move(tr));
+                        }
+                    });
             }
-        }
-        else if (gh.groupType == 0 && gh.label == kTagWRLD)
-        {
-            out.wrldGrupOffset = grupStart;
-            out.wrldGrupEnd = grupEnd;
-            ParseWrldTopGrupHeaders(fileBytes, grupStart, grupEnd, selfSlot, out.masterSlots, out.worlds, scratch);
+            else if ((gh.label == kTagSTAT || gh.label == kTagMSTT || gh.label == kTagACTI) && options.scanStatics)
+            {
+                const BaseFormKind kind = (gh.label == kTagSTAT)
+                    ? BaseFormKind::Static
+                    : (gh.label == kTagMSTT ? BaseFormKind::MovableStatic : BaseFormKind::Activator);
+
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, gh.label,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedStaticRecord sr{};
+                        sr.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        sr.kind = kind;
+                        sr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        sr.extra.hasDistantLodFlag = (rh.flags & kRecFlagHasDistantLod) != 0u;
+
+                        if (!sr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagMODL)
+                                    {
+                                        sr.modelPath = NormalizeModelPath(ReadZString(subData));
+                                        sr.hasModel = !sr.modelPath.empty();
+                                    }
+                                    else if (subTag == kTagOBND && subData.size() >= 12u)
+                                    {
+                                        std::int16_t b[6]{};
+                                        std::memcpy(b, subData.data(), 12u);
+                                        sr.localBounds = {};
+                                        sr.localBounds.Expand({ static_cast<float>(b[0]), static_cast<float>(b[1]), static_cast<float>(b[2]) });
+                                        sr.localBounds.Expand({ static_cast<float>(b[3]), static_cast<float>(b[4]), static_cast<float>(b[5]) });
+                                        sr.hasBounds = true;
+                                    }
+                                    else if (subTag == kTagMODS)
+                                    {
+                                        sr.extra.alternateTextures.clear();
+                                        ParseModsSubrecord(subData, selfSlot, out.masterSlots, sr.extra.alternateTextures);
+                                        sr.hasMods = true;
+                                    }
+                                    else if (gh.label == kTagSTAT && subTag == kTagMNAM)
+                                    {
+                                        const std::string lod0 = NormalizeModelPath(ReadFixedString260(subData, 0u));
+                                        if (!lod0.empty())
+                                        {
+                                            sr.extra.lodMeshPath = lod0;
+                                            sr.hasMnam = true;
+                                        }
+                                    }
+                                    else if (gh.label == kTagSTAT && subTag == kTagDNAM && subData.size() >= 8u)
+                                    {
+                                        float maxAng = 0.0f;
+                                        std::uint32_t rawMato = 0u;
+                                        std::memcpy(&maxAng, subData.data(), 4u);
+                                        std::memcpy(&rawMato, subData.data() + 4u, 4u);
+                                        sr.extra.directionalMaxAngle = std::isfinite(maxAng) ? maxAng : 0.0f;
+                                        sr.extra.directionalMaterialId = ResolvePluginFormId(rawMato, selfSlot, out.masterSlots);
+                                        sr.hasDnam = true;
+                                    }
+                                    return true;
+                                });
+                            }
+                        }
+
+                        if (sr.formId != kInvalidFormId)
+                        {
+                            out.statics.push_back(std::move(sr));
+                        }
+                    });
+            }
+            else if (gh.label == kTagTXST && wantTxst)
+            {
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagTXST,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedTxstRecord tr{};
+                        tr.data.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        tr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!tr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                std::array<std::string, 8> slots{};
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagTX00) slots[0] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX01) slots[1] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX02) slots[2] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX03) slots[3] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX04) slots[4] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX05) slots[5] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX06) slots[6] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagTX07) slots[7] = NormalizeTexturePath(ReadZString(subData));
+                                    else if (subTag == kTagDNAM && subData.size() >= 2u)
+                                    {
+                                        std::memcpy(&tr.data.flags, subData.data(), 2u);
+                                    }
+                                    return true;
+                                });
+
+                                tr.data.diffusePath = std::move(slots[0]);
+                                tr.data.normalPath = std::move(slots[1]);
+                                tr.data.glowOrEnvPath = std::move(slots[3]);
+
+                                // Prefer an explicit *_rmaos.dds path across TX05 / TX02 / TX06 / TX07,
+                                // else TX05, else TX02.
+                                const std::size_t rmaosCandidates[4] = { 5u, 2u, 6u, 7u };
+                                for (const std::size_t c : rmaosCandidates)
+                                {
+                                    if (!slots[c].empty() && EndsWithAscii(slots[c], "_rmaos.dds"))
+                                    {
+                                        tr.data.rmaosOrSpecPath = slots[c];
+                                        break;
+                                    }
+                                }
+                                if (tr.data.rmaosOrSpecPath.empty())
+                                {
+                                    if (!slots[5].empty()) tr.data.rmaosOrSpecPath = std::move(slots[5]);
+                                    else if (!slots[2].empty()) tr.data.rmaosOrSpecPath = std::move(slots[2]);
+                                }
+                            }
+                        }
+                        if (tr.data.formId != kInvalidFormId)
+                        {
+                            out.txsts.push_back(std::move(tr));
+                        }
+                    });
+            }
+            else if (gh.label == kTagLTEX && options.scanLandscape)
+            {
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagLTEX,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedLtexRecord lr{};
+                        lr.data.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        lr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!lr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagTNAM && subData.size() >= 4u)
+                                    {
+                                        std::uint32_t rawTxst = 0u;
+                                        std::memcpy(&rawTxst, subData.data(), 4u);
+                                        lr.data.textureSetFormId = ResolvePluginFormId(rawTxst, selfSlot, out.masterSlots);
+                                    }
+                                    else if (subTag == kTagHNAM && subData.size() >= 2u)
+                                    {
+                                        if (subData.size() >= 3u)
+                                        {
+                                            lr.data.friction = subData[1];
+                                            lr.data.restitution = subData[2];
+                                        }
+                                        else
+                                        {
+                                            lr.data.friction = subData[0];
+                                            lr.data.restitution = subData[1];
+                                        }
+                                    }
+                                    else if (subTag == kTagSNAM && subData.size() >= 1u)
+                                    {
+                                        lr.data.specularExponent = subData[0];
+                                    }
+                                    return true;
+                                });
+                            }
+                        }
+                        if (lr.data.formId != kInvalidFormId)
+                        {
+                            out.ltexs.push_back(lr);
+                        }
+                    });
+            }
+            else if (gh.label == kTagMATO && options.scanStatics)
+            {
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagMATO,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedMatoRecord mr{};
+                        mr.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        mr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!mr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagEDID)
+                                    {
+                                        mr.editorIdLower = LowerAscii(ReadZString(subData));
+                                        return false;
+                                    }
+                                    return true;
+                                });
+                            }
+                        }
+                        if (mr.formId != kInvalidFormId)
+                        {
+                            out.matos.push_back(std::move(mr));
+                        }
+                    });
+            }
+            else if (gh.label == kTagWRLD)
+            {
+                out.wrldGrupOffset = grupStart;
+                out.wrldGrupEnd = grupEnd;
+                ParseWrldTopGrupHeaders(fileBytes, grupStart, grupEnd, selfSlot, out.masterSlots, out.worlds, scratch);
+            }
         }
 
         pos = grupEnd;
@@ -443,22 +841,129 @@ Pass1PluginOutput RunPass1OnPlugin(
     return out;
 }
 
-void WalkWorldChildrenForTreeRefrs(
+void ParseLandRecordPayload(
+    std::span<const std::uint8_t> payload,
+    const PluginSlot& selfSlot,
+    std::span<const PluginSlot* const> masterSlots,
+    LandCellData& out)
+{
+    out.colors.fill(255u);
+    out.baseTextures.fill(kInvalidFormId);
+
+    std::size_t currentAlphaLayerIdx = std::string::npos;
+
+    ForEachSubrecord(payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+        if (subTag == kTagVHGT)
+        {
+            if (TerrainBuilder::DecodeVhgtHeights(subData, out.heights))
+            {
+                out.hasHeights = true;
+            }
+        }
+        else if (subTag == kTagVNML && subData.size() >= kLandVertCount * 3u)
+        {
+            std::memcpy(out.normals.data(), subData.data(), kLandVertCount * 3u);
+            out.hasNormals = true;
+        }
+        else if (subTag == kTagVCLR && subData.size() >= kLandVertCount * 3u)
+        {
+            std::memcpy(out.colors.data(), subData.data(), kLandVertCount * 3u);
+            out.hasColors = true;
+        }
+        else if (subTag == kTagBTXT && subData.size() >= 8u)
+        {
+            std::uint32_t rawLtex = 0u;
+            std::memcpy(&rawLtex, subData.data(), 4u);
+            const std::uint8_t quad = subData[4];
+            if (quad < 4u)
+            {
+                FormId resolved = ResolvePluginFormId(rawLtex, selfSlot, masterSlots);
+                if (resolved == kInvalidFormId)
+                {
+                    resolved = kSkyrimDefaultLandTextureFormId;
+                }
+                out.baseTextures[quad] = resolved;
+            }
+            currentAlphaLayerIdx = std::string::npos;
+        }
+        else if (subTag == kTagATXT && subData.size() >= 8u)
+        {
+            std::uint32_t rawLtex = 0u;
+            std::uint16_t layerIndex = 0u;
+            std::memcpy(&rawLtex, subData.data(), 4u);
+            const std::uint8_t quad = subData[4];
+            std::memcpy(&layerIndex, subData.data() + 6u, 2u);
+            if (quad < 4u)
+            {
+                FormId resolved = ResolvePluginFormId(rawLtex, selfSlot, masterSlots);
+                if (resolved == kInvalidFormId)
+                {
+                    resolved = kSkyrimDefaultLandTextureFormId;
+                }
+                LandQuadLayer layer{};
+                layer.landTextureFormId = resolved;
+                layer.quadrant = quad;
+                layer.layerIndex = layerIndex;
+                currentAlphaLayerIdx = out.alphaLayers.size();
+                out.alphaLayers.push_back(layer);
+            }
+            else
+            {
+                currentAlphaLayerIdx = std::string::npos;
+            }
+        }
+        else if (subTag == kTagVTXT && currentAlphaLayerIdx < out.alphaLayers.size())
+        {
+            LandQuadLayer& layer = out.alphaLayers[currentAlphaLayerIdx];
+            for (std::size_t off = 0u; off + 8u <= subData.size(); off += 8u)
+            {
+                std::uint16_t vPos = 0u;
+                float opacity = 0.0f;
+                std::memcpy(&vPos, subData.data() + off, 2u);
+                std::memcpy(&opacity, subData.data() + off + 4u, 4u);
+                if (vPos < kLandQuadVertCount && std::isfinite(opacity))
+                {
+                    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+                    layer.weights[vPos] = static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+                }
+            }
+        }
+        return true;
+    });
+}
+
+struct Pass2WalkContext
+{
+    const PluginSlot& selfSlot;
+    std::span<const PluginSlot* const> masterSlots;
+    const std::unordered_set<FormId>& knownTreeIds;
+    const std::unordered_set<FormId>& knownStaticIds;
+    bool scanRefrs = true;
+    bool scanLandscape = true;
+    Pass2PluginOutput& out;
+    std::vector<std::uint8_t>& scratch;
+};
+
+void WalkWorldChildren(
     std::span<const std::uint8_t> fileBytes,
     std::size_t begin,
     std::size_t end,
     WorldspaceId currentWorld,
-    const PluginSlot& selfSlot,
-    std::span<const PluginSlot* const> masterSlots,
-    const std::unordered_set<FormId>& knownTreeIds,
-    std::vector<ParsedRefrOp>& outOps,
-    std::vector<std::uint8_t>& scratch,
+    FormId currentCellFormId,
+    bool hasCurrentCellGrid,
+    CellCoord currentCellGrid,
+    Pass2WalkContext& ctx,
     int depth)
 {
     if (depth > 12)
     {
         return;
     }
+
+    // Track last CELL seen at this GRUP level so the immediately following GRUP(6) knows its grid.
+    FormId lastCellFormId = currentCellFormId;
+    bool lastCellHasGrid = hasCurrentCellGrid;
+    CellCoord lastCellGrid = currentCellGrid;
 
     std::size_t pos = begin;
     while (pos + kRecordHeaderSize <= end)
@@ -477,24 +982,33 @@ void WalkWorldChildrenForTreeRefrs(
             const std::size_t childStart = pos + kRecordHeaderSize;
             const std::size_t childEnd = pos + gh.groupSize;
 
-            // Recurse into WorldChildren(1), ExteriorCellBlock(4), ExteriorCellSubBlock(5),
-            // CellChildren(6), CellPersistentChildren(8), CellTemporaryChildren(9).
             if (gh.groupType == 1)
             {
-                const WorldspaceId ws = ResolvePluginFormId(gh.label, selfSlot, masterSlots);
+                const WorldspaceId ws = ResolvePluginFormId(gh.label, ctx.selfSlot, ctx.masterSlots);
                 if (ws != kInvalidFormId)
                 {
-                    WalkWorldChildrenForTreeRefrs(
-                        fileBytes, childStart, childEnd, ws, selfSlot, masterSlots,
-                        knownTreeIds, outOps, scratch, depth + 1);
+                    WalkWorldChildren(
+                        fileBytes, childStart, childEnd, ws,
+                        kInvalidFormId, false, {}, ctx, depth + 1);
                 }
             }
-            else if (gh.groupType == 4 || gh.groupType == 5 ||
-                     gh.groupType == 6 || gh.groupType == 8 || gh.groupType == 9)
+            else if (gh.groupType == 4 || gh.groupType == 5)
             {
-                WalkWorldChildrenForTreeRefrs(
-                    fileBytes, childStart, childEnd, currentWorld, selfSlot, masterSlots,
-                    knownTreeIds, outOps, scratch, depth + 1);
+                WalkWorldChildren(
+                    fileBytes, childStart, childEnd, currentWorld,
+                    kInvalidFormId, false, {}, ctx, depth + 1);
+            }
+            else if (gh.groupType == 6 || gh.groupType == 8 || gh.groupType == 9)
+            {
+                const FormId groupCellId = ResolvePluginFormId(gh.label, ctx.selfSlot, ctx.masterSlots);
+                const bool gridMatches = lastCellHasGrid && (groupCellId == lastCellFormId);
+                WalkWorldChildren(
+                    fileBytes, childStart, childEnd, currentWorld,
+                    groupCellId != kInvalidFormId ? groupCellId : lastCellFormId,
+                    gridMatches,
+                    gridMatches ? lastCellGrid : CellCoord{},
+                    ctx,
+                    depth + 1);
             }
 
             pos = childEnd;
@@ -509,28 +1023,106 @@ void WalkWorldChildrenForTreeRefrs(
             break;
         }
 
-        if (rh.type == kTagREFR && currentWorld != kInvalidFormId)
+        if (rh.type == kTagCELL && currentWorld != kInvalidFormId && ctx.scanLandscape)
         {
-            const FormId refId = ResolvePluginFormId(rh.formId, selfSlot, masterSlots);
-            const bool isDeleted = (rh.flags & kRecFlagDeleted) != 0u;
+            const FormId cellId = ResolvePluginFormId(rh.formId, ctx.selfSlot, ctx.masterSlots);
+            lastCellFormId = cellId;
+            lastCellHasGrid = false;
+            lastCellGrid = {};
 
-            if (refId != kInvalidFormId)
+            if (cellId != kInvalidFormId &&
+                (rh.flags & (kRecFlagDeleted | kRecFlagIgnored)) == 0u)
+            {
+                if (const auto payload = ResolveRecordPayload(
+                        rh, fileBytes.subspan(pos + kRecordHeaderSize, rh.dataSize), ctx.scratch))
+                {
+                    ParsedCellInfo ci{};
+                    ci.worldspaceId = currentWorld;
+                    ci.cellFormId = cellId;
+                    ci.isPersistentCell = (rh.flags & kRecFlagPersistent) != 0u;
+
+                    ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                        if (subTag == kTagXCLC && subData.size() >= 8u)
+                        {
+                            std::memcpy(&ci.grid.x, subData.data(), 4u);
+                            std::memcpy(&ci.grid.y, subData.data() + 4u, 4u);
+                            ci.hasGrid = true;
+                        }
+                        else if (subTag == kTagXCLW && subData.size() >= 4u)
+                        {
+                            ci.sawXclw = true;
+                            float wh = 0.0f;
+                            std::memcpy(&wh, subData.data(), 4u);
+                            if (IsValidWaterOrLandHeight(wh))
+                            {
+                                ci.waterHeight = wh;
+                                ci.hasWaterHeight = true;
+                            }
+                        }
+                        return true;
+                    });
+
+                    if (ci.hasGrid && !ci.isPersistentCell)
+                    {
+                        lastCellHasGrid = true;
+                        lastCellGrid = ci.grid;
+                    }
+                    if (ci.hasGrid || ci.sawXclw)
+                    {
+                        ctx.out.cells.push_back(ci);
+                    }
+                }
+            }
+        }
+        else if (rh.type == kTagLAND && currentWorld != kInvalidFormId && ctx.scanLandscape)
+        {
+            if ((rh.flags & (kRecFlagDeleted | kRecFlagIgnored)) == 0u)
+            {
+                if (const auto payload = ResolveRecordPayload(
+                        rh, fileBytes.subspan(pos + kRecordHeaderSize, rh.dataSize), ctx.scratch))
+                {
+                    ParsedLandRecord lr{};
+                    lr.worldspaceId = currentWorld;
+                    lr.parentCellFormId = currentCellFormId;
+                    lr.hasInlineGrid = hasCurrentCellGrid;
+                    lr.inlineGrid = currentCellGrid;
+                    ParseLandRecordPayload(*payload, ctx.selfSlot, ctx.masterSlots, lr.data);
+                    if (lr.data.hasHeights || lr.data.hasNormals || lr.data.hasColors ||
+                        !lr.data.alphaLayers.empty() ||
+                        lr.data.baseTextures[0] != kInvalidFormId ||
+                        lr.data.baseTextures[1] != kInvalidFormId ||
+                        lr.data.baseTextures[2] != kInvalidFormId ||
+                        lr.data.baseTextures[3] != kInvalidFormId)
+                    {
+                        ctx.out.lands.push_back(std::move(lr));
+                    }
+                }
+            }
+        }
+        else if (rh.type == kTagREFR && currentWorld != kInvalidFormId && ctx.scanRefrs)
+        {
+            const FormId refId = ResolvePluginFormId(rh.formId, ctx.selfSlot, ctx.masterSlots);
+            const bool isDeleted = (rh.flags & kRecFlagDeleted) != 0u;
+            const bool isMasterOverride = ((rh.formId >> 24u) & 0xFFu) < ctx.masterSlots.size();
+
+            if (refId != kInvalidFormId && (rh.flags & kRecFlagIgnored) == 0u)
             {
                 if (isDeleted)
                 {
-                    // Deleted REFRs frequently omit NAME/DATA; record tombstone so merge removes
-                    // any previously placed tree with this FormID cleanly!
-                    ParsedRefrOp op{};
-                    op.worldspaceId = currentWorld;
-                    op.refFormId = refId;
-                    op.flags = static_cast<std::uint16_t>(PlacementFlags::Deleted);
-                    op.isDeletedTombstone = true;
-                    outOps.push_back(op);
+                    if (isMasterOverride)
+                    {
+                        ParsedRefrOp op{};
+                        op.worldspaceId = currentWorld;
+                        op.refFormId = refId;
+                        op.flags = static_cast<std::uint16_t>(PlacementFlags::Deleted);
+                        op.isDeletedTombstone = true;
+                        ctx.out.ops.push_back(op);
+                    }
                 }
                 else
                 {
                     const auto payload = ResolveRecordPayload(
-                        rh, fileBytes.subspan(pos + kRecordHeaderSize, rh.dataSize), scratch);
+                        rh, fileBytes.subspan(pos + kRecordHeaderSize, rh.dataSize), ctx.scratch);
                     if (payload)
                     {
                         ParsedRefrOp op{};
@@ -542,19 +1134,26 @@ void WalkWorldChildrenForTreeRefrs(
                             op.flags |= static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled);
                         }
 
-                        bool isKnownTree = false;
+                        bool hasBaseName = false;
+                        bool hasData = false;
                         ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
                             if (subTag == kTagNAME && subData.size() >= 4u)
                             {
                                 std::uint32_t rawName = 0u;
                                 std::memcpy(&rawName, subData.data(), 4u);
-                                op.baseTreeFormId = ResolvePluginFormId(rawName, selfSlot, masterSlots);
-                                op.hasBaseName = true;
-                                isKnownTree = knownTreeIds.contains(op.baseTreeFormId);
-                                if (!isKnownTree)
+                                op.baseFormId = ResolvePluginFormId(rawName, ctx.selfSlot, ctx.masterSlots);
+                                hasBaseName = true;
+                                if (ctx.knownTreeIds.contains(op.baseFormId))
                                 {
-                                    // Non-tree REFR: stop scanning subrecords immediately!
-                                    return false;
+                                    op.targetKind = RefrTargetKind::Tree;
+                                }
+                                else if (ctx.knownStaticIds.contains(op.baseFormId))
+                                {
+                                    op.targetKind = RefrTargetKind::Static;
+                                }
+                                else
+                                {
+                                    return false; // Neither tracked tree nor static -> stop scanning immediately!
                                 }
                             }
                             else if (subTag == kTagDATA && subData.size() >= 24u)
@@ -563,7 +1162,7 @@ void WalkWorldChildrenForTreeRefrs(
                                 std::memcpy(d, subData.data(), 24u);
                                 op.position = { d[0], d[1], d[2] };
                                 op.rotation = { d[3], d[4], d[5] };
-                                op.hasData = true;
+                                hasData = true;
                             }
                             else if (subTag == kTagXSCL && subData.size() >= 4u)
                             {
@@ -573,7 +1172,7 @@ void WalkWorldChildrenForTreeRefrs(
                             {
                                 std::uint32_t rawParent = 0u;
                                 std::memcpy(&rawParent, subData.data(), 4u);
-                                op.enableParentFormId = ResolvePluginFormId(rawParent, selfSlot, masterSlots);
+                                op.enableParentFormId = ResolvePluginFormId(rawParent, ctx.selfSlot, ctx.masterSlots);
                                 if ((subData[4] & 0x01u) != 0u)
                                 {
                                     op.flags |= static_cast<std::uint16_t>(PlacementFlags::EnableParentOpposite);
@@ -582,20 +1181,18 @@ void WalkWorldChildrenForTreeRefrs(
                             return true;
                         });
 
-                        if (isKnownTree && op.hasData)
+                        if (op.targetKind != RefrTargetKind::None && hasData)
                         {
-                            outOps.push_back(op);
+                            ctx.out.ops.push_back(op);
                         }
-                        else if (op.hasBaseName && !isKnownTree)
+                        else if (hasBaseName && op.targetKind == RefrTargetKind::None && isMasterOverride)
                         {
-                            // A later plugin swapped a former tree REFR's base object to a non-tree;
-                            // emit tombstone so we don't draw a tree over the replacement object.
                             ParsedRefrOp tomb{};
                             tomb.worldspaceId = currentWorld;
                             tomb.refFormId = refId;
                             tomb.flags = static_cast<std::uint16_t>(PlacementFlags::Deleted);
                             tomb.isDeletedTombstone = true;
-                            outOps.push_back(tomb);
+                            ctx.out.ops.push_back(tomb);
                         }
                     }
                 }
@@ -609,7 +1206,10 @@ void WalkWorldChildrenForTreeRefrs(
 Pass2PluginOutput RunPass2OnPlugin(
     const PluginSlot& selfSlot,
     const Pass1PluginOutput& p1,
-    const std::unordered_set<FormId>& knownTreeIds)
+    const std::unordered_set<FormId>& knownTreeIds,
+    const std::unordered_set<FormId>& knownStaticIds,
+    bool scanRefrs,
+    bool scanLandscape)
 {
     Pass2PluginOutput out{};
     if (!p1.loaded || p1.wrldGrupEnd <= p1.wrldGrupOffset)
@@ -625,16 +1225,26 @@ Pass2PluginOutput RunPass2OnPlugin(
     const std::span<const std::uint8_t> fileBytes(*fileBytesOpt);
     std::vector<std::uint8_t> scratch;
 
-    WalkWorldChildrenForTreeRefrs(
+    Pass2WalkContext ctx{
+        selfSlot,
+        p1.masterSlots,
+        knownTreeIds,
+        knownStaticIds,
+        scanRefrs,
+        scanLandscape,
+        out,
+        scratch
+    };
+
+    WalkWorldChildren(
         fileBytes,
         p1.wrldGrupOffset,
         p1.wrldGrupEnd,
         kInvalidFormId,
-        selfSlot,
-        p1.masterSlots,
-        knownTreeIds,
-        out.ops,
-        scratch,
+        kInvalidFormId,
+        false,
+        {},
+        ctx,
         0);
 
     return out;
@@ -681,7 +1291,6 @@ FormId ResolvePluginFormId(
     }
     else
     {
-        // High byte >= master count references a new form defined in this plugin itself.
         target = &selfSlot;
     }
 
@@ -692,7 +1301,6 @@ FormId ResolvePluginFormId(
 
     if (target->isLight)
     {
-        // Light ESL runtime FormIDs occupy 0xFE_XXX_YYY (12-bit light slot + 12-bit local ID).
         const std::uint32_t lightSlot = static_cast<std::uint32_t>(target->slotIndex) & 0xFFFu;
         return 0xFE000000u | (lightSlot << 12u) | (localId & 0x0FFFu);
     }
@@ -786,20 +1394,20 @@ std::vector<PluginSlot> PluginScanner::BuildLoadOrder(
     std::error_code ec;
     if (std::filesystem::is_directory(dataDir, ec))
     {
-        for (const auto& entry : std::filesystem::directory_iterator(dataDir, ec))
+        std::filesystem::directory_iterator dirIt(
+            dataDir, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::directory_iterator dirEnd;
+        for (; !ec && dirIt != dirEnd; dirIt.increment(ec))
         {
-            if (ec)
-            {
-                break;
-            }
-            if (!entry.is_regular_file(ec))
+            std::error_code fileEc;
+            if (!dirIt->is_regular_file(fileEc) || fileEc)
             {
                 continue;
             }
-            const std::string lower = LowerAscii(entry.path().filename().string());
+            const std::string lower = LowerAscii(PathToUtf8(dirIt->path().filename()));
             if (EndsWithAscii(lower, ".esm") || EndsWithAscii(lower, ".esp") || EndsWithAscii(lower, ".esl"))
             {
-                filesByLowerName.emplace(lower, entry.path());
+                filesByLowerName.emplace(lower, dirIt->path());
             }
         }
     }
@@ -927,7 +1535,7 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         workerCount, static_cast<std::uint32_t>(loadOrder.size()));
 
     // -----------------------------------------------------------------------
-    // Pass 1 (parallel): TES4 MAST tables, TREE definitions, and WRLD headers
+    // Pass 1 (parallel): TES4 MAST, TREE, STAT/MSTT/ACTI, TXST, LTEX, MATO, WRLD
     // -----------------------------------------------------------------------
     std::vector<Pass1PluginOutput> pass1(loadOrder.size());
     {
@@ -944,15 +1552,34 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                     {
                         break;
                     }
-                    pass1[i] = RunPass1OnPlugin(loadOrder[i], slotByLowerName, options.scanTrees);
+                    pass1[i] = RunPass1OnPlugin(loadOrder[i], slotByLowerName, options);
                 }
             });
         }
     }
 
-    // Merge Pass 1 in exact load order (later plugins override earlier TREE models & WRLD EDIDs).
+    // Merge Pass 1 in exact load order.
+    struct MergedWorldMeta
+    {
+        std::string editorId;
+        bool hasDefaultHeights = false;
+        float defaultLandHeight = -2048.0f;
+        float defaultWaterHeight = 0.0f;
+        WorldspaceId parentWorldspaceId = kInvalidFormId;
+        std::uint16_t parentUseFlags = 0u;
+    };
+
+    struct MergedStaticEntry
+    {
+        IndexedBaseModel model{};
+        StaticModelExtra extra{};
+    };
+
     std::unordered_map<FormId, IndexedBaseModel> mergedTrees;
-    std::unordered_map<WorldspaceId, std::string> mergedWorldNames;
+    std::unordered_map<FormId, MergedStaticEntry> mergedStatics;
+    std::unordered_map<FormId, std::string> mergedMatoEdids;
+    std::unordered_map<WorldspaceId, MergedWorldMeta> mergedWorlds;
+
     for (std::size_t i = 0; i < loadOrder.size(); ++i)
     {
         if (!pass1[i].loaded)
@@ -964,10 +1591,60 @@ PluginScanResult PluginScanner::ScanLoadOrder(
 
         for (const ParsedWorldRecord& wr : pass1[i].worlds)
         {
-            auto& name = mergedWorldNames[wr.worldspaceId];
-            if (!wr.editorId.empty() || name.empty())
+            MergedWorldMeta& wm = mergedWorlds[wr.worldspaceId];
+            if (!wr.editorId.empty() || wm.editorId.empty())
             {
-                name = wr.editorId;
+                wm.editorId = wr.editorId;
+            }
+            if (wr.hasDefaultHeights)
+            {
+                wm.defaultLandHeight = wr.defaultLandHeight;
+                wm.defaultWaterHeight = wr.defaultWaterHeight;
+                wm.hasDefaultHeights = true;
+            }
+            if (wr.parentWorldspaceId != kInvalidFormId)
+            {
+                wm.parentWorldspaceId = wr.parentWorldspaceId;
+            }
+            if (wr.parentUseFlags != 0u)
+            {
+                wm.parentUseFlags = wr.parentUseFlags;
+            }
+        }
+
+        for (const ParsedTxstRecord& tr : pass1[i].txsts)
+        {
+            if (tr.deleted)
+            {
+                result.index.textureSets.erase(tr.data.formId);
+            }
+            else
+            {
+                result.index.textureSets[tr.data.formId] = tr.data;
+            }
+        }
+
+        for (const ParsedLtexRecord& lr : pass1[i].ltexs)
+        {
+            if (lr.deleted)
+            {
+                result.index.landTextures.erase(lr.data.formId);
+            }
+            else
+            {
+                result.index.landTextures[lr.data.formId] = lr.data;
+            }
+        }
+
+        for (const ParsedMatoRecord& mr : pass1[i].matos)
+        {
+            if (mr.deleted)
+            {
+                mergedMatoEdids.erase(mr.formId);
+            }
+            else if (!mr.editorIdLower.empty())
+            {
+                mergedMatoEdids[mr.formId] = mr.editorIdLower;
             }
         }
 
@@ -990,13 +1667,77 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                 model.localBounds = tr.localBounds;
             }
         }
+
+        for (const ParsedStaticRecord& sr : pass1[i].statics)
+        {
+            if (sr.deleted)
+            {
+                mergedStatics.erase(sr.formId);
+                continue;
+            }
+            MergedStaticEntry& entry = mergedStatics[sr.formId];
+            entry.model.baseFormId = sr.formId;
+            entry.model.kind = sr.kind;
+            if (sr.hasModel)
+            {
+                entry.model.modelPath = sr.modelPath;
+            }
+            if (sr.hasBounds)
+            {
+                entry.model.localBounds = sr.localBounds;
+            }
+            entry.extra.hasDistantLodFlag = sr.extra.hasDistantLodFlag;
+            if (sr.hasMnam)
+            {
+                entry.extra.lodMeshPath = sr.extra.lodMeshPath;
+            }
+            if (sr.hasMods)
+            {
+                entry.extra.alternateTextures = sr.extra.alternateTextures;
+            }
+            if (sr.hasDnam)
+            {
+                entry.extra.directionalMaterialId = sr.extra.directionalMaterialId;
+                entry.extra.directionalMaxAngle = sr.extra.directionalMaxAngle;
+            }
+        }
     }
 
-    // Assign compact dense modelIndex [0..M-1] for valid TREE base forms with non-empty model paths.
-    std::unordered_map<FormId, std::uint32_t> treeFormToModelIndex;
+    // Resolve parent worldspace default heights when PNAM bit 0 (UseLandData) is set.
+    for (auto& [wsId, wm] : mergedWorlds)
+    {
+        (void)wsId;
+        if (!wm.hasDefaultHeights &&
+            wm.parentWorldspaceId != kInvalidFormId &&
+            (wm.parentUseFlags & 0x0001u) != 0u)
+        {
+            if (const auto pIt = mergedWorlds.find(wm.parentWorldspaceId); pIt != mergedWorlds.end())
+            {
+                wm.defaultLandHeight = pIt->second.defaultLandHeight;
+                wm.defaultWaterHeight = pIt->second.defaultWaterHeight;
+            }
+        }
+    }
+
+    // Resolve directional snow flag from MATO EditorIDs for STAT records.
+    for (auto& [fid, entry] : mergedStatics)
+    {
+        (void)fid;
+        if (entry.extra.directionalMaterialId != kInvalidFormId)
+        {
+            const auto mIt = mergedMatoEdids.find(entry.extra.directionalMaterialId);
+            if (mIt != mergedMatoEdids.end() && mIt->second.find("snow") != std::string::npos)
+            {
+                entry.extra.isDirectionalSnow = true;
+            }
+        }
+    }
+
+    // Assign compact dense modelIndex [0..M-1]: TREE models first, then qualifying STAT/MSTT/ACTI models.
+    // Parallel `staticExtras` matches `models` 1-to-1 so `extraIndex == modelIndex`.
+    std::unordered_map<FormId, std::uint32_t> formToModelIndex;
     std::unordered_set<FormId> knownTreeIds;
-    treeFormToModelIndex.reserve(mergedTrees.size());
-    knownTreeIds.reserve(mergedTrees.size());
+    std::unordered_set<FormId> knownStaticIds;
 
     std::vector<FormId> sortedTreeIds;
     sortedTreeIds.reserve(mergedTrees.size());
@@ -1009,21 +1750,60 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     }
     std::sort(sortedTreeIds.begin(), sortedTreeIds.end());
 
-    result.index.models.reserve(sortedTreeIds.size());
+    std::vector<FormId> sortedStaticIds;
+    sortedStaticIds.reserve(mergedStatics.size());
+    for (const auto& [fid, entry] : mergedStatics)
+    {
+        if (IsQualifyingStaticModel(entry.model, entry.extra, options.staticMinSpan))
+        {
+            sortedStaticIds.push_back(fid);
+        }
+    }
+    std::sort(sortedStaticIds.begin(), sortedStaticIds.end());
+
+    const std::size_t totalModels = sortedTreeIds.size() + sortedStaticIds.size();
+    result.index.models.reserve(totalModels);
+    result.index.staticExtras.reserve(totalModels);
+    formToModelIndex.reserve(totalModels);
+    knownTreeIds.reserve(sortedTreeIds.size());
+    knownStaticIds.reserve(sortedStaticIds.size());
+
     for (const FormId fid : sortedTreeIds)
     {
         const std::uint32_t idx = static_cast<std::uint32_t>(result.index.models.size());
-        treeFormToModelIndex.emplace(fid, idx);
+        formToModelIndex.emplace(fid, idx);
         knownTreeIds.insert(fid);
         result.index.models.push_back(std::move(mergedTrees[fid]));
+        result.index.staticExtras.emplace_back();
     }
-    result.stats.treeModelsFound = result.index.models.size();
+
+    for (const FormId fid : sortedStaticIds)
+    {
+        if (formToModelIndex.contains(fid))
+        {
+            continue;
+        }
+        const std::uint32_t idx = static_cast<std::uint32_t>(result.index.models.size());
+        formToModelIndex.emplace(fid, idx);
+        knownStaticIds.insert(fid);
+        auto& entry = mergedStatics[fid];
+        result.index.models.push_back(std::move(entry.model));
+        result.index.staticExtras.push_back(std::move(entry.extra));
+    }
+
+    result.stats.treeModelsFound = knownTreeIds.size();
+    result.stats.staticModelsFound = knownStaticIds.size();
+    result.stats.textureSetsFound = result.index.textureSets.size();
+    result.stats.landTexturesFound = result.index.landTextures.size();
 
     // -----------------------------------------------------------------------
-    // Pass 2 (parallel): Exterior WRLD REFR placements + Deleted tombstones
+    // Pass 2 (parallel): Exterior WRLD CELL/LAND + REFR placements & tombstones
     // -----------------------------------------------------------------------
+    const bool wantRefrs = !knownTreeIds.empty() || !knownStaticIds.empty();
+    const bool needPass2 = wantRefrs || options.scanLandscape;
+
     std::vector<Pass2PluginOutput> pass2(loadOrder.size());
-    if (options.scanTrees && !knownTreeIds.empty())
+    if (needPass2)
     {
         std::atomic<std::size_t> nextIdx{ 0u };
         std::vector<std::jthread> workers;
@@ -1038,36 +1818,102 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                     {
                         break;
                     }
-                    pass2[i] = RunPass2OnPlugin(loadOrder[i], pass1[i], knownTreeIds);
+                    pass2[i] = RunPass2OnPlugin(
+                        loadOrder[i],
+                        pass1[i],
+                        knownTreeIds,
+                        knownStaticIds,
+                        wantRefrs,
+                        options.scanLandscape);
                 }
             });
         }
     }
 
-    // Deterministic load-order override merge across all plugins.
+    // Deterministic load-order override merge for REFRs (trees & statics).
     struct ResolvedRef
     {
         WorldspaceId worldspaceId = kInvalidFormId;
         WorldPlacement placement{};
     };
-    std::unordered_map<FormId, ResolvedRef> winningRefs;
-    winningRefs.reserve(65536u);
+    std::unordered_map<FormId, ResolvedRef> winningTreeRefs;
+    std::unordered_map<FormId, ResolvedRef> winningStaticRefs;
+    winningTreeRefs.reserve(65536u);
+    if (!knownStaticIds.empty())
+    {
+        winningStaticRefs.reserve(131072u);
+    }
+
+    // Deterministic load-order merge for CELL metadata (grid + XCLW water height) and LAND records.
+    struct MergedCellMeta
+    {
+        WorldspaceId worldspaceId = kInvalidFormId;
+        CellCoord grid{};
+        float waterHeight = std::numeric_limits<float>::quiet_NaN();
+        bool hasGrid = false;
+        bool hasWaterHeight = false;
+    };
+    std::unordered_map<FormId, MergedCellMeta> cellMetaByFormId;
+    std::unordered_map<WorldCellKey, float, WorldCellKeyHash> cellWaterByCoord;
+    std::unordered_map<WorldCellKey, LandCellData, WorldCellKeyHash> winningLands;
 
     for (const Pass2PluginOutput& p2 : pass2)
+    {
+        for (const ParsedCellInfo& ci : p2.cells)
+        {
+            MergedCellMeta& cm = cellMetaByFormId[ci.cellFormId];
+            cm.worldspaceId = ci.worldspaceId;
+            if (ci.hasGrid && !ci.isPersistentCell)
+            {
+                cm.grid = ci.grid;
+                cm.hasGrid = true;
+            }
+            if (ci.sawXclw)
+            {
+                if (ci.hasWaterHeight)
+                {
+                    cm.waterHeight = ci.waterHeight;
+                    cm.hasWaterHeight = true;
+                }
+                else
+                {
+                    cm.waterHeight = std::numeric_limits<float>::quiet_NaN();
+                    cm.hasWaterHeight = false;
+                }
+            }
+            if (cm.hasGrid)
+            {
+                const WorldCellKey key{ cm.worldspaceId, cm.grid };
+                if (cm.hasWaterHeight)
+                {
+                    cellWaterByCoord[key] = cm.waterHeight;
+                }
+                else if (ci.sawXclw)
+                {
+                    cellWaterByCoord.erase(key);
+                }
+            }
+        }
+    }
+
+    for (Pass2PluginOutput& p2 : pass2)
     {
         for (const ParsedRefrOp& op : p2.ops)
         {
             if (op.isDeletedTombstone)
             {
-                if (winningRefs.erase(op.refFormId) > 0u)
+                const std::size_t removed =
+                    winningTreeRefs.erase(op.refFormId) +
+                    winningStaticRefs.erase(op.refFormId);
+                if (removed > 0u)
                 {
                     ++result.stats.deletedOverridesApplied;
                 }
                 continue;
             }
 
-            const auto mIt = treeFormToModelIndex.find(op.baseTreeFormId);
-            if (mIt == treeFormToModelIndex.end())
+            const auto mIt = formToModelIndex.find(op.baseFormId);
+            if (mIt == formToModelIndex.end())
             {
                 continue;
             }
@@ -1082,28 +1928,119 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             pl.scale = std::clamp(op.scale, 0.05f, 20.0f);
             pl.flags = op.flags;
 
-            winningRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
+            if (op.targetKind == RefrTargetKind::Tree)
+            {
+                winningStaticRefs.erase(op.refFormId);
+                winningTreeRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
+            }
+            else if (op.targetKind == RefrTargetKind::Static)
+            {
+                winningTreeRefs.erase(op.refFormId);
+                winningStaticRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
+            }
+        }
+
+        for (ParsedLandRecord& lr : p2.lands)
+        {
+            bool hasCoord = lr.hasInlineGrid;
+            CellCoord coord = lr.inlineGrid;
+            if (!hasCoord && lr.parentCellFormId != kInvalidFormId)
+            {
+                if (const auto cIt = cellMetaByFormId.find(lr.parentCellFormId);
+                    cIt != cellMetaByFormId.end() && cIt->second.hasGrid)
+                {
+                    coord = cIt->second.grid;
+                    hasCoord = true;
+                }
+            }
+            if (!hasCoord)
+            {
+                continue;
+            }
+
+            lr.data.cell = coord;
+            const WorldCellKey key{ lr.worldspaceId, coord };
+            if (!lr.data.hasHeights)
+            {
+                if (auto prevIt = winningLands.find(key); prevIt != winningLands.end() && prevIt->second.hasHeights)
+                {
+                    // Paint-only LAND override: preserve prior heights (and normals if omitted).
+                    LandCellData& dst = prevIt->second;
+                    if (lr.data.hasNormals)
+                    {
+                        dst.normals = lr.data.normals;
+                        dst.hasNormals = true;
+                    }
+                    if (lr.data.hasColors)
+                    {
+                        dst.colors = lr.data.colors;
+                        dst.hasColors = true;
+                    }
+                    for (std::size_t q = 0u; q < 4u; ++q)
+                    {
+                        if (lr.data.baseTextures[q] != kInvalidFormId)
+                        {
+                            dst.baseTextures[q] = lr.data.baseTextures[q];
+                        }
+                    }
+                    if (!lr.data.alphaLayers.empty())
+                    {
+                        dst.alphaLayers = std::move(lr.data.alphaLayers);
+                    }
+                    continue;
+                }
+            }
+            winningLands[key] = std::move(lr.data);
         }
     }
 
-    // Group surviving placements into per-worldspace sections.
-    std::unordered_map<WorldspaceId, std::size_t> wsIndexById;
-    for (auto& [refId, entry] : winningRefs)
+    // Apply winning cell XCLW water heights onto winning LAND cells.
+    for (auto& [key, lc] : winningLands)
     {
-        (void)refId;
-        auto [it, inserted] = wsIndexById.emplace(entry.worldspaceId, result.index.worldspaces.size());
+        if (const auto wIt = cellWaterByCoord.find(key); wIt != cellWaterByCoord.end())
+        {
+            lc.waterHeight = wIt->second;
+        }
+        else
+        {
+            lc.waterHeight = std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+
+    // Group surviving trees, statics, and LAND cells into per-worldspace sections.
+    std::unordered_map<WorldspaceId, std::size_t> wsIndexById;
+    auto getOrCreateWs = [&](WorldspaceId wsId) -> WorldspaceSection& {
+        auto [it, inserted] = wsIndexById.emplace(wsId, result.index.worldspaces.size());
         if (inserted)
         {
             WorldspaceSection sec{};
-            sec.worldspaceId = entry.worldspaceId;
-            const auto nameIt = mergedWorldNames.find(entry.worldspaceId);
-            if (nameIt != mergedWorldNames.end())
+            sec.worldspaceId = wsId;
+            if (const auto mIt = mergedWorlds.find(wsId); mIt != mergedWorlds.end())
             {
-                sec.editorId = nameIt->second;
+                sec.editorId = mIt->second.editorId;
+                sec.defaultLandHeight = mIt->second.defaultLandHeight;
+                sec.defaultWaterHeight = mIt->second.defaultWaterHeight;
             }
             result.index.worldspaces.push_back(std::move(sec));
         }
-        result.index.worldspaces[it->second].placements.push_back(entry.placement);
+        return result.index.worldspaces[it->second];
+    };
+
+    for (auto& [refId, entry] : winningTreeRefs)
+    {
+        (void)refId;
+        getOrCreateWs(entry.worldspaceId).placements.push_back(entry.placement);
+    }
+
+    for (auto& [refId, entry] : winningStaticRefs)
+    {
+        (void)refId;
+        getOrCreateWs(entry.worldspaceId).staticPlacements.push_back(entry.placement);
+    }
+
+    for (auto& [key, lc] : winningLands)
+    {
+        getOrCreateWs(key.worldspaceId).landCells.push_back(std::move(lc));
     }
 
     std::sort(
@@ -1115,7 +2052,9 @@ PluginScanResult PluginScanner::ScanLoadOrder(
 
     result.index.FinalizeSpatialBuckets();
     result.stats.worldspacesFound = static_cast<std::uint32_t>(result.index.worldspaces.size());
-    result.stats.placementsResolved = winningRefs.size();
+    result.stats.placementsResolved = winningTreeRefs.size();
+    result.stats.staticPlacementsResolved = winningStaticRefs.size();
+    result.stats.landCellsResolved = winningLands.size();
 
     const auto t1 = std::chrono::steady_clock::now();
     result.stats.elapsedMilliseconds =

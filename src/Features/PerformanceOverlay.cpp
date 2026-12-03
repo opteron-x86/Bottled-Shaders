@@ -23,6 +23,7 @@
 #include "Feature.h"
 #include "Features/PerformanceOverlay/ABTesting/ABTestAggregator.h"
 #include "Features/PerformanceOverlay/ABTesting/ABTesting.h"
+#include "Features/StreamLOD.h"
 #include "Features/Upscaling.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
@@ -838,6 +839,11 @@ void PerformanceOverlay::ConvertABTestResultsToRows(const std::vector<Aggregated
 				case SpecialShaderType::Other:
 					row.tooltip = "Frame time not attributed to any measured shader type. This includes UI, post-processing, engine work, and any GPU activity not directly measured by the overlay.";
 					break;
+				case SpecialShaderType::LOD:
+					row.tooltip = "StreamLOD GPU terrain, static object, 3D tree, and octahedral impostor passes.";
+					break;
+				default:
+					break;
 				}
 			}
 		}
@@ -1506,11 +1512,15 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildDrawCallTableColumns(const Me
 					ImGui::PushStyleColor(ImGuiCol_Text, theme.StatusPalette.Disable);
 				bool wasEnabled = row.enabled;
 				if (Util::Selectable(row.label.c_str(), false)) {
-					auto maybeType = magic_enum::enum_cast<RE::BSShader::Type>(row.shaderType);
-					if (maybeType.has_value()) {
-						auto classIndex = magic_enum::enum_integer(*maybeType) - 1;
-						if (classIndex >= 0 && classIndex < magic_enum::enum_integer(RE::BSShader::Type::Total) - 1) {
-							HandleShaderToggle(row, wasEnabled);
+					if (row.shaderType == magic_enum::enum_integer(SpecialShaderType::LOD)) {
+						HandleShaderToggle(row, wasEnabled);
+					} else {
+						auto maybeType = magic_enum::enum_cast<RE::BSShader::Type>(row.shaderType);
+						if (maybeType.has_value()) {
+							auto classIndex = magic_enum::enum_integer(*maybeType) - 1;
+							if (classIndex >= 0 && classIndex < magic_enum::enum_integer(RE::BSShader::Type::Total) - 1) {
+								HandleShaderToggle(row, wasEnabled);
+							}
 						}
 					}
 				}
@@ -1560,7 +1570,8 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildDrawCallTableColumns(const Me
 	columns.push_back(ColumnConfig{
 		legends.frameTime.header,
 		MakeMetricColumn(theme, [](const DrawCallRow& row) { return row.frameTime; }, [](const auto& theme, float value, const DrawCallRow& row) {
-			if (magic_enum::enum_cast<SpecialShaderType>(row.shaderType).has_value()) {
+			if (magic_enum::enum_cast<SpecialShaderType>(row.shaderType).has_value() &&
+				row.shaderType != magic_enum::enum_integer(SpecialShaderType::LOD)) {
 				return theme.Palette.Text;
 			}
 			return Util::GetThresholdColor(value, PerformanceOverlay::Settings::kFrameTimeGoodThreshold, PerformanceOverlay::Settings::kFrameTimeWarningThreshold, theme.StatusPalette.SuccessColor, theme.StatusPalette.Warning, theme.StatusPalette.Error); }, [](float /*value*/, const DrawCallRow& row) { return Util::FormatMilliseconds(row.frameTime) + " (" + Util::FormatPercent(row.percent) + ")"; }, legends.frameTime.tooltip), [](const DrawCallRow& a, const DrawCallRow& b, bool asc) { return asc ? (a.percent < b.percent) : (a.percent > b.percent); }, [legends]() {
@@ -1573,7 +1584,8 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildDrawCallTableColumns(const Me
 	columns.push_back(ColumnConfig{
 		legends.costPerCall.header,
 		MakeMetricColumn(theme, [](const DrawCallRow& row) { return row.costPerCall; }, [](const auto& theme, float value, const DrawCallRow& row) {
-			if (magic_enum::enum_cast<SpecialShaderType>(row.shaderType).has_value()) {
+			if (magic_enum::enum_cast<SpecialShaderType>(row.shaderType).has_value() &&
+				row.shaderType != magic_enum::enum_integer(SpecialShaderType::LOD)) {
 				return theme.Palette.Text;
 			}
 			return Util::GetThresholdColor(value, PerformanceOverlay::Settings::kCostPerCallGoodThreshold, PerformanceOverlay::Settings::kCostPerCallWarningThreshold, theme.StatusPalette.SuccessColor, theme.StatusPalette.Warning, theme.StatusPalette.Error); }, [](float value, const DrawCallRow&) { return (value < PerformanceOverlay::Settings::kMicrosecondThreshold && value > 0.0f) ? Util::FormatMicroseconds(value * 1000.0f) : Util::FormatMilliseconds(value); }, legends.costPerCall.tooltip), [](const DrawCallRow& a, const DrawCallRow& b, bool asc) { return asc ? (a.costPerCall < b.costPerCall) : (a.costPerCall > b.costPerCall); }, [legends]() {
@@ -1647,11 +1659,41 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 		measuredSum += frameTime;
 	});
 
+	globals::profiler->KeepActive();
+
+	int lodDrawCalls = 0;
+	if (globals::features::streamLOD.loaded) {
+		const int lodTypeInt = magic_enum::enum_integer(SpecialShaderType::LOD);
+		lodDrawCalls = static_cast<int>(globals::features::streamLOD.GetLastFrameDrawCalls());
+		const float lodFrameTime = globals::features::streamLOD.GetLastFrameGpuTimeMs();
+		const float lodPercent = smoothedFrameTime > 0.0f ? (lodFrameTime / smoothedFrameTime) * 100.0f : 0.0f;
+		const float lodCostPerCall = lodDrawCalls > 0 ? (lodFrameTime / static_cast<float>(lodDrawCalls)) : 0.0f;
+		std::optional<float> lodTestFrameTime, lodTestCostPerCall;
+		if (auto itLod = this->testData.find(lodTypeInt); itLod != this->testData.end()) {
+			lodTestFrameTime = itLod->second.frameTime;
+			lodTestCostPerCall = itLod->second.costPerCall;
+		}
+		mainRows.push_back({
+			"LOD:",
+			lodTypeInt,
+			lodDrawCalls,
+			lodFrameTime,
+			lodPercent,
+			lodCostPerCall,
+			"StreamLOD GPU terrain, static object, 3D tree, and octahedral impostor passes. Click to toggle StreamLOD.",
+			globals::features::streamLOD.settings.Enabled,
+			lodTestFrameTime,
+			lodTestCostPerCall });
+	}
+
 	auto [otherFrameTime, otherPercent, totalCostPerCall] = CalculateSummaryData(smoothedFrameTime, measuredSum);
 	if (std::abs(otherFrameTime) < 1e-4f)
 		otherFrameTime = 0.0f;
+	const int totalDrawCalls = static_cast<int>(globals::state->GetTotalSmoothedDrawCalls()) + lodDrawCalls;
+	if (totalDrawCalls > 0) {
+		totalCostPerCall = Util::CalculateCostPerCall(smoothedFrameTime, static_cast<float>(totalDrawCalls));
+	}
 
-	globals::profiler->KeepActive();
 	float csPassesTime = globals::profiler->GetTotalTimeMs();
 	float csPercent = smoothedFrameTime > 0.0f ? (csPassesTime / smoothedFrameTime) * 100.0f : 0.0f;
 	float presentTime = CalculatePresentTime(Util::CalculateOtherFrameTime(smoothedFrameTime, measuredSum));
@@ -1690,7 +1732,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 	float totalPercent = 100.0f;
 
 	DrawCallRow totalRow = {
-		"Total:", magic_enum::enum_integer(SpecialShaderType::Total), static_cast<int>(globals::state->GetTotalSmoothedDrawCalls()), totalFrameTime, totalPercent,
+		"Total:", magic_enum::enum_integer(SpecialShaderType::Total), totalDrawCalls, totalFrameTime, totalPercent,
 		totalCostPerCall,
 		std::string("Total frame time."),
 		true, totalTestFrameTime, totalTestCostPerCall
@@ -1765,6 +1807,33 @@ std::function<void(int, int, const DrawCallRow&)> PerformanceOverlay::CreateTabl
   */
 void PerformanceOverlay::HandleShaderToggle(const DrawCallRow& row, bool wasEnabled)
 {
+	if (row.shaderType == magic_enum::enum_integer(SpecialShaderType::LOD)) {
+		if (!globals::features::streamLOD.loaded) {
+			return;
+		}
+		bool isDisabling = wasEnabled;
+		float prevFrameTime = row.frameTime;
+		float prevCostPerCall = row.costPerCall;
+
+		float smoothedFrameTime = static_cast<float>(this->state.smoothFrameTimeMs);
+		float measuredSum = 0.0f;
+		globals::state->ForEachShaderTypeWithMetrics([&measuredSum]([[maybe_unused]] auto type, [[maybe_unused]] int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, [[maybe_unused]] float percent, [[maybe_unused]] float costPerCall) {
+			measuredSum += frameTime;
+		});
+		auto [otherFrameTime, otherPercent, totalCostPerCall] = CalculateSummaryData(smoothedFrameTime, measuredSum);
+
+		globals::features::streamLOD.settings.Enabled = !wasEnabled;
+
+		if (isDisabling) {
+			this->UpdateShaderTestData(row.shaderType, prevFrameTime, prevCostPerCall);
+			this->testData[magic_enum::enum_integer(SpecialShaderType::Total)] = { smoothedFrameTime, totalCostPerCall, 100.0f };
+			this->testData[magic_enum::enum_integer(SpecialShaderType::Other)] = { otherFrameTime, 0.0f, otherPercent };
+			this->testDataSource = TestDataSource::ManualShaderToggle;
+			QueryPerformanceCounter(&this->testDataLastUpdated);
+		}
+		return;
+	}
+
 	auto maybeType = magic_enum::enum_cast<RE::BSShader::Type>(row.shaderType);
 	if (!maybeType.has_value()) {
 		return;

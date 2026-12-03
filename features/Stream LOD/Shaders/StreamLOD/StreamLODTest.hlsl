@@ -17,7 +17,7 @@
 #include "Common/SharedData.hlsli"
 #include "StreamLOD/Common.hlsli"
 
-// Byte-for-byte match with `StreamLOD::RenderParamsCB`.
+// Byte-for-byte match with `StreamLOD::RenderParamsCB` (96 bytes).
 cbuffer RenderParams : register(b0)
 {
 	float4 FogNearColorAndValid; // rgb = near fog color, w = fogValid (0/1)
@@ -25,8 +25,9 @@ cbuffer RenderParams : register(b0)
 	float4 FogParam;             // x = near/(far-near), y = 1/(far-near), z = fogPower, w = fogMax
 	int2 ActiveGridOrigin;
 	uint ActiveGridLength;
-	uint RenderFlags;      // bit 0 = reverseZ, bit 1 = inReflection
-	float4 ImpostorTuning; // unused by M0 test scene; keeps 80-byte cbuffer parity with StreamLOD::RenderParamsCB
+	uint RenderFlags;            // bit 0 = reverseZ, bit 1 = inReflection
+	float4 ImpostorTuning;       // unused by M0 test scene; keeps 96-byte cbuffer parity with StreamLOD::RenderParamsCB
+	float4 CrossFadeParams;      // unused by M0 test scene
 };
 
 struct VS_OUTPUT

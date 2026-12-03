@@ -39,7 +39,12 @@ struct alignas(16) GpuCullParamsCB
 	std::uint32_t activeMaskLo = 0u;
 	std::uint32_t activeMaskHi = 0u;
 	std::uint32_t instanceCount = 0u;
-	std::uint32_t flags = 0u; // bit 0=frustum, bit 1=reverseZ, bit 2=checkModelMeta, bit 3=checkVisibilityBits
+	std::uint32_t flags = 0u; // bit 0=frustum, bit 1=reverseZ, bit 2=checkModelMeta, bit 3=checkVisibilityBits, bit 4=mesh3DEnabled, bit 5=impostorsEnabled
+
+	float mesh3DMaxDist = 0.0f;
+	float mesh3DFadeStart = 0.0f;
+	std::uint32_t mesh3DBucketCount = 0u;
+	std::uint32_t mesh3DReserved = 0u;
 };
 STATIC_ASSERT_ALIGNAS_16(GpuCullParamsCB);
 
@@ -50,6 +55,15 @@ struct CullDispatchInput
 	host::HiZSnapshot hiZ{};
 	ID3D11ShaderResourceView* modelMetaSRV = nullptr;
 	ID3D11ShaderResourceView* enableVisibilitySRV = nullptr;
+	ID3D11ShaderResourceView* tree3DBucketsSRV = nullptr;
+	ID3D11UnorderedAccessView* mesh3DVisibleIndicesUAV = nullptr;
+	ID3D11UnorderedAccessView* mesh3DModelCountsUAV = nullptr;
+	ID3D11Buffer* perFrameOverride = nullptr;
+	std::uint32_t mesh3DBucketCount = 0u;
+	float mesh3DMaxDist = 0.0f;
+	float mesh3DFadeWidth = 4096.0f;
+	bool enableImpostors = true;
+	bool enableMesh3D = false;
 	float maxRenderDistance = 120000.0f;
 	float minRenderDistance = 0.0f;
 	float projScale = 1080.0f;

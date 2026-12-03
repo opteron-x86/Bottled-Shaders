@@ -24,6 +24,7 @@ using FourCC = std::uint32_t;
            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(tag[3])) << 24u);
 }
 
+// Record types
 inline constexpr FourCC kTagTES4 = MakeFourCC("TES4");
 inline constexpr FourCC kTagGRUP = MakeFourCC("GRUP");
 inline constexpr FourCC kTagWRLD = MakeFourCC("WRLD");
@@ -31,17 +32,46 @@ inline constexpr FourCC kTagCELL = MakeFourCC("CELL");
 inline constexpr FourCC kTagREFR = MakeFourCC("REFR");
 inline constexpr FourCC kTagTREE = MakeFourCC("TREE");
 inline constexpr FourCC kTagSTAT = MakeFourCC("STAT");
+inline constexpr FourCC kTagMSTT = MakeFourCC("MSTT");
+inline constexpr FourCC kTagACTI = MakeFourCC("ACTI");
 inline constexpr FourCC kTagLAND = MakeFourCC("LAND");
 inline constexpr FourCC kTagLTEX = MakeFourCC("LTEX");
+inline constexpr FourCC kTagTXST = MakeFourCC("TXST");
+inline constexpr FourCC kTagMATO = MakeFourCC("MATO");
 
+// Subrecord types
 inline constexpr FourCC kTagMAST = MakeFourCC("MAST");
 inline constexpr FourCC kTagEDID = MakeFourCC("EDID");
 inline constexpr FourCC kTagMODL = MakeFourCC("MODL");
+inline constexpr FourCC kTagMODS = MakeFourCC("MODS");
 inline constexpr FourCC kTagOBND = MakeFourCC("OBND");
 inline constexpr FourCC kTagNAME = MakeFourCC("NAME");
 inline constexpr FourCC kTagDATA = MakeFourCC("DATA");
+inline constexpr FourCC kTagDNAM = MakeFourCC("DNAM");
+inline constexpr FourCC kTagHNAM = MakeFourCC("HNAM");
+inline constexpr FourCC kTagSNAM = MakeFourCC("SNAM");
+inline constexpr FourCC kTagTNAM = MakeFourCC("TNAM");
+inline constexpr FourCC kTagMNAM = MakeFourCC("MNAM");
+inline constexpr FourCC kTagWNAM = MakeFourCC("WNAM");
+inline constexpr FourCC kTagPNAM = MakeFourCC("PNAM");
 inline constexpr FourCC kTagXSCL = MakeFourCC("XSCL");
 inline constexpr FourCC kTagXESP = MakeFourCC("XESP");
+inline constexpr FourCC kTagXCLC = MakeFourCC("XCLC");
+inline constexpr FourCC kTagXCLW = MakeFourCC("XCLW");
+inline constexpr FourCC kTagVHGT = MakeFourCC("VHGT");
+inline constexpr FourCC kTagVNML = MakeFourCC("VNML");
+inline constexpr FourCC kTagVCLR = MakeFourCC("VCLR");
+inline constexpr FourCC kTagBTXT = MakeFourCC("BTXT");
+inline constexpr FourCC kTagATXT = MakeFourCC("ATXT");
+inline constexpr FourCC kTagVTXT = MakeFourCC("VTXT");
+inline constexpr FourCC kTagTX00 = MakeFourCC("TX00");
+inline constexpr FourCC kTagTX01 = MakeFourCC("TX01");
+inline constexpr FourCC kTagTX02 = MakeFourCC("TX02");
+inline constexpr FourCC kTagTX03 = MakeFourCC("TX03");
+inline constexpr FourCC kTagTX04 = MakeFourCC("TX04");
+inline constexpr FourCC kTagTX05 = MakeFourCC("TX05");
+inline constexpr FourCC kTagTX06 = MakeFourCC("TX06");
+inline constexpr FourCC kTagTX07 = MakeFourCC("TX07");
 inline constexpr FourCC kTagXXXX = MakeFourCC("XXXX");
 
 // Active load order slot descriptor for a plugin (normal 8-bit prefix or ESL 0xFExxx prefix).
@@ -63,8 +93,9 @@ struct PluginSlot
 struct PluginScanOptions
 {
     bool scanTrees = true;
-    bool scanStatics = false;   // Enabled in M3
-    bool scanLandscape = false; // Enabled in M2
+    bool scanStatics = true;          // M3: STAT / MSTT / ACTI + MODS / MNAM / DNAM / OBND
+    bool scanLandscape = true;        // M2: TXST / LTEX / WRLD DNAM / CELL XCLW / LAND
+    float staticMinSpan = 128.0f;     // Minimum bounding span for non-HasDistantLOD static models
     std::uint32_t workerThreads = 0u; // 0 = auto hardware_concurrency
 };
 
@@ -76,6 +107,11 @@ struct PluginScanStats
     std::uint64_t treeModelsFound = 0u;
     std::uint64_t placementsResolved = 0u;
     std::uint64_t deletedOverridesApplied = 0u;
+    std::uint64_t textureSetsFound = 0u;
+    std::uint64_t landTexturesFound = 0u;
+    std::uint64_t landCellsResolved = 0u;
+    std::uint64_t staticModelsFound = 0u;
+    std::uint64_t staticPlacementsResolved = 0u;
     double elapsedMilliseconds = 0.0;
 };
 
@@ -88,8 +124,9 @@ struct PluginScanResult
 };
 
 // Parallel raw TES4 (.esm/.esp/.esl) scanner.
-// Scans active load orders in 2 parallel passes (Pass 1: TES4/TREE/WRLD, Pass 2: exterior REFR +
-// Deleted tombstones) and resolves winning overrides into a spatially bucketed WorldIndex.
+// Pass 1 (parallel): TES4 MAST, TREE, STAT/MSTT/ACTI, TXST, LTEX, MATO, and WRLD headers (EDID/DNAM/WNAM/PNAM).
+// Pass 2 (parallel): Exterior WRLD CELL (XCLC/XCLW), LAND (VHGT/VNML/VCLR/BTXT/ATXT/VTXT),
+//                    and REFR placements + Deleted tombstones for both trees and qualifying statics.
 class PluginScanner
 {
 public:
@@ -111,7 +148,7 @@ public:
     [[nodiscard]] static std::vector<LoadOrderPluginStamp> CollectPluginStamps(
         std::span<const PluginSlot> loadOrder);
 
-    // Scans active plugins in load order and populates a finalized WorldIndex.
+    // Scans active plugins in load order and populates a finalized WorldIndex (v2).
     [[nodiscard]] PluginScanResult ScanLoadOrder(
         const std::filesystem::path& dataDir,
         std::span<const PluginSlot> loadOrder,

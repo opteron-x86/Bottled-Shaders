@@ -4,18 +4,26 @@
 #include <winrt/base.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "StreamLOD/GpuCullPipeline.h"
 #include "StreamLOD/GpuImpostorBaker.h"
+#include "StreamLOD/GpuStaticObjectManager.h"
+#include "StreamLOD/GpuTerrainManager.h"
+#include "StreamLOD/GpuTree3DManager.h"
 #include "StreamLOD/HostBridge.h"
+#include "streamlod/BosSwapCatalog.h"
 #include "streamlod/BsaArchive.h"
 #include "streamlod/PbrCatalog.h"
 #include "streamlod/PluginScanner.h"
@@ -42,7 +50,7 @@ public:
 	virtual std::string GetDisplayName() override { return T("feature.stream_lod.name", "Stream LOD"); }
 	virtual inline std::string GetShortName() override { return "StreamLOD"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "STREAM_LOD"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
+	virtual std::string_view GetCategory() const override { return streamlod::host::GetStreamLodFeatureCategory(); }
 
 	virtual bool HasShaderDefine(RE::BSShader::Type) override { return false; }
 
@@ -74,14 +82,50 @@ public:
 		// Milestone 1a — Octahedral Tree Impostor LOD (default active mode)
 		bool EnableTreeImpostors = true;
 		bool SuppressVanillaTreeLOD = true;
+		bool EnableBosSwaps = true;
+		bool EnableDepthPrepass = true;
+		uint32_t DepthPrepassMode = 1u; // 0 = Off, 1 = Terrain & Trees Only (~0.2 ms), 2 = Full (Terrain + Trees + Statics)
 		uint32_t ImpostorQualityPreset = static_cast<uint32_t>(ImpostorQuality::Balanced);
-		uint32_t MaxImpostorSlices = 512u;
-		uint32_t MaxBakesPerFrame = 1u;
+		uint32_t MaxImpostorSlices = 512u; // 0 = Unlimited (up to 2048)
+		uint32_t MaxBakesPerFrame = 2u;
 		bool PrewarmCurrentWorldspace = false;
 		float MinTreeSpan = 200.0f;
-		float ImpostorAlphaCutoff = 0.45f;
+		float ImpostorAlphaCutoff = 0.35f;
 		float ImpostorParallaxStrength = 0.65f;
 		float ImpostorFadeInSeconds = 0.35f;
+		float ActiveCellFadeSeconds = 0.35f; // Smooth screen-door fade-out across 5x5 cell handoff (0 = instant)
+
+		// Milestone 1b — Tier-0 Near-Ring 3D Tree Mesh LOD (5-12 cells)
+		bool EnableTree3DMeshes = true;
+		float Tree3DMaxDistance = 28000.0f; // 0 = Unlimited (full MaxRenderDistance)
+		float Tree3DFadeWidth = 4096.0f;
+		float Tree3DTriangleRatio = 0.35f;
+		uint32_t MaxTree3DModels = 96u; // 0 = Unlimited (all unique models in active worldspace)
+		bool RenderTree3DInReflections = false;
+
+		// Milestone 2 — GPU Terrain Geometry Clipmap (CDLOD) + Runtime Virtual Texturing (RVT)
+		bool EnableTerrainLOD = true;
+		bool SuppressVanillaTerrainLOD = true;
+		bool EnableTerrainRvt = true;
+		bool EnableNearTerrainRvt = true;
+		bool EnableDistantWater = false; // Keep false while native BSWaterShader distant water is active
+		uint32_t TerrainRvtBakesPerFrame = 6u;
+		uint32_t TerrainRvtPageCount = 256u;
+		uint32_t TerrainNearRvtResolution = 512u; // 256 (Balanced) or 512 (High, 8u/texel)
+		uint32_t TerrainNearRvtPageCount = 128u;
+		float TerrainMicroDetailStrength = 0.55f;
+
+		// Milestone 3 — GPU-Instanced Static Object LOD (Mountains, Rocks, Architecture)
+		bool EnableStaticObjectLOD = true;
+		bool SuppressVanillaObjectLOD = true;
+		uint32_t MaxStaticModels = 1024u; // 0 = Unlimited (up to 4096 unique static variants in LRU pool)
+		float StaticTriangleRatio = 1.0f; // 100% full geometry by default (meshoptimizer used when dialed down)
+		float StaticFarLodDistance = 36000.0f; // Distance beyond which static meshes use border-locked far LOD1 (0 = Off)
+		float StaticFarLodRatio = 0.25f;       // Triangle budget for far LOD1 index buffer (0.10..1.0)
+		float StaticMaxDistance = 0.0f;   // 0 = Unlimited (full MaxRenderDistance)
+		float StaticMinPixelSize = 3.5f;
+		bool PreferAuthoredStaticLod = false;
+		bool RenderStaticsInReflections = false;
 
 		// Milestone 0 — Rendering Proof-of-Concept mode (diagnostic test scene)
 		bool EnableTestScene = false;
@@ -94,16 +138,12 @@ public:
 		bool EnableFrustumCulling = true;
 		bool EnableActiveCellCulling = true;
 		bool EnableHiZCulling = true;
-		float MaxRenderDistance = 160000.0f;
+		float MaxRenderDistance = 320000.0f;
 		float MinPixelSize = 1.5f;
 		float OcclusionBias = 0.001f;
 
 		// Render pass integration
 		bool EnableReflectionsPass = true;
-
-		// Independent native LOD suppression toggles (M2 / M3)
-		bool SuppressVanillaTerrainLOD = false;
-		bool SuppressVanillaObjectLOD = false;
 	};
 
 	Settings settings{};
@@ -120,15 +160,39 @@ public:
 	virtual void DataLoaded() override;
 	virtual void ReflectionsPrepass() override;
 
+	/** @brief Executes StreamLOD depth prepass inside Main_RenderDepth so volumetric mist/godrays/SSGI occlude against LOD trees. */
+	void RenderDepthPrepass(bool a1 = false, bool a2 = false);
+
 	/** @brief Executes StreamLOD GPU cull + indirect deferred draw inside Deferred::Main_RenderWorld_BlendedDecals. */
 	void RenderDeferred();
 
 	/** @brief Renders StreamLOD into water reflection cubemaps using the forward pixel shader permutation. */
 	void RenderReflections(RE::NiCamera* reflectionCamera);
 
-	/** @brief Hook for suppressing vanilla `.btt` distant tree draw calls when M1a is active. */
+	/** @brief Effective depth prepass mode (0 = Off, 1 = Terrain & Trees Only, 2 = Full incl. Statics). */
+	[[nodiscard]] uint32_t GetEffectiveDepthPrepassMode() const noexcept
+	{
+		return settings.EnableDepthPrepass ? std::min(settings.DepthPrepassMode, 2u) : 0u;
+	}
+
+	/** @brief Primary-view draw calls submitted by StreamLOD during the latest rendered frame (for Performance Overlay). */
+	[[nodiscard]] uint32_t GetLastFrameDrawCalls() const noexcept { return lastFrameDrawCalls_; }
+
+	/** @brief Returns true iff a StreamLOD::* profiler pass is actively scheduled under current settings. */
+	[[nodiscard]] bool IsProfilerPassActive(std::string_view passName) const noexcept;
+
+	/** @brief Summed GPU time (ms) of all active StreamLOD::* profiler passes (for Performance Overlay). */
+	[[nodiscard]] float GetLastFrameGpuTimeMs() const;
+
+	/** @brief Hooks for suppressing vanilla `.btt` distant trees and running StreamLOD's depth prepass. */
 	struct Hooks
 	{
+		struct Main_RenderDepth
+		{
+			static void thunk(bool a1, bool a2);
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
 		template <int N>
 		struct BSBatchRenderer__RenderPassImmediately
 		{
@@ -136,37 +200,61 @@ public:
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
+		using RenderPassDirect = BSBatchRenderer__RenderPassImmediately<0>;
 		using RenderPass1 = BSBatchRenderer__RenderPassImmediately<1>;
 		using RenderPass2 = BSBatchRenderer__RenderPassImmediately<2>;
+		using RenderPass3 = BSBatchRenderer__RenderPassImmediately<3>;
+		using RenderPass4 = BSBatchRenderer__RenderPassImmediately<4>;
 
 		static void Install();
 	};
 
 private:
-	// Constant buffer shared byte-for-byte with `StreamLODTest.hlsl` & `TreeImpostor.hlsl` (`cbuffer RenderParams : register(b0)`).
+	enum class TreePassKind : uint8_t
+	{
+		DepthPrepass = 0,
+		DeferredColor = 1,
+		Reflections = 2
+	};
+
+	// Constant buffer shared byte-for-byte with `StreamLODTest.hlsl`, `TreeImpostor.hlsl`, & `Tree3D.hlsl` (`cbuffer RenderParams : register(b0)`).
 	struct alignas(16) RenderParamsCB
 	{
-		float fogNearColor[4]{};   // rgb = near fog color, w = fogValid (0/1)
-		float fogFarColor[4]{};    // rgb = far fog color, w = debugColorByCell (0/1)
-		float fogParam[4]{};       // x = near/(far-near), y = 1/(far-near), z = fogPower, w = fogMax
+		float fogNearColor[4]{};    // rgb = near fog color, w = fogValid (0/1)
+		float fogFarColor[4]{};     // rgb = far fog color, w = debugColorByCell (0/1)
+		float fogParam[4]{};        // x = near/(far-near), y = 1/(far-near), z = fogPower, w = fogMax
 		int32_t activeGridOriginX = 0;
 		int32_t activeGridOriginY = 0;
 		uint32_t activeGridLength = 0u;
-		uint32_t flags = 0u;       // bit 0 = reverseZ, bit 1 = inReflection
-		float impostorTuning[4]{}; // x = alphaCutoff, y = parallaxStrength, z = fadeInSeconds, w = sheetResolution
+		uint32_t flags = 0u;        // bit 0 = reverseZ, bit 1 = inReflection
+		float impostorTuning[4]{};  // x = alphaCutoff, y = parallaxStrength, z = fadeInSeconds, w = sheetResolution
+		float crossFadeParams[4]{}; // x = fadeStart, y = invFadeWidth (0=off), z = fadeEnd, w = unused
+		float currentTimer = 0.0f;
+		uint32_t ditherFrameCount = 0u;
+		float timingReserved[2]{};
 	};
 	STATIC_ASSERT_ALIGNAS_16(RenderParamsCB);
+
+	// Per-active-cell smooth fade-out factors packed as float4[16] (`cbuffer CellFadeParams : register(b2)`).
+	struct alignas(16) CellFadeCB
+	{
+		float cellFade[64]{};
+	};
+	STATIC_ASSERT_ALIGNAS_16(CellFadeCB);
 
 	struct WorldDataBundle
 	{
 		streamlod::WorldIndex index;
 		std::shared_ptr<const streamlod::VirtualFileSystem> vfs;
 		std::shared_ptr<const streamlod::TruePbrCatalog> pbrCatalog;
+		std::shared_ptr<const streamlod::BosSwapCatalog> bosCatalog;
 		double loadMilliseconds = 0.0;
 		bool loadedFromCache = false;
 		uint32_t pluginsScanned = 0u;
 		uint32_t bsasMounted = 0u;
 		uint32_t pbrRulesLoaded = 0u;
+		uint32_t bosFilesParsed = 0u;
+		uint32_t bosRulesLoaded = 0u;
 	};
 
 	struct EnableParentLink
@@ -178,35 +266,159 @@ private:
 		bool initiallyDisabled = false;
 	};
 
+	static constexpr uint32_t kVisReadbackSlots = 3u;
+	static constexpr uint32_t kMaxReadbackBuckets = 2048u;
+
+	struct VisReadbackSlot
+	{
+		winrt::com_ptr<ID3D11Buffer> staging;
+		uint32_t submitFrame = UINT32_MAX;
+		uint32_t bucketCount = 0u;
+		bool hasImpostors = false;
+		bool fromPrepass = false;
+		bool pending = false;
+	};
+
+	enum class AutotestPhase : uint8_t
+	{
+		Idle = 0,
+		WaitMainMenuAndLoadSave,
+		WaitWorldReady,
+		WaitResident,
+		StartStep,
+		WaitStepSaveLoad,
+		WaitSettle,
+		Completed
+	};
+
+	struct AutotestStepConfig
+	{
+		std::string name;
+		std::string loadSave;
+		json settingsPatch = json::object();
+		uint32_t settleFrames = 45u;
+		bool screenshot = true;
+	};
+
+	struct AutotestState
+	{
+		AutotestPhase phase = AutotestPhase::Idle;
+		uint32_t pollCounter = 0u;
+		bool dataLoaded = false;
+		std::chrono::steady_clock::time_point dataLoadedTime{};
+
+		std::filesystem::path configPath;
+		std::filesystem::path outputDirAbs;
+		std::string runId;
+		std::string loadSave;
+		std::string activeLoadedSave;
+		double mainMenuDelaySeconds = 2.5;
+		double waitWorldTimeoutSeconds = 90.0;
+		uint32_t waitResidentMinModels = 1u;
+		bool waitTerrainAtlas = false;
+		uint32_t waitStaticMinModels = 0u;
+		double waitResidentTimeoutSeconds = 30.0;
+		bool restoreSettingsOnFinish = true;
+		bool quitWhenDone = true;
+		std::vector<AutotestStepConfig> steps;
+
+		Settings savedSettings{};
+
+		bool mainMenuSeen = false;
+		std::chrono::steady_clock::time_point mainMenuSeenTime{};
+		bool saveLoadRequested = false;
+		bool stepLoadSawLoadingMenu = false;
+		streamlod::Vec3 stepLoadStartCam{};
+		uint32_t stepLoadReadyFrames = 0u;
+		std::chrono::steady_clock::time_point phaseStartTime{};
+		uint32_t worldReadyFrames = 0u;
+		std::size_t currentStepIndex = 0u;
+		uint32_t stepSettleFrames = 0u;
+		double stepGpuMsSum = 0.0;
+		uint32_t stepGpuMsSamples = 0u;
+		std::unordered_map<std::string, double> stepPassGpuMsSum;
+		std::unordered_map<std::string, uint32_t> stepPassGpuMsSamples;
+
+		json stepResults = json::array();
+	};
+
 	void StartAsyncWorldDiscovery(bool forceRescan = false);
 	void PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11DeviceContext* ctx);
 	void ActivateWorldspace(ID3D11Device* device, ID3D11DeviceContext* ctx, streamlod::WorldspaceId worldspaceId);
 	void UpdateEnableParentBitset(ID3D11DeviceContext* ctx, bool forceUpdate);
+	void BuildActiveCellFadeState(
+		const streamlod::ActiveCellGrid& liveGrid,
+		float nowTimer,
+		streamlod::ActiveCellGrid& outCullGrid,
+		CellFadeCB& outFadeCB);
 
 	bool CreateQuadAndTestMeshResources(ID3D11Device* device);
 	bool CreatePipelineStates(ID3D11Device* device);
+	bool CreateVisibilityReadbackResources(ID3D11Device* device);
+	void PollVisibilityReadbacks(ID3D11DeviceContext* ctx, uint32_t currentFrame);
+	void SubmitVisibilityReadback(
+		ID3D11DeviceContext* ctx,
+		uint32_t currentFrame,
+		bool has3DResident,
+		bool drawImpostors,
+		bool fromPrepass);
 	bool EnsureTestSceneUploaded(ID3D11Device* device);
 	void RebuildTestSceneAround(const streamlod::Vec3& anchor);
 	streamlod::adapter::ImpostorBakeConfig BuildBakerConfig() const;
+	streamlod::adapter::Tree3DConfig BuildTree3DConfig() const;
+	streamlod::adapter::TerrainConfig BuildTerrainConfig() const;
+	streamlod::adapter::StaticObjectConfig BuildStaticObjectConfig() const;
 
-	void RenderTreeImpostorsPass(ID3D11Device* device, ID3D11DeviceContext* ctx, RE::NiCamera* cam, bool deferredPass, bool reverseZ);
+	void ApplyAutotestSettings(const json& mergedJson);
+	void TickAutotest();
+	void FinishAutotest(const std::string& status, const std::string& error);
+
+	void RenderWorldPass(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		RE::NiCamera* cam,
+		TreePassKind passKind,
+		bool reverseZ,
+		ID3D11Buffer* perFrameOverride = nullptr,
+		bool* outDrewDepth = nullptr,
+		bool* outHas3D = nullptr,
+		bool* outDrawImpostors = nullptr);
 	void RenderTestScenePass(ID3D11Device* device, ID3D11DeviceContext* ctx, RE::NiCamera* cam, bool deferredPass, bool reverseZ);
 
 	ID3D11VertexShader* GetTestVS();
 	ID3D11PixelShader* GetTestPS(bool deferredPass, bool reverseZ);
 	ID3D11VertexShader* GetTreeImpostorVS();
 	ID3D11PixelShader* GetTreeImpostorPS(bool deferredPass, bool reverseZ);
+	ID3D11PixelShader* GetTreeImpostorDepthPS(bool reverseZ);
+	ID3D11VertexShader* GetTree3DVS();
+	ID3D11PixelShader* GetTree3DPS(bool deferredPass, bool reverseZ);
+	ID3D11PixelShader* GetTree3DDepthPS(bool reverseZ);
 	void ClearPixelShaderCache();
 
 	// GPU pipelines
 	streamlod::adapter::GpuCullPipeline treeCullPipeline_{};
 	streamlod::adapter::GpuCullPipeline testCullPipeline_{};
 	streamlod::adapter::GpuImpostorBaker impostorBaker_{};
+	streamlod::adapter::GpuTree3DManager tree3DManager_{};
+	streamlod::adapter::GpuTerrainManager terrainManager_{};
+	streamlod::adapter::GpuStaticObjectManager staticObjectManager_{};
 	HiZPyramid localHiZ_{};
 
 	// Shared D3D11 resources
 	std::unique_ptr<ConstantBuffer> renderParamsCB_;
+	std::unique_ptr<ConstantBuffer> cellFadeCB_;
+	std::unique_ptr<ConstantBuffer> tree3DDrawParamsCB_;
+	std::unique_ptr<ConstantBuffer> prepassPerFrameCB_;
 	winrt::com_ptr<ID3D11Buffer> quadIndexBuf_;
+
+	// Zero-stall async GPU visibility readback ring (2-frame maturity, D3D11_MAP_FLAG_DO_NOT_WAIT)
+	VisReadbackSlot visReadbackSlots_[kVisReadbackSlots]{};
+	uint32_t visReadbackWriteIdx_ = 0u;
+	uint32_t lastVisible3D_ = 0u;
+	uint32_t lastVisibleImpostors_ = 0u;
+	uint32_t lastVisReadbackFrame_ = UINT32_MAX;
+	bool lastVisReadbackValid_ = false;
+	bool lastVisReadbackFromPrepass_ = false;
 
 	// Milestone 0 test mesh resources
 	std::unique_ptr<Buffer> testMeshVerticesBuf_;
@@ -226,6 +438,7 @@ private:
 	winrt::com_ptr<ID3D11RasterizerState> rsStateDoubleSided_;
 	winrt::com_ptr<ID3D11BlendState> blendStateOpaque_;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler_;
+	winrt::com_ptr<ID3D11SamplerState> anisoWrapSampler_;
 
 	// Compiled shaders
 	ID3D11VertexShader* testVS_ = nullptr;
@@ -234,6 +447,11 @@ private:
 	ID3D11VertexShader* treeVS_ = nullptr;
 	ID3D11PixelShader* treePSDeferred_ = nullptr;
 	ID3D11PixelShader* treePSForward_ = nullptr;
+	ID3D11PixelShader* treePSDepth_ = nullptr;
+	ID3D11VertexShader* tree3DVS_ = nullptr;
+	ID3D11PixelShader* tree3DPSDeferred_ = nullptr;
+	ID3D11PixelShader* tree3DPSForward_ = nullptr;
+	ID3D11PixelShader* tree3DPSDepth_ = nullptr;
 	bool cachedPSReverseZ_ = false;
 
 	// Background world-index discovery state
@@ -246,7 +464,55 @@ private:
 	// Active worldspace runtime state
 	streamlod::WorldspaceId activeWorldspaceId_ = streamlod::kInvalidFormId;
 	std::string activeWorldspaceName_;
+	std::vector<uint32_t> activeModelIndices_;
+	std::unordered_map<uint32_t, uint32_t> activeModelPlacementCounts_;
+	std::vector<streamlod::GpuInstanceData> activeTreeInstances_;
+	std::unordered_map<std::string, streamlod::FormId> resolvedBosEditorIds_;
+	const streamlod::BosSwapCatalog* resolvedBosSource_ = nullptr;
+	streamlod::BosApplyStats activeBosStats_{};
+	streamlod::BosApplyStats activeStaticBosStats_{};
+	bool worldspaceDirty_ = false;
 	bool bakerConfigDirty_ = false;
+	bool tree3DConfigDirty_ = false;
+	bool terrainConfigDirty_ = false;
+	bool staticConfigDirty_ = false;
+	bool staticLodSuppressionReady_ = false;
+
+	// Smooth 5x5 active-cell fade-out tracking
+	std::unordered_map<int64_t, float> cellAttachTimes_;
+	bool cellAttachInitialized_ = false;
+	int32_t lastGridOriginX_ = 0;
+	int32_t lastGridOriginY_ = 0;
+
+	// Per-frame depth-prepass state:
+	//   - prepassAttemptedFrame_: guards Main_RenderDepth to run at most once per frame.
+	//   - prepassDepthFrame_: frame on which DepthPrepass wrote depth into kMAIN (kept separate
+	//     from prepassCullValid_ so even if RenderReflections forces a fresh cull, DeferredColor
+	//     still reuses exact timer/dither/cellFade/crossFade state for bit-identical Early-Z!).
+	//   - prepassCullFrame_ / prepassCullValid_: whether GPU cull buffers are still intact.
+	uint32_t prepassAttemptedFrame_ = UINT32_MAX;
+	uint32_t prepassDepthFrame_ = UINT32_MAX;
+	uint32_t prepassCullFrame_ = UINT32_MAX;
+	bool prepassCullValid_ = false;
+	bool prepassStaticCullValid_ = false;
+	bool prepassHas3D_ = false;
+	bool prepassDrawImpostors_ = false;
+	bool prepassHasStatics_ = false;
+	float prepassTimer_ = 0.0f;
+	uint32_t prepassDitherFrame_ = 0u;
+	float prepassCrossFadeStart_ = 0.0f;
+	float prepassCrossFadeInvWidth_ = 0.0f;
+	float prepassCrossFadeEnd_ = 0.0f;
+	streamlod::FrustumPlanes prepassFrustum_{};
+	streamlod::ActiveCellGrid prepassActiveGrid_{};
+	streamlod::ActiveCellGrid prepassCullGrid_{};
+	CellFadeCB prepassCellFadeCB_{};
+	bool lastDepthPrepassActive_ = false;
+	bool lastPrepassUsedFallbackPerFrame_ = false;
+	bool prepassDiagLogged_ = false;
+	bool prepassGuardSkipLogged_ = false;
+	bool prepassVisReadbackLogged_ = false;
+	bool prepassToggleWasEnabled_ = false;
 
 	bool resourcesReady_ = false;
 	bool testSceneDirty_ = true;
@@ -258,4 +524,13 @@ private:
 	bool lastHiZValid_ = false;
 	bool lastReverseZ_ = false;
 	uint32_t lastFrameRendered_ = UINT32_MAX;
+	uint32_t lastFrameDrawCalls_ = 0u;
+	uint32_t lastTerrainDraws_ = 0u;
+	uint32_t lastStaticDraws_ = 0u;
+	uint32_t lastTree3DDraws_ = 0u;
+	uint32_t lastImpostorDraws_ = 0u;
+	uint32_t lastDrawCountFrame_ = UINT32_MAX;
+
+	// Opt-in automated verification driver (`StreamLOD/autotest.json`)
+	AutotestState autotest_{};
 };

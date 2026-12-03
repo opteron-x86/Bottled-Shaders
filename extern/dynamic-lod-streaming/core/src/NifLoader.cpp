@@ -16,11 +16,19 @@ constexpr std::uint32_t kNifUserVersion = 12u;
 constexpr std::uint32_t kNifBsVersionSse = 100u;
 constexpr std::uint32_t kNifBsVersionLe = 83u;
 
-// BSLightingShaderProperty flags
-constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u;
-constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;
-constexpr std::uint32_t kSf2VertexColors = 0x00000020u;
-constexpr std::uint32_t kSf2TreeAnim = 0x20000000u;
+// BSLightingShaderProperty flags (f1 = EShaderPropertyFlag bits 0..31, f2 = bits 32..63)
+constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u; // bit 12
+constexpr std::uint32_t kSf1OwnEmit = 0x00400000u;           // bit 22
+constexpr std::uint32_t kSf1Decal = 0x04000000u;             // bit 26
+constexpr std::uint32_t kSf1DynamicDecal = 0x08000000u;      // bit 27
+constexpr std::uint32_t kSf1ExternalEmittance = 0x20000000u; // bit 29
+
+constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;       // bit 36 (32 + 4)
+constexpr std::uint32_t kSf2VertexColors = 0x00000020u;      // bit 37 (32 + 5)
+constexpr std::uint32_t kSf2GlowMap = 0x00000040u;           // bit 38 (32 + 6)
+constexpr std::uint32_t kSf2TreeAnim = 0x20000000u;          // bit 61 (32 + 29)
+
+constexpr std::uint32_t kShaderTypeGlow = 2u;
 
 // NiAlphaProperty flags
 constexpr std::uint16_t kAlphaBlendMask = 0x0001u;
@@ -29,6 +37,11 @@ constexpr std::uint16_t kAlphaTestMask = 0x0200u;
 [[nodiscard]] bool EndsWith(std::string_view s, std::string_view suffix) noexcept
 {
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+[[nodiscard]] bool IsPbrTexturePath(std::string_view path)
+{
+    return NormalizeVfsPath(path).starts_with("textures\\pbr\\");
 }
 
 [[nodiscard]] bool IsNormalMarker(std::string_view raw) noexcept
@@ -298,15 +311,41 @@ struct AvObjectHeader
 
 [[nodiscard]] std::string NormalizeNifTexturePath(std::string_view raw)
 {
+    while (!raw.empty() && (raw.back() == '\0' || raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n'))
+    {
+        raw.remove_suffix(1u);
+    }
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t'))
+    {
+        raw.remove_prefix(1u);
+    }
     std::string p = NormalizeVfsPath(raw);
     if (p.empty())
     {
         return {};
     }
+
+    // Strip leaked author absolute/relative prefixes like "d:\skyrim\data\textures\..." or "..\textures\..."
     constexpr std::string_view kTextures = "textures\\";
+    constexpr std::string_view kSlashTextures = "\\textures\\";
     if (p.size() < kTextures.size() || std::string_view(p).substr(0, kTextures.size()) != kTextures)
     {
-        p.insert(0, kTextures);
+        if (const std::size_t pos = p.find(kSlashTextures); pos != std::string::npos)
+        {
+            p.erase(0, pos + 1u);
+        }
+        else
+        {
+            // Strip leading "..\" or ".\" relative segments if present.
+            while (p.starts_with("..\\") || p.starts_with(".\\"))
+            {
+                p.erase(0, p.starts_with("..\\") ? 3u : 2u);
+            }
+            if (!p.starts_with(kTextures))
+            {
+                p.insert(0, kTextures);
+            }
+        }
     }
     return p;
 }
@@ -345,11 +384,11 @@ struct AvObjectHeader
     {
         return std::nullopt;
     }
-    (void)shaderType;
     (void)nameIdx;
     (void)controller;
 
     NifMaterial mat{};
+    mat.shaderType = shaderType;
     mat.uvOffset[0] = std::isfinite(uvOx) ? uvOx : 0.0f;
     mat.uvOffset[1] = std::isfinite(uvOy) ? uvOy : 0.0f;
     mat.uvScale[0] = (std::isfinite(uvSx) && std::abs(uvSx) > 1e-6f) ? uvSx : 1.0f;
@@ -358,6 +397,37 @@ struct AvObjectHeader
     mat.vertexColorsEnabled = (f2 & kSf2VertexColors) != 0u;
     mat.isTreeAnim = (f2 & kSf2TreeAnim) != 0u;
     mat.isModelSpaceNormals = (f1 & kSf1ModelSpaceNormals) != 0u;
+    mat.hasGlowMap = (f2 & kSf2GlowMap) != 0u || (shaderType == kShaderTypeGlow);
+    mat.externalEmittance = (f1 & kSf1ExternalEmittance) != 0u;
+    mat.ownEmit = (f1 & kSf1OwnEmit) != 0u;
+    mat.isDecal = (f1 & (kSf1Decal | kSf1DynamicDecal)) != 0u;
+
+    // Trailing BSLightingShaderProperty fields (BS v83 & v100, immediately after texSetRef):
+    //   emissiveColor (float3, 12B), emissiveMultiple (float, 4B),
+    //   textureClampMode (uint32, 4B), alpha (float, 4B), ...
+    // Parsed optionally so minimal synthetic test blocks ending at texSetRef stay valid.
+    if (r.Remaining() >= 16u)
+    {
+        float emR = 0.0f, emG = 0.0f, emB = 0.0f, emMult = 0.0f;
+        if (r.Read(emR) && r.Read(emG) && r.Read(emB) && r.Read(emMult))
+        {
+            const auto sanitizeNonNeg = [](float v) noexcept -> float {
+                return (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
+            };
+            mat.emissiveColor = { sanitizeNonNeg(emR), sanitizeNonNeg(emG), sanitizeNonNeg(emB) };
+            mat.emissiveMultiple = sanitizeNonNeg(emMult);
+        }
+    }
+    if (r.Remaining() >= 8u)
+    {
+        std::uint32_t texClampMode = 0u;
+        float matAlpha = 1.0f;
+        if (r.Read(texClampMode) && r.Read(matAlpha))
+        {
+            (void)texClampMode;
+            mat.alpha = std::isfinite(matAlpha) ? std::clamp(matAlpha, 0.0f, 1.0f) : 1.0f;
+        }
+    }
 
     if (texSetRef >= 0 && static_cast<std::size_t>(texSetRef) < nif.blocks.size() &&
         nif.blocks[static_cast<std::size_t>(texSetRef)].type == "BSShaderTextureSet")
@@ -425,7 +495,14 @@ struct AvObjectHeader
             mat.pbr.roughnessScale = rule->roughnessScale;
             mat.pbr.roughnessOffset = rule->roughnessOffset;
             mat.pbr.specularLevel = rule->specularLevel;
-            mat.pbr.normalOverridePath = rule->normalPath;
+            if (!rule->diffusePath.empty() && !IsPbrTexturePath(mat.textureSlots[0]))
+            {
+                mat.textureSlots[0] = rule->diffusePath;
+            }
+            if (!rule->normalPath.empty())
+            {
+                mat.pbr.normalOverridePath = rule->normalPath;
+            }
             explicitRmaos = rule->rmaosPath;
         }
     }
@@ -858,6 +935,8 @@ void WalkNifGraph(
                 }
             }
 
+            bool isSwitchNode = false;
+            std::int32_t switchActiveIdx = -1;
             if (ok && (type == "NiSwitchNode" || type == "NiLODNode"))
             {
                 std::uint32_t effectCount = 0u;
@@ -867,23 +946,63 @@ void WalkNifGraph(
                     r.Skip(static_cast<std::size_t>(effectCount) * 4u) &&
                     r.Read(switchFlags) && r.Read(activeIdx))
                 {
-                    if (activeIdx >= 0 && static_cast<std::uint32_t>(activeIdx) < childCount)
-                    {
-                        children = { children[static_cast<std::size_t>(activeIdx)] };
-                    }
-                    else
-                    {
-                        children.clear();
-                    }
+                    isSwitchNode = true;
+                    switchActiveIdx = activeIdx;
                 }
             }
 
             if (ok)
             {
                 const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
-                for (const std::int32_t child : children)
+                if (isSwitchNode)
                 {
-                    WalkNifGraph(nif, child, world, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
+                    // Walk the active switch child first; if it yields no static geometry (e.g.
+                    // animated tree mods whose active branch is skinned with 0 inline BSTriShape
+                    // vertices while child[1] holds the full static fallback tree), try remaining
+                    // branches in order and stop at the first branch producing geometry.
+                    const std::size_t beforeCount = outSubmeshes.size();
+                    if (switchActiveIdx >= 0 && static_cast<std::uint32_t>(switchActiveIdx) < childCount)
+                    {
+                        WalkNifGraph(
+                            nif,
+                            children[static_cast<std::size_t>(switchActiveIdx)],
+                            world,
+                            pbrCatalog,
+                            outSubmeshes,
+                            activePath,
+                            totalVisits,
+                            depth + 1);
+                    }
+                    if (outSubmeshes.size() == beforeCount)
+                    {
+                        for (std::uint32_t i = 0u; i < childCount; ++i)
+                        {
+                            if (static_cast<std::int32_t>(i) == switchActiveIdx)
+                            {
+                                continue;
+                            }
+                            WalkNifGraph(
+                                nif,
+                                children[i],
+                                world,
+                                pbrCatalog,
+                                outSubmeshes,
+                                activePath,
+                                totalVisits,
+                                depth + 1);
+                            if (outSubmeshes.size() > beforeCount)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (const std::int32_t child : children)
+                    {
+                        WalkNifGraph(nif, child, world, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
+                    }
                 }
             }
         }

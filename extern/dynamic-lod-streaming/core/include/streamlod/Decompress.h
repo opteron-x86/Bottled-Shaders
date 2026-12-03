@@ -21,7 +21,10 @@ namespace streamlod
     std::size_t expectedSize = 0u,
     std::size_t maxOutputBytes = 256u * 1024u * 1024u);
 
-// Self-contained LZ4 raw block decompressor.
+// Self-contained LZ4 raw block compressor & decompressor.
+[[nodiscard]] std::vector<std::uint8_t> CompressLz4Block(
+    std::span<const std::uint8_t> uncompressed);
+
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> DecompressLz4Block(
     std::span<const std::uint8_t> compressed,
     std::size_t expectedSize);

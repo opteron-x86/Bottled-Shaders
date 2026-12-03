@@ -1,11 +1,783 @@
 // ============================================================================
-// StreamLOD Milestone 2 — GPU Terrain Clipmap / CDLOD + Runtime Virtual Texturing (Scaffold)
+// StreamLOD Milestone 2 — GPU Terrain Geometry Clipmap (CDLOD) + RVT Renderer
 // ----------------------------------------------------------------------------
-// Streams 16-bit worldspace heightmaps (`VHGT`) into continuous morphing CDLOD meshes
-// and shades distant terrain pages on demand through the host's exact TruePBR + ENABLE_LL
-// multi-layer landscape splatting pipeline.
+// Renders seamless, crack-free distant terrain across an entire Skyrim
+// worldspace in <= 7 draw calls using nested concentric CDLOD clipmap rings:
+//   - Snap-to-2x-spacing ring origins eliminate vertex swimming during motion
+//   - Continuous camera-distance XY vertex morphing across each ring's outer
+//     band collapses odd vertices smoothly onto the next coarser ring's lattice
+//     for ZERO T-junction cracks and ZERO snapping pop
+//   - Pulls 16-bit world height (VHGT), packed world normal (VNML), and VCLR
+//     vertex colors (+ landValid alpha) directly from the stitched WorldTerrainAtlas
+//   - Samples the GPU-baked Runtime Virtual Texture (RVT) page cache with
+//     analytic world-space gradients (SampleGrad) for seamless tile borders and
+//     instant Frame-1 VCLR fallback while tiles stream/bake
+//   - Active 5x5 loaded-cell Minkowski cutout + smooth dither fade-out via
+//     CellFadeCB (b2) + subtle interior skirt depression for ZERO cracks and
+//     ZERO Z-fighting against loaded TESObjectLAND
+//   - Optional distant ocean/water plane pass where terrain < defaultWaterHeight
+//   - 100% host parity: DEPTH_ONLY prepass, 8-target DEFERRED G-Buffer (zero
+//     double-fog), Forward / Water Reflections (weather + Exponential Height Fog),
+//     Linear Lighting, Effects11, Terrain Shadows, Cloud Shadows, IBL,
+//     Pre-Exposure, and zero-ghosting TAA/DLSS/FSR Motion Vectors.
 // ============================================================================
 
+#include "Common/FrameBuffer.hlsli"
+#include "Common/GBuffer.hlsli"
+#include "Common/MotionBlur.hlsli"
+#include "Common/Permutation.hlsli"
+#include "Common/Random.hlsli"
+#include "Common/SharedData.hlsli"
 #include "StreamLOD/Common.hlsli"
 
-// Full implementation lands in Milestone 2.
+// Byte-for-byte match with `StreamLOD::RenderParamsCB` (112 bytes).
+cbuffer RenderParams : register(b0)
+{
+	float4 FogNearColorAndValid; // rgb = near fog color, w = fogValid (0/1)
+	float4 FogFarColorAndDebug;  // rgb = far fog color, w = debugColorByCell (0/1)
+	float4 FogParam;             // x = near/(far-near), y = 1/(far-near), z = fogPower, w = fogMax
+	int2 ActiveGridOrigin;
+	uint ActiveGridLength;
+	uint RenderFlags;            // bit 0 = reverseZ, bit 1 = inReflection
+	float4 ImpostorTuning;       // unused by M2 terrain; preserves exact 112-byte CB layout
+	float4 CrossFadeParams;      // unused by M2 terrain
+	float CurrentTimer;
+	uint DitherFrameCount;
+	float2 TimingReserved;
+};
+
+// Byte-for-byte match with `streamlod::adapter::TerrainParamsCB` (208 bytes).
+cbuffer TerrainParams : register(b1)
+{
+	float2 RingOrigin;             // Snapped world XY origin of this ring (multiple of 2 * RingSpacing)
+	float RingSpacing;             // Vertex spacing in world units (baseSpacing * 2^level)
+	float EnableMorph;             // 1.0 for rings 0..numLevels-2, 0.0 for outermost ring
+
+	uint GridSize;                 // N (default 128, even multiple of 4)
+	float HalfGridSize;            // N * 0.5
+	float MorphStart;              // Chebyshev distance from camera where morph begins
+	float InvMorphRange;           // 1.0 / (MorphEnd - MorphStart)
+
+	float2 AtlasWorldMin;          // (minCell.x * 4096, minCell.y * 4096)
+	float2 AtlasInvWorldSize;      // (1 / worldExtentX, 1 / worldExtentY)
+
+	float2 AtlasTexSize;           // (atlas.width, atlas.height)
+	float2 AtlasInvTexSize;        // (1 / atlas.width, 1 / atlas.height)
+
+	float MinHeight;               // atlas.minHeight
+	float HeightRange;             // max(1.0, atlas.maxHeight - atlas.minHeight)
+	float DefaultLandHeight;       // atlas.defaultLandHeight
+	float DefaultWaterHeight;      // atlas.defaultWaterHeight
+
+	uint ActiveMaskLo;             // ActiveCellGrid::MaskLo()
+	uint ActiveMaskHi;             // ActiveCellGrid::MaskHi()
+	uint TerrainFlags;             // bit0=activeCutout, bit1=waterPass, bit2=enableRvt, bit3=enableDistantWater, bit4=enableNearRvt, bit5=hasOcean
+	float ActiveCellMargin;        // Conservative inward overlap margin inside active cells (~64 units)
+
+	float2 RvtWorldOrigin;         // World XY origin of Far RVT virtual tile (0, 0)
+	float RvtInvTileWorldSize;     // 1.0 / farTileWorldSize
+	float RvtUvPerWorldUnit;       // (farRes - 2*gutter) / (farRes * farTileWorldSize)
+
+	uint RvtGridWidth;             // Far RVT virtual indirection texture width
+	uint RvtGridHeight;            // Far RVT virtual indirection texture height
+	float RvtInnerUvScale;         // (farRes - 2*gutter) / farRes
+	float RvtInnerUvBias;          // gutter / farRes
+
+	float RvtFadeStart;            // Camera XY distance where Far RVT begins blending to VCLR horizon
+	float RvtInvFadeWidth;         // 1.0 / (RvtFadeEnd - RvtFadeStart)
+	float MacroNoiseStrength;      // Subtle procedural noise amplitude for distant tiling breakup
+	float ActiveCellSkirtDepress;  // Gentle Z depression inside active cells to prevent Z-fighting
+
+	uint RingLevel;                // 0..6 (for optional debug tint)
+	float MaxRenderDistance;       // Outer clip radius
+	float MicroDetailStrength;     // World-space cliff crag & snow micro-grain normal/albedo/roughness strength
+	float TerrainReserved0;
+
+	float2 NearRvtWorldOrigin;     // World XY origin of Near RVT virtual cell (0, 0)
+	float NearRvtInvTileWorldSize; // 1.0 / 4096.0
+	float NearRvtUvPerWorldUnit;   // (nearRes - 2*gutter) / (nearRes * 4096.0)
+
+	uint NearRvtGridWidth;         // Near RVT indirection texture width (cellsX)
+	uint NearRvtGridHeight;        // Near RVT indirection texture height (cellsY)
+	float NearRvtInnerUvScale;     // (nearRes - 2*gutter) / nearRes
+	float NearRvtInnerUvBias;      // gutter / nearRes
+
+	float NearRvtFadeStart;        // Camera XY distance where Near RVT begins cross-fading into Far RVT
+	float NearRvtInvFadeWidth;     // 1.0 / (NearRvtFadeEnd - NearRvtFadeStart)
+	float2 NearRvtReserved;
+};
+
+// Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
+cbuffer CellFadeParams : register(b2)
+{
+	float4 CellFade[16];
+};
+
+static const uint kTerrainFlagActiveCellCutout = 1u << 0;
+static const uint kTerrainFlagWaterPass = 1u << 1;
+static const uint kTerrainFlagEnableRvt = 1u << 2;
+static const uint kTerrainFlagEnableDistantWater = 1u << 3;
+static const uint kTerrainFlagEnableNearRvt = 1u << 4;
+static const uint kTerrainFlagHasOcean = 1u << 5;
+static const uint kRvtInvalidSlice = 0xFFFFu;
+
+struct VS_OUTPUT
+{
+	float4 Position : SV_POSITION0;
+	float4 WorldPosition : POSITION1;         // Camera-relative position this frame
+	float4 PreviousWorldPosition : POSITION2; // Camera-relative position previous frame
+	float2 AbsWorldXY : TEXCOORD0;            // Exact continuous absolute world XY
+	float4 FogData : TEXCOORD1;               // rgb = raw fog color, a = raw fog factor
+	float2 RawHeightAndValid : TEXCOORD2;     // x = decoded world height, y = landValid [0..1]
+};
+
+// Looks up smooth active-cell visibility [0..1] (1 = visible / outside active 5x5 grid,
+// 0 = fully attached & faded out), respecting both ActiveMaskLoHi and CellFadeCB.
+float EvaluateCellVisibility(float2 absWorldXY)
+{
+	if ((TerrainFlags & kTerrainFlagActiveCellCutout) == 0u || ActiveGridLength == 0u) {
+		return 1.0f;
+	}
+	const int2 cellCoord = StreamLODWorldToCell(absWorldXY);
+	const uint2 maskLoHi = uint2(ActiveMaskLo, ActiveMaskHi);
+	if (StreamLODIsCellAttached(cellCoord, ActiveGridOrigin, ActiveGridLength, maskLoHi)) {
+		return 0.0f;
+	}
+	return StreamLODLookupCellFade(cellCoord, ActiveGridOrigin, ActiveGridLength, CellFade);
+}
+
+// Conservative Minkowski erosion of the active 5x5 grid by `margin` world units:
+// returns 1.0 outside the active grid AND within `margin` units inside its border
+// (forming a seamless overlap skirt under loaded TESObjectLAND), ramping smoothly
+// 1 -> 0 deeper inside attached cells as they stream in.
+float EvaluateConservativeActiveCutout(float2 absWorldXY, float margin)
+{
+	if ((TerrainFlags & kTerrainFlagActiveCellCutout) == 0u || ActiveGridLength == 0u) {
+		return 1.0f;
+	}
+	const float m = max(margin, 0.0f);
+	if (m <= 0.5f) {
+		return EvaluateCellVisibility(absWorldXY);
+	}
+	const float f00 = EvaluateCellVisibility(absWorldXY + float2(-m, -m));
+	const float f10 = EvaluateCellVisibility(absWorldXY + float2( m, -m));
+	const float f01 = EvaluateCellVisibility(absWorldXY + float2(-m,  m));
+	const float f11 = EvaluateCellVisibility(absWorldXY + float2( m,  m));
+	return max(max(f00, f10), max(f01, f11));
+}
+
+float2 WorldToAtlasUV(float2 absWorldXY, out bool inAtlas)
+{
+	const float2 norm = (absWorldXY - AtlasWorldMin) * AtlasInvWorldSize;
+	inAtlas = all(norm >= 0.0f) && all(norm <= 1.0f);
+	return (saturate(norm) * (AtlasTexSize - 1.0f) + 0.5f) * AtlasInvTexSize;
+}
+
+float3 UnpackWorldNormalRG(float2 rg)
+{
+	const float2 xy = rg * 2.0f - 1.0f;
+	const float nz = sqrt(saturate(1.0f - dot(xy, xy)));
+	const float3 n = float3(xy.x, xy.y, max(nz, 0.05f));
+	return normalize(n);
+}
+
+#ifdef VSHADER
+
+SamplerState LinearClampSampler : register(s0);
+Texture2D<unorm float> TexHeightmap : register(t0);
+Texture2D<float4> TexVertexColor : register(t2);
+
+VS_OUTPUT main(uint vertexID : SV_VertexID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+
+	const uint stride = GridSize + 1u;
+	const uint vx = vertexID % stride;
+	const uint vy = vertexID / stride;
+
+	// RingOrigin is snapped to 2 * RingSpacing on CPU, guaranteeing exact parity match
+	// between local (vx, vy) and the next coarser ring's lattice.
+	const float2 baseXY = RingOrigin + float2((float)vx - HalfGridSize, (float)vy - HalfGridSize) * RingSpacing;
+
+	// Continuous camera-distance CDLOD morphing across the outer 25% band:
+	// - Inner hole vertices strictly satisfy distCam < MorphStart -> morphFactor == 0
+	// - Outer edge vertices strictly satisfy distCam > MorphEnd   -> morphFactor == 1
+	//   collapsing every odd boundary vertex onto an even neighbor on Ring L+1's lattice!
+	const float2 camXY = FrameBuffer::CameraPosAdjust.xy;
+	const float distCam = max(abs(baseXY.x - camXY.x), abs(baseXY.y - camXY.y));
+	const float morphFactor = saturate((distCam - MorphStart) * InvMorphRange) * EnableMorph;
+
+	const float2 oddMask = float2((float)(vx & 1u), (float)(vy & 1u));
+	const float2 worldXY = baseXY - oddMask * (morphFactor * RingSpacing);
+
+	bool inAtlas = false;
+	const float2 atlasUV = WorldToAtlasUV(worldXY, inAtlas);
+
+	const float hNorm = TexHeightmap.SampleLevel(LinearClampSampler, atlasUV, 0.0f);
+	const float4 vclr = TexVertexColor.SampleLevel(LinearClampSampler, atlasUV, 0.0f);
+	const float rawZ = inAtlas ? (MinHeight + hNorm * HeightRange) : DefaultLandHeight;
+	const float landValid = inAtlas ? vclr.a : 0.0f;
+
+	const bool isWaterPass = (TerrainFlags & kTerrainFlagWaterPass) != 0u;
+	float finalZ = rawZ;
+	if (isWaterPass) {
+		finalZ = DefaultWaterHeight;
+	} else if ((TerrainFlags & kTerrainFlagActiveCellCutout) != 0u && ActiveGridLength > 0u) {
+		// Vertices strictly inside attached active cells dip gently beneath loaded TESObjectLAND
+		// so the 96-unit overlap margin seals steep cliffs with zero Z-fighting while boundary
+		// vertices stay at exact VHGT height.
+		const float vVis = EvaluateConservativeActiveCutout(worldXY, 32.0f);
+		finalZ -= (1.0f - vVis) * ActiveCellSkirtDepress;
+	}
+
+	const float3 absWorldPos = float3(worldXY.x, worldXY.y, finalZ);
+	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
+
+	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	vsout.WorldPosition = worldPos;
+	vsout.PreviousWorldPosition = prevWorldPos;
+	vsout.AbsWorldXY = worldXY;
+	vsout.RawHeightAndValid = float2(rawZ, landValid);
+
+	// Match Lighting.hlsl vanilla distance fog formula.
+	float fogFactor = 0.0f;
+	float3 fogColor = FogFarColorAndDebug.rgb;
+	if (FogNearColorAndValid.w > 0.5f) {
+		const float dist = length(worldPos.xyz);
+		const float linRamp = saturate(dist * FogParam.y - FogParam.x);
+		fogFactor = min(FogParam.w, pow(max(linRamp, 1e-6f), FogParam.z));
+		if (linRamp <= 0.0f) {
+			fogFactor = 0.0f;
+		}
+		fogColor = lerp(FogNearColorAndValid.rgb, FogFarColorAndDebug.rgb, fogFactor);
+	}
+	vsout.FogData = float4(fogColor, fogFactor);
+
+	return vsout;
+}
+
+#endif // VSHADER
+
+#ifdef PSHADER
+
+SamplerState LinearSampler : register(s0);
+Texture2D<unorm float> TexHeightmap : register(t0);
+Texture2D<float2> TexWorldNormal : register(t1);
+Texture2D<float4> TexVertexColor : register(t2);
+Texture2D<uint> TexRvtIndirection : register(t3);
+Texture2DArray<float4> TexRvtAlbedo : register(t4);
+Texture2DArray<float4> TexRvtNormalRough : register(t5);
+Texture2D<uint> TexNearRvtIndirection : register(t6);
+Texture2DArray<float4> TexNearRvtAlbedo : register(t7);
+Texture2DArray<float4> TexNearRvtNormalRough : register(t8);
+
+// Lightweight 2D value noise for subtle distant macro breakup, distant ocean ripples,
+// and analytical-gradient steep-slope/snow micro-detail.
+float Hash21(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * 0.1031f);
+	p3 += dot(p3, p3.yzx + 33.33f);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+float ValueNoise2D(float2 p)
+{
+	const float2 i = floor(p);
+	const float2 f = frac(p);
+	const float2 u = f * f * (3.0f - 2.0f * f);
+
+	const float a = Hash21(i + float2(0.0f, 0.0f));
+	const float b = Hash21(i + float2(1.0f, 0.0f));
+	const float c = Hash21(i + float2(0.0f, 1.0f));
+	const float d = Hash21(i + float2(1.0f, 1.0f));
+	return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+// Returns float3(value [0..1], dN/dx, dN/dy) in one smooth analytic pass (zero finite-difference artifacts).
+float3 ValueNoise2DGrad(float2 p)
+{
+	const float2 i = floor(p);
+	const float2 f = frac(p);
+	const float2 u = f * f * (3.0f - 2.0f * f);
+	const float2 du = 6.0f * f * (1.0f - f);
+
+	const float a = Hash21(i + float2(0.0f, 0.0f));
+	const float b = Hash21(i + float2(1.0f, 0.0f));
+	const float c = Hash21(i + float2(0.0f, 1.0f));
+	const float d = Hash21(i + float2(1.0f, 1.0f));
+
+	const float k0 = a;
+	const float k1 = b - a;
+	const float k2 = c - a;
+	const float k3 = a - b - c + d;
+
+	const float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+	const float2 grad = du * float2(k1 + k3 * u.y, k2 + k3 * u.x);
+	return float3(val, grad.x, grad.y);
+}
+
+float3 DebugTerrainColor(int2 cellCoord, uint ringLevel)
+{
+	uint h = (uint)(cellCoord.x * 73856093) ^ (uint)(cellCoord.y * 19349663);
+	float3 cellCol = float3(
+		0.25f + 0.55f * ((h & 0xFFu) / 255.0f),
+		0.25f + 0.55f * (((h >> 8u) & 0xFFu) / 255.0f),
+		0.25f + 0.55f * (((h >> 16u) & 0xFFu) / 255.0f));
+	static const float3 kRingTints[7] = {
+		float3(1.0f, 0.45f, 0.45f),
+		float3(1.0f, 0.85f, 0.35f),
+		float3(0.45f, 1.0f, 0.45f),
+		float3(0.35f, 0.90f, 1.0f),
+		float3(0.45f, 0.55f, 1.0f),
+		float3(0.90f, 0.45f, 1.0f),
+		float3(1.0f, 0.70f, 0.85f)
+	};
+	return lerp(cellCol, kRingTints[min(ringLevel, 6u)], 0.35f);
+}
+
+#	if defined(DEPTH_ONLY)
+
+void main(VS_OUTPUT input)
+{
+	// Sample atlas maps unconditionally before any discard so FXC emits 0 gradient warnings.
+	bool inAtlas = false;
+	const float2 atlasUV = WorldToAtlasUV(input.AbsWorldXY, inAtlas);
+	const float hNorm = TexHeightmap.Sample(LinearSampler, atlasUV);
+	const float4 vclr = TexVertexColor.Sample(LinearSampler, atlasUV);
+
+	const float rawZ = inAtlas ? (MinHeight + hNorm * HeightRange) : DefaultLandHeight;
+	const float landValid = inAtlas ? vclr.a : 0.0f;
+
+	const bool isWaterPass = (TerrainFlags & kTerrainFlagWaterPass) != 0u;
+	const bool distantWaterEnabled = (TerrainFlags & kTerrainFlagEnableDistantWater) != 0u;
+	const bool hasOcean = (TerrainFlags & kTerrainFlagHasOcean) != 0u;
+
+	const float camDist = length(input.WorldPosition.xyz);
+	if (MaxRenderDistance > 1.0f && camDist > MaxRenderDistance) {
+		discard;
+	}
+
+	if (isWaterPass) {
+		if (!distantWaterEnabled || !inAtlas || (landValid >= 0.1f && rawZ >= DefaultWaterHeight + 2.0f)) {
+			discard;
+		}
+	} else {
+		// In ocean worldspaces, preserve missing-LAND interior ocean cells at DefaultLandHeight
+		// so native translucent BSWaterShader never refracts empty sky/fog through a hole.
+		if (landValid < 0.1f && !(inAtlas && hasOcean)) {
+			discard;
+		}
+	}
+
+	const float activeVis = EvaluateConservativeActiveCutout(input.AbsWorldXY, ActiveCellMargin);
+	if (activeVis <= 0.005f) {
+		discard;
+	}
+	if (activeVis < 0.995f) {
+		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
+		if (activeVis < noise) {
+			discard;
+		}
+	}
+}
+
+#	else
+
+#		if !defined(DYNAMIC_CUBEMAPS) && defined(IBL)
+#			undef IBL
+#		endif
+
+#		if defined(IBL)
+#			include "IBL/IBL.hlsli"
+#		endif
+
+#		include "StreamLOD/HostBridge.hlsli"
+
+#		if defined(EXP_HEIGHT_FOG)
+#			define SampColorSampler LinearSampler
+#			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
+#		endif
+
+#		include "Common/ShadowSampling.hlsli"
+
+struct PS_OUTPUT
+{
+	float4 Diffuse : SV_Target0;
+#		if defined(DEFERRED)
+	float2 MotionVector : SV_Target1;
+	float4 NormalRoughness : SV_Target2;
+	float4 Albedo : SV_Target3;
+	float4 Specular : SV_Target4;
+	float4 Reflectance : SV_Target5;
+	float4 Masks : SV_Target6;
+	float4 Masks2 : SV_Target7;
+#		endif
+};
+
+PS_OUTPUT main(VS_OUTPUT input)
+{
+	PS_OUTPUT psout = (PS_OUTPUT)0;
+
+	// Compute continuous world-space gradients and sample world-atlas maps unconditionally
+	// BEFORE any discard or divergent branch so FXC emits 0 gradient warnings.
+	const float2 ddxWorld = ddx(input.AbsWorldXY);
+	const float2 ddyWorld = ddy(input.AbsWorldXY);
+
+	bool inAtlas = false;
+	const float2 atlasUV = WorldToAtlasUV(input.AbsWorldXY, inAtlas);
+	const float hNorm = TexHeightmap.Sample(LinearSampler, atlasUV);
+	const float2 nRG = TexWorldNormal.Sample(LinearSampler, atlasUV);
+	const float4 vclr = TexVertexColor.Sample(LinearSampler, atlasUV);
+
+	const float rawZ = inAtlas ? (MinHeight + hNorm * HeightRange) : DefaultLandHeight;
+	const float landValid = inAtlas ? vclr.a : 0.0f;
+
+	const bool isWaterPass = (TerrainFlags & kTerrainFlagWaterPass) != 0u;
+	const bool distantWaterEnabled = (TerrainFlags & kTerrainFlagEnableDistantWater) != 0u;
+	const bool hasOcean = (TerrainFlags & kTerrainFlagHasOcean) != 0u;
+
+	const float camDist = length(input.WorldPosition.xyz);
+	if (MaxRenderDistance > 1.0f && camDist > MaxRenderDistance) {
+		discard;
+	}
+
+	if (isWaterPass) {
+		if (!distantWaterEnabled || !inAtlas || (landValid >= 0.1f && rawZ >= DefaultWaterHeight + 2.0f)) {
+			discard;
+		}
+	} else {
+		// In ocean worldspaces, preserve missing-LAND interior ocean cells at DefaultLandHeight
+		// so native translucent BSWaterShader never refracts empty sky/fog through a hole.
+		if (landValid < 0.1f && !(inAtlas && hasOcean)) {
+			discard;
+		}
+	}
+
+	// Active 5x5 loaded-cell cutout + smooth screen-door dither fade-out (bit-identical to DEPTH_ONLY).
+	const float activeVis = EvaluateConservativeActiveCutout(input.AbsWorldXY, ActiveCellMargin);
+	if (activeVis <= 0.005f) {
+		discard;
+	}
+	if (activeVis < 0.995f) {
+		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
+		if (activeVis < noise) {
+			discard;
+		}
+	}
+
+	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const float worldShadow = ShadowSampling::GetWorldShadow(
+		input.WorldPosition.xyz,
+		FrameBuffer::CameraPosAdjust.xyz);
+	float3 dirLightColor = StreamLODHost::EvaluateDirectionalLightColor() * worldShadow;
+
+#		if defined(EXP_HEIGHT_FOG)
+	if (SharedData::exponentialHeightFogSettings.enabled) {
+		dirLightColor *= ExponentialHeightFog::GetSunlightFogAttenuation(
+			input.WorldPosition.xyz,
+			FrameBuffer::CameraPosAdjust.xyz);
+	}
+#		endif
+
+	float3 normalWS = float3(0.0f, 0.0f, 1.0f);
+	float3 baseAlbedo = float3(0.2f, 0.2f, 0.2f);
+	float roughness = 0.88f;
+	float3 ambientLight = float3(0.0f, 0.0f, 0.0f);
+	float3 litColor = float3(0.0f, 0.0f, 0.0f);
+	float3 reflectance = float3(0.0f, 0.0f, 0.0f);
+
+	if (isWaterPass) {
+		// Distant Nordic ocean / lake plane shading with animated ripples, depth absorption,
+		// Fresnel sky reflection, and sun specular glint.
+		const float waterDepth = max(0.0f, DefaultWaterHeight - rawZ);
+		const float depthT = saturate(waterDepth / 450.0f);
+
+		const float t = SharedData::Timer * 0.35f;
+		const float2 p1 = input.AbsWorldXY * 0.0022f + float2(t, t * 0.6f);
+		const float2 p2 = input.AbsWorldXY * 0.0051f + float2(-t * 0.7f, t * 0.85f);
+		const float w0 = ValueNoise2D(p1) + 0.5f * ValueNoise2D(p2);
+		const float wx = ValueNoise2D(p1 + float2(0.08f, 0.0f)) + 0.5f * ValueNoise2D(p2 + float2(0.08f, 0.0f));
+		const float wy = ValueNoise2D(p1 + float2(0.0f, 0.08f)) + 0.5f * ValueNoise2D(p2 + float2(0.0f, 0.08f));
+		const float waveAmp = lerp(0.10f, 0.03f, saturate(camDist / 80000.0f));
+		normalWS = normalize(float3((w0 - wx) * waveAmp * 8.0f, (w0 - wy) * waveAmp * 8.0f, 1.0f));
+
+		const float3 viewDir = normalize(-input.WorldPosition.xyz);
+		const float ndotv = max(dot(normalWS, viewDir), 0.0f);
+		const float fresnel = 0.02f + 0.98f * pow(saturate(1.0f - ndotv), 5.0f);
+
+		const float3 shallowSrgb = float3(0.11f, 0.17f, 0.18f);
+		const float3 deepSrgb = float3(0.025f, 0.055f, 0.085f);
+		const float3 waterSrgb = lerp(shallowSrgb, deepSrgb, depthT);
+		baseAlbedo = StreamLODHost::AlbedoToWorking(waterSrgb);
+
+		const float ndotl = saturate(dot(normalWS, sunDir));
+		ambientLight = StreamLODHost::EvaluateAmbientColor(normalWS, input.WorldPosition.xyz);
+		const float3 waterBody = (dirLightColor * ndotl + ambientLight) * baseAlbedo;
+
+		const float3 reflDir = reflect(-viewDir, normalWS);
+		const float3 skyNormal = normalize(float3(reflDir.xy, max(reflDir.z, 0.15f)));
+		const float3 skyReflect = StreamLODHost::EvaluateAmbientColor(skyNormal, input.WorldPosition.xyz);
+
+		const float3 halfVec = normalize(sunDir + viewDir);
+		const float spec = pow(saturate(dot(normalWS, halfVec)), 96.0f) * 0.55f;
+		const float3 sunSpec = dirLightColor * spec;
+
+		litColor = lerp(waterBody, skyReflect, fresnel * 0.85f) + sunSpec;
+		roughness = 0.08f;
+		reflectance = float3(0.04f, 0.04f, 0.04f);
+	} else {
+		// Frame-1 zero-black-hole VCLR fallback: modulates VCLR with natural Skyrim earth/rock/snow
+		// tint + underwater seabed darkening + dual-octave procedural macro noise so terrain is
+		// immediately rich on Frame 1 and transitions seamlessly into distant horizons beyond RVT.
+		const float camDistXY = length(input.WorldPosition.xy);
+		normalWS = (inAtlas && landValid >= 0.1f) ? UnpackWorldNormalRG(nRG) : float3(0.0f, 0.0f, 1.0f);
+
+		const float nCoarse = ValueNoise2D(input.AbsWorldXY * 0.00025f);
+		const float nFine = ValueNoise2D(input.AbsWorldXY * 0.00125f);
+		const float macroMod = 1.0f + ((nCoarse * 0.65f + nFine * 0.35f) * 2.0f - 1.0f) * MacroNoiseStrength;
+
+		const float submergedT = hasOcean ? saturate((DefaultWaterHeight - rawZ) / 300.0f) : 0.0f;
+		const float slopeRock = saturate((0.86f - normalWS.z) * 3.5f);
+		const float snowAlt = saturate((rawZ - 6500.0f) / 7000.0f) *
+			saturate((normalWS.z - 0.55f) * 3.0f) * (1.0f - submergedT);
+		float3 earthBase = lerp(float3(0.42f, 0.40f, 0.35f), float3(0.36f, 0.36f, 0.37f), slopeRock);
+		earthBase = lerp(earthBase, float3(0.76f, 0.78f, 0.82f), snowAlt * 0.65f);
+		earthBase = lerp(earthBase, float3(0.07f, 0.10f, 0.12f), submergedT);
+		float3 vclrTint = vclr.rgb;
+#		if defined(LOD_BLENDING)
+		if (SharedData::lodBlendingSettings.DisableTerrainVertexColors) {
+			vclrTint = float3(1.0f, 1.0f, 1.0f);
+		}
+#		endif
+		float3 rawAlbedo = (landValid < 0.1f)
+			? float3(0.05f, 0.08f, 0.10f)
+			: saturate(vclrTint * earthBase * macroMod);
+		float ao = 1.0f;
+
+		// 2-Tier Cascaded GPU Runtime Virtual Texture (RVT) lookup with analytic SampleGrad:
+		//   Tier 0 (Near RVT): 1x1 cell (4096u) @ 512px -> 8u/texel (4x sharper near border!)
+		//   Tier 1 (Far RVT):  2x2 cells (8192u) @ 256px -> 32u/texel (~65k radius)
+		//   Fallback:          Seamless radial cross-fade Near -> Far -> VCLR horizon, and instant
+		//                      per-tile fallback if a Near tile is still streaming/baking (zero holes!).
+		if (landValid >= 0.1f) {
+			bool hasNearSample = false;
+			float nearWeight = 0.0f;
+			float3 nearAlbedo = rawAlbedo;
+			float3 nearNormalWS = normalWS;
+			float nearRoughness = roughness;
+			float nearAO = ao;
+
+			if ((TerrainFlags & kTerrainFlagEnableNearRvt) != 0u &&
+				NearRvtGridWidth > 0u && NearRvtGridHeight > 0u) {
+				const float nearFade = (NearRvtInvFadeWidth > 0.0f)
+					? saturate(1.0f - (camDistXY - NearRvtFadeStart) * NearRvtInvFadeWidth)
+					: 1.0f;
+				if (nearFade > 0.001f) {
+					const float2 nearTileFloat = (input.AbsWorldXY - NearRvtWorldOrigin) * NearRvtInvTileWorldSize;
+					const int2 nearTileCoord = int2(floor(nearTileFloat));
+					if (nearTileCoord.x >= 0 && nearTileCoord.y >= 0 &&
+						(uint)nearTileCoord.x < NearRvtGridWidth && (uint)nearTileCoord.y < NearRvtGridHeight) {
+						const uint nearSlice = TexNearRvtIndirection.Load(int3(nearTileCoord, 0));
+						if (nearSlice != kRvtInvalidSlice) {
+							const float2 nearFrac = saturate(nearTileFloat - float2(nearTileCoord));
+							const float2 nearSliceUV = nearFrac * NearRvtInnerUvScale + NearRvtInnerUvBias;
+							const float2 nearDdxUV = ddxWorld * NearRvtUvPerWorldUnit;
+							const float2 nearDdyUV = ddyWorld * NearRvtUvPerWorldUnit;
+
+							const float4 nAlb = TexNearRvtAlbedo.SampleGrad(
+								LinearSampler,
+								float3(nearSliceUV, (float)nearSlice),
+								nearDdxUV,
+								nearDdyUV);
+							const float4 nNR = TexNearRvtNormalRough.SampleGrad(
+								LinearSampler,
+								float3(nearSliceUV, (float)nearSlice),
+								nearDdxUV,
+								nearDdyUV);
+
+							nearAlbedo = nAlb.rgb;
+							nearNormalWS = UnpackWorldNormalRG(nNR.rg);
+							nearRoughness = saturate(nNR.b);
+							nearAO = saturate(nNR.a);
+							nearWeight = nearFade;
+							hasNearSample = true;
+						}
+					}
+				}
+			}
+
+			if ((!hasNearSample || nearWeight < 0.999f) &&
+				(TerrainFlags & kTerrainFlagEnableRvt) != 0u &&
+				RvtGridWidth > 0u && RvtGridHeight > 0u) {
+				const float farFade = (RvtInvFadeWidth > 0.0f)
+					? saturate(1.0f - (camDistXY - RvtFadeStart) * RvtInvFadeWidth)
+					: 1.0f;
+				if (farFade > 0.001f) {
+					const float2 tileFloat = (input.AbsWorldXY - RvtWorldOrigin) * RvtInvTileWorldSize;
+					const int2 tileCoord = int2(floor(tileFloat));
+					if (tileCoord.x >= 0 && tileCoord.y >= 0 &&
+						(uint)tileCoord.x < RvtGridWidth && (uint)tileCoord.y < RvtGridHeight) {
+						const uint sliceIndex = TexRvtIndirection.Load(int3(tileCoord, 0));
+						if (sliceIndex != kRvtInvalidSlice) {
+							const float2 tileFrac = saturate(tileFloat - float2(tileCoord));
+							const float2 sliceUV = tileFrac * RvtInnerUvScale + RvtInnerUvBias;
+							const float2 ddxUV = ddxWorld * RvtUvPerWorldUnit;
+							const float2 ddyUV = ddyWorld * RvtUvPerWorldUnit;
+
+							const float4 rvtAlb = TexRvtAlbedo.SampleGrad(
+								LinearSampler,
+								float3(sliceUV, (float)sliceIndex),
+								ddxUV,
+								ddyUV);
+							const float4 rvtNR = TexRvtNormalRough.SampleGrad(
+								LinearSampler,
+								float3(sliceUV, (float)sliceIndex),
+								ddxUV,
+								ddyUV);
+
+							const float3 rvtNormalWS = UnpackWorldNormalRG(rvtNR.rg);
+							rawAlbedo = lerp(rawAlbedo, rvtAlb.rgb, farFade);
+							normalWS = normalize(lerp(normalWS, rvtNormalWS, farFade));
+							roughness = lerp(roughness, saturate(rvtNR.b), farFade);
+							ao = lerp(ao, saturate(rvtNR.a), farFade);
+						}
+					}
+				}
+			}
+
+			if (hasNearSample) {
+				rawAlbedo = lerp(rawAlbedo, nearAlbedo, nearWeight);
+				normalWS = normalize(lerp(normalWS, nearNormalWS, nearWeight));
+				roughness = lerp(roughness, nearRoughness, nearWeight);
+				ao = lerp(ao, nearAO, nearWeight);
+			}
+
+			// Dual-frequency world-XYZ procedural steep-slope cliff crag & snow micro-grain breakup:
+			// prevents vertical UV stretching on steep mountain slopes and gives sunlit snow crests
+			// crisp tactile relief, smoothly Nyquist-attenuated with distance & pixel footprint.
+			const float aboveWaterMask = hasOcean ? saturate((rawZ - DefaultWaterHeight + 32.0f) / 96.0f) : 1.0f;
+			const float microStrength = MicroDetailStrength * aboveWaterMask;
+			if (microStrength > 0.001f && camDist < 60000.0f) {
+				const float pixelFootprint = max(length(ddxWorld), length(ddyWorld));
+				const float fadeMed = saturate(1.0f - (camDist - 18000.0f) / 40000.0f) *
+					saturate(1.0f - pixelFootprint / 220.0f);
+				const float fadeFine = saturate(1.0f - (camDist - 10000.0f) / 18000.0f) *
+					saturate(1.0f - pixelFootprint / 48.0f);
+
+				if (fadeMed > 0.001f) {
+					const float steepness = saturate((0.88f - normalWS.z) / 0.45f);
+					const float minCh = min(rawAlbedo.r, min(rawAlbedo.g, rawAlbedo.b));
+					const float snowiness = saturate((minCh - 0.48f) / 0.25f) *
+						saturate(1.0f - abs(rawAlbedo.r - rawAlbedo.b) * 3.0f);
+
+					// Octave 1 (~140u crags + height-modulated cliff strata for zero vertical stretching)
+					const float2 pMed = input.AbsWorldXY * 0.0072f + float2(rawZ * 0.0048f, -rawZ * 0.0036f);
+					const float3 gMed = ValueNoise2DGrad(pMed);
+					const float diagCoord = dot(input.AbsWorldXY, float2(0.7071f, 0.7071f));
+					const float3 gStrata = ValueNoise2DGrad(float2(diagCoord * 0.0045f, rawZ * 0.016f));
+
+					// Octave 2 (~34u fine scree & snow micro-grain)
+					float3 gFine = float3(0.5f, 0.0f, 0.0f);
+					if (fadeFine > 0.001f) {
+						const float2 pFine = input.AbsWorldXY * 0.029f + float2(-rawZ * 0.018f, rawZ * 0.021f);
+						gFine = ValueNoise2DGrad(pFine);
+					}
+
+					const float detailMed = (gMed.x * 2.0f - 1.0f) * 0.65f + (gStrata.x * 2.0f - 1.0f) * 0.35f * steepness;
+					const float detailFine = (gFine.x * 2.0f - 1.0f) * fadeFine;
+					const float combinedVal = detailMed * fadeMed + detailFine * 0.55f;
+
+					// Project horizontal & vertical strata gradient orthogonally onto terrain tangent plane.
+					const float rockNormalAmp = lerp(0.10f, 0.48f, steepness);
+					const float snowNormalAmp = lerp(0.14f, 0.24f, steepness) * snowiness;
+					const float totalNormalAmp = (rockNormalAmp + snowNormalAmp) * microStrength;
+
+					const float2 gradXY = gMed.yz * (0.65f * fadeMed) + gFine.yz * (0.45f * fadeFine);
+					const float strataGradZ = gStrata.z * (0.55f * steepness * fadeMed);
+					const float3 rawPert = float3(gradXY.x, gradXY.y, strataGradZ);
+					const float3 tangentPert = rawPert - normalWS * dot(rawPert, normalWS);
+					normalWS = normalize(normalWS + tangentPert * totalNormalAmp);
+					normalWS.z = max(normalWS.z, 0.05f);
+					normalWS = normalize(normalWS);
+
+					// Subtle crevice/ridge albedo contrast on cliffs & crystalline roughness breakup on snow.
+					const float albedoAmp = (0.04f + 0.09f * steepness - 0.03f * snowiness) * microStrength;
+					rawAlbedo = saturate(rawAlbedo * (1.0f + combinedVal * albedoAmp));
+					const float roughDelta = (detailFine * (0.06f + 0.08f * snowiness) - detailMed * 0.04f * steepness * fadeMed) * microStrength;
+					roughness = saturate(roughness + roughDelta);
+				}
+			}
+		}
+
+		if (FogFarColorAndDebug.w > 0.5f) {
+			rawAlbedo = DebugTerrainColor(StreamLODWorldToCell(input.AbsWorldXY), RingLevel);
+		}
+
+		baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * ao;
+#		if defined(LOD_BLENDING)
+		baseAlbedo = pow(abs(baseAlbedo), SharedData::lodBlendingSettings.LODTerrainGamma) *
+			SharedData::lodBlendingSettings.LODTerrainBrightness;
+#		endif
+		const float ndotl = saturate(dot(normalWS, sunDir));
+		ambientLight = StreamLODHost::EvaluateAmbientColor(normalWS, input.WorldPosition.xyz);
+		litColor = (dirLightColor * ndotl + ambientLight) * baseAlbedo;
+	}
+
+#		if !defined(DEFERRED)
+	// Forward / water-reflection pass applies weather fog + Exponential Height Fog directly.
+	// Deferred passes intentionally omit fog here (matching Lighting.hlsl) because the host's
+	// post-deferred atmospheric pass applies fog once using depth (preventing double-fog!).
+	const float3 fogColor = StreamLODHost::FogColorToWorking(input.FogData.rgb);
+	const float fogFactor = StreamLODHost::FogFactorToWorking(input.FogData.a);
+
+#			if defined(EXP_HEIGHT_FOG)
+	if (SharedData::exponentialHeightFogSettings.enabled) {
+		const bool inReflection = (RenderFlags & 2u) != 0u;
+		const float4 screenPos = float4(
+			input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy,
+			input.Position.z,
+			1.0f);
+		const float4 expFog = inReflection
+			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
+				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos)
+			: ExponentialHeightFog::GetExponentialHeightFog(
+				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos);
+
+		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
+			litColor = lerp(litColor, fogColor, fogFactor);
+		}
+		litColor = lerp(litColor, expFog.rgb, expFog.w);
+	} else {
+		litColor = lerp(litColor, fogColor, fogFactor);
+	}
+#			else
+	litColor = lerp(litColor, fogColor, fogFactor);
+#			endif
+#		endif
+
+	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+
+#		if defined(DEFERRED)
+	psout.MotionVector = MotionBlur::GetSSMotionVector(
+		input.WorldPosition,
+		input.PreviousWorldPosition);
+
+	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
+	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(baseAlbedo, 1.0f);
+	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	psout.Reflectance = float4(reflectance, 1.0f);
+
+	const float3 ambientContribution = ambientLight * baseAlbedo;
+	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
+	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+#		endif
+
+	return psout;
+}
+
+#	endif // DEPTH_ONLY
+
+#endif // PSHADER

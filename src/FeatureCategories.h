@@ -9,6 +9,7 @@ namespace FeatureCategories
 	inline constexpr std::string_view kDisplay = "Display";
 	inline constexpr std::string_view kGrassAndFoliage = "Grass & Foliage";
 	inline constexpr std::string_view kLandscapeAndTextures = "Landscape & Textures";
+	inline constexpr std::string_view kLOD = "LOD";
 	inline constexpr std::string_view kLighting = "Lighting";
 	inline constexpr std::string_view kMaterials = "Materials";
 	inline constexpr std::string_view kOther = "Other";
@@ -26,6 +27,7 @@ namespace FeatureCategories
 		kMaterials,
 		kCharacters,
 		kLandscapeAndTextures,
+		kLOD,
 		kGrassAndFoliage,
 		kWater,
 		kPostProcessing,

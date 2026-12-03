@@ -620,6 +620,144 @@ std::optional<std::vector<std::uint8_t>> DecompressZlib(
     return InflateRaw(compressed.subspan(headerBytes), expectedSize, maxOutputBytes);
 }
 
+std::vector<std::uint8_t> CompressLz4Block(std::span<const std::uint8_t> uncompressed)
+{
+    std::vector<std::uint8_t> out;
+    const std::size_t srcSize = uncompressed.size();
+    if (srcSize == 0u)
+    {
+        return out;
+    }
+
+    const std::uint8_t* src = uncompressed.data();
+    out.reserve(srcSize + (srcSize / 255u) + 16u);
+
+    auto appendExtendedLength = [&](std::size_t extraLen) {
+        while (extraLen >= 255u)
+        {
+            out.push_back(255u);
+            extraLen -= 255u;
+        }
+        out.push_back(static_cast<std::uint8_t>(extraLen));
+    };
+
+    auto emitLiterals = [&](std::size_t anchor, std::size_t litLen, bool isLastSequence, std::size_t matchLen) {
+        const std::uint8_t litNibble = static_cast<std::uint8_t>(std::min<std::size_t>(litLen, 15u));
+        const std::uint8_t matchNibble = isLastSequence
+            ? 0u
+            : static_cast<std::uint8_t>(std::min<std::size_t>(matchLen - 4u, 15u));
+        out.push_back(static_cast<std::uint8_t>((litNibble << 4u) | matchNibble));
+        if (litLen >= 15u)
+        {
+            appendExtendedLength(litLen - 15u);
+        }
+        if (litLen > 0u)
+        {
+            out.insert(out.end(), src + anchor, src + anchor + litLen);
+        }
+    };
+
+    constexpr std::size_t kMinMatch = 4u;
+    constexpr std::size_t kLastLiterals = 5u;
+    constexpr std::size_t kMfLimit = 12u;
+    constexpr std::size_t kMaxDistance = 65535u;
+    constexpr std::uint32_t kHashBits = 14u;
+    constexpr std::size_t kHashTableSize = 1u << kHashBits;
+
+    if (srcSize < kMfLimit)
+    {
+        emitLiterals(0u, srcSize, true, 0u);
+        return out;
+    }
+
+    std::vector<std::uint32_t> hashTable(kHashTableSize, 0xFFFFFFFFu);
+
+    auto hash4 = [&](std::size_t p) noexcept -> std::uint32_t {
+        std::uint32_t v = 0u;
+        std::memcpy(&v, src + p, sizeof(v));
+        return (v * 2654435761u) >> (32u - kHashBits);
+    };
+
+    const std::size_t matchLimit = srcSize - kLastLiterals;
+    const std::size_t mfLimit = srcSize - kMfLimit;
+
+    std::size_t anchor = 0u;
+    std::size_t ip = 0u;
+    hashTable[hash4(0u)] = 0u;
+    ++ip;
+
+    while (ip <= mfLimit)
+    {
+        // Search for a 4-byte match using step acceleration on incompressible runs.
+        std::size_t ref = 0u;
+        bool found = false;
+        std::size_t step = 1u;
+        std::size_t searchMatchNb = 1u << 6u;
+
+        while (ip <= mfLimit)
+        {
+            const std::uint32_t h = hash4(ip);
+            const std::uint32_t candidate = hashTable[h];
+            hashTable[h] = static_cast<std::uint32_t>(ip);
+
+            if (candidate != 0xFFFFFFFFu &&
+                ip > candidate &&
+                (ip - candidate) <= kMaxDistance &&
+                std::memcmp(src + candidate, src + ip, kMinMatch) == 0)
+            {
+                ref = candidate;
+                found = true;
+                break;
+            }
+
+            ip += step;
+            step = searchMatchNb >> 6u;
+            ++searchMatchNb;
+        }
+
+        if (!found)
+        {
+            break;
+        }
+
+        // Extend match backwards while literals allow.
+        while (ip > anchor && ref > 0u && src[ip - 1u] == src[ref - 1u])
+        {
+            --ip;
+            --ref;
+        }
+
+        // Extend match forwards up to matchLimit.
+        std::size_t matchLen = kMinMatch;
+        while (ip + matchLen < matchLimit && src[ref + matchLen] == src[ip + matchLen])
+        {
+            ++matchLen;
+        }
+
+        const std::size_t litLen = ip - anchor;
+        const std::uint16_t offset = static_cast<std::uint16_t>(ip - ref);
+        emitLiterals(anchor, litLen, false, matchLen);
+        out.push_back(static_cast<std::uint8_t>(offset & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((offset >> 8u) & 0xFFu));
+        if (matchLen - kMinMatch >= 15u)
+        {
+            appendExtendedLength((matchLen - kMinMatch) - 15u);
+        }
+
+        ip += matchLen;
+        anchor = ip;
+
+        if (ip <= mfLimit && ip >= 2u)
+        {
+            hashTable[hash4(ip - 2u)] = static_cast<std::uint32_t>(ip - 2u);
+        }
+    }
+
+    // Final literal-only sequence.
+    emitLiterals(anchor, srcSize - anchor, true, 0u);
+    return out;
+}
+
 std::optional<std::vector<std::uint8_t>> DecompressLz4Block(
     std::span<const std::uint8_t> compressed,
     std::size_t expectedSize)

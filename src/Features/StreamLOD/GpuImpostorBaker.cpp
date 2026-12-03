@@ -8,18 +8,144 @@
 
 #include "streamlod/FoliageAlpha.h"
 #include "streamlod/OctahedralMath.h"
+#include "streamlod/PathUtf8.h"
 
 namespace streamlod::adapter
 {
 namespace
 {
-constexpr std::uint32_t kDdcFormatVersion = 1u;
+constexpr std::uint32_t kDdcFormatVersion = 2u;
 constexpr std::uint32_t kBakeFlagAlphaTest = 1u << 0;
 constexpr std::uint32_t kBakeFlagVertexColors = 1u << 1;
 constexpr std::uint32_t kBakeFlagHasRmaos = 1u << 2;
 constexpr std::uint32_t kBakeFlagDoubleSided = 1u << 3;
 constexpr std::uint32_t kMetaFlagReady = 1u << 0;
 constexpr std::uint32_t kMetaFlagTruePbr = 1u << 1;
+
+[[nodiscard]] std::uint8_t ClampU8(float v) noexcept
+{
+	return static_cast<std::uint8_t>(std::clamp(std::lround(v), 0L, 255L));
+}
+
+[[nodiscard]] BoundingSphere ComputeTightFramingSphere(const NifModel& model) noexcept
+{
+	if (!model.bounds.IsValid()) {
+		return {};
+	}
+	const Vec3 center = model.bounds.Center();
+	float maxDistSq = 0.0f;
+	for (const NifSubmesh& sm : model.submeshes) {
+		for (const NifVertex& v : sm.vertices) {
+			const Vec3 d = v.position - center;
+			maxDistSq = std::max(maxDistSq, d.x * d.x + d.y * d.y + d.z * d.z);
+		}
+	}
+	const float radius = maxDistSq > 1e-4f
+		? (std::sqrt(maxDistSq) * 1.02f)
+		: ComputeFramingSphere(model.bounds).radius;
+	return { center, std::max(radius, 1.0f) };
+}
+
+// Downsamples a 2x supersampled bake (e.g. 1024x1024 -> 512x512) into mip 0 on the worker
+// thread using alpha-weighted RGB/normal/depth averaging and foliage-preserving coverage alpha
+// so thin pine needles & twigs survive anti-aliasing cleanly without breaking into sparse dots.
+void Resolve2xSupersampledBake(
+	const Rgba8Image& srcAlbedo,
+	const Rgba8Image& srcNormalRough,
+	const R8Image& srcDepth,
+	std::uint32_t targetRes,
+	Rgba8Image& dstAlbedo,
+	Rgba8Image& dstNormalRough,
+	R8Image& dstDepth)
+{
+	if (srcAlbedo.width == targetRes && srcAlbedo.height == targetRes) {
+		dstAlbedo = srcAlbedo;
+		dstNormalRough = srcNormalRough;
+		dstDepth = srcDepth;
+		return;
+	}
+
+	const std::uint32_t scale = std::max(1u, srcAlbedo.width / std::max(1u, targetRes));
+	dstAlbedo.width = targetRes;
+	dstAlbedo.height = targetRes;
+	dstAlbedo.pixels.assign(static_cast<std::size_t>(targetRes) * targetRes * 4u, 0u);
+
+	dstNormalRough.width = targetRes;
+	dstNormalRough.height = targetRes;
+	dstNormalRough.pixels.resize(static_cast<std::size_t>(targetRes) * targetRes * 4u);
+
+	dstDepth.width = targetRes;
+	dstDepth.height = targetRes;
+	dstDepth.pixels.assign(static_cast<std::size_t>(targetRes) * targetRes, 128u);
+
+	const float totalSamples = static_cast<float>(scale * scale);
+
+	for (std::uint32_t y = 0u; y < targetRes; ++y) {
+		for (std::uint32_t x = 0u; x < targetRes; ++x) {
+			float sumR = 0.0f;
+			float sumG = 0.0f;
+			float sumB = 0.0f;
+			float sumNx = 0.0f;
+			float sumNy = 0.0f;
+			float sumNz = 0.0f;
+			float sumRough = 0.0f;
+			float sumDepth = 0.0f;
+			std::uint32_t hits = 0u;
+
+			for (std::uint32_t sy = 0u; sy < scale; ++sy) {
+				const std::uint32_t py = std::min(y * scale + sy, srcAlbedo.height - 1u);
+				for (std::uint32_t sx = 0u; sx < scale; ++sx) {
+					const std::uint32_t px = std::min(x * scale + sx, srcAlbedo.width - 1u);
+					const std::size_t pIdx = static_cast<std::size_t>(py) * srcAlbedo.width + px;
+					const std::size_t rgbaIdx = pIdx * 4u;
+
+					if (srcAlbedo.pixels[rgbaIdx + 3u] == 0u) {
+						continue;
+					}
+					++hits;
+					sumR += static_cast<float>(srcAlbedo.pixels[rgbaIdx + 0u]);
+					sumG += static_cast<float>(srcAlbedo.pixels[rgbaIdx + 1u]);
+					sumB += static_cast<float>(srcAlbedo.pixels[rgbaIdx + 2u]);
+
+					sumNx += (static_cast<float>(srcNormalRough.pixels[rgbaIdx + 0u]) / 255.0f) * 2.0f - 1.0f;
+					sumNy += (static_cast<float>(srcNormalRough.pixels[rgbaIdx + 1u]) / 255.0f) * 2.0f - 1.0f;
+					sumNz += (static_cast<float>(srcNormalRough.pixels[rgbaIdx + 2u]) / 255.0f) * 2.0f - 1.0f;
+					sumRough += static_cast<float>(srcNormalRough.pixels[rgbaIdx + 3u]);
+					sumDepth += static_cast<float>(srcDepth.pixels[pIdx]);
+				}
+			}
+
+			const std::size_t outP = static_cast<std::size_t>(y) * targetRes + x;
+			const std::size_t outRgba = outP * 4u;
+			if (hits == 0u) {
+				dstNormalRough.pixels[outRgba + 0u] = 128u;
+				dstNormalRough.pixels[outRgba + 1u] = 128u;
+				dstNormalRough.pixels[outRgba + 2u] = 255u;
+				dstNormalRough.pixels[outRgba + 3u] = 217u;
+				dstDepth.pixels[outP] = 128u;
+				continue;
+			}
+
+			const float invHits = 1.0f / static_cast<float>(hits);
+			const float coverage = static_cast<float>(hits) / totalSamples;
+			// Sub-linear coverage lift (pow 0.625): 1/4 -> 0.42, 2/4 -> 0.65, 3/4 -> 0.84, 4/4 -> 1.00.
+			// Preserves anti-aliased foliage silhouettes while keeping 1-of-4 thin needles above cutoff.
+			const float liftedAlpha = std::pow(std::clamp(coverage, 0.0f, 1.0f), 0.625f);
+
+			dstAlbedo.pixels[outRgba + 0u] = ClampU8(sumR * invHits);
+			dstAlbedo.pixels[outRgba + 1u] = ClampU8(sumG * invHits);
+			dstAlbedo.pixels[outRgba + 2u] = ClampU8(sumB * invHits);
+			dstAlbedo.pixels[outRgba + 3u] = ClampU8(liftedAlpha * 255.0f);
+
+			const Vec3 n = Normalize({ sumNx, sumNy, sumNz }, { 0.0f, 0.0f, 1.0f });
+			dstNormalRough.pixels[outRgba + 0u] = ClampU8((n.x * 0.5f + 0.5f) * 255.0f);
+			dstNormalRough.pixels[outRgba + 1u] = ClampU8((n.y * 0.5f + 0.5f) * 255.0f);
+			dstNormalRough.pixels[outRgba + 2u] = ClampU8((n.z * 0.5f + 0.5f) * 255.0f);
+			dstNormalRough.pixels[outRgba + 3u] = ClampU8(sumRough * invHits);
+			dstDepth.pixels[outP] = ClampU8(sumDepth * invHits);
+		}
+	}
+}
 
 [[nodiscard]] std::uint32_t ComputeBcSafeMipCount(std::uint32_t resolution) noexcept
 {
@@ -142,12 +268,20 @@ constexpr std::uint32_t kMetaFlagTruePbr = 1u << 1;
 		return nullptr;
 	}
 
+	// Always strip _SRGB (CREATETEX_IGNORE_SRGB) when creating bake SRVs so TruePBR BC7_UNORM_SRGB
+	// textures and vanilla BC7_UNORM/BC3_UNORM textures both bake consistent sRGB values into the
+	// R8G8B8A8_UNORM sheet, and TreeImpostor.hlsl linearizes sRGB -> working space exactly once.
 	winrt::com_ptr<ID3D11ShaderResourceView> srv;
-	if (FAILED(DirectX::CreateShaderResourceView(
+	if (FAILED(DirectX::CreateShaderResourceViewEx(
 			device,
 			img.GetImages(),
 			img.GetImageCount(),
 			meta,
+			D3D11_USAGE_DEFAULT,
+			D3D11_BIND_SHADER_RESOURCE,
+			0u,
+			0u,
+			DirectX::CREATETEX_IGNORE_SRGB,
 			srv.put()))) {
 		return nullptr;
 	}
@@ -165,7 +299,8 @@ void GpuImpostorBaker::SetupResources(const ImpostorBakeConfig& config)
 	config_ = config;
 	config_.sheetResolution = SanitizeResolution(config_.sheetResolution);
 	config_.gridDim = std::clamp(config_.gridDim, 4u, 16u);
-	config_.maxSlices = std::clamp(config_.maxSlices, 32u, 2048u);
+	// 0 = Unlimited (up to D3D11's max 2048 Texture2DArray slices, dynamically sized to active unique models).
+	config_.maxSlices = (config_.maxSlices == 0u) ? 2048u : std::clamp(config_.maxSlices, 32u, 2048u);
 	mipLevels_ = ComputeBcSafeMipCount(config_.sheetResolution);
 
 	diskCache_ = std::make_unique<DiskCache>(config_.ddcRoot, kDdcFormatVersion);
@@ -280,11 +415,15 @@ bool GpuImpostorBaker::CreateStaticBakeStates(ID3D11Device* device)
 	}
 	{
 		D3D11_SAMPLER_DESC sd{};
-		sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		// 8x anisotropic filtering + -1.5 mip bias prevents grazing-angle pine needle & twig
+		// branch cards from collapsing into low-alpha coarse mips during offscreen baking.
+		sd.Filter = D3D11_FILTER_ANISOTROPIC;
 		sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
 		sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
 		sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-		sd.MaxAnisotropy = 1;
+		sd.MipLODBias = -1.5f;
+		sd.MaxAnisotropy = 8u;
+		sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
 		sd.MinLOD = 0.0f;
 		sd.MaxLOD = D3D11_FLOAT32_MAX;
 		if (FAILED(device->CreateSamplerState(&sd, bakeLinearWrapSampler_.put()))) return false;
@@ -311,7 +450,10 @@ bool GpuImpostorBaker::CreateStaticBakeStates(ID3D11Device* device)
 
 bool GpuImpostorBaker::AllocateOffscreenBakeTargets(ID3D11Device* device)
 {
-	const std::uint32_t res = config_.sheetResolution;
+	// Render offscreen bakes at 2x supersampled resolution (capped at 2048x2048) and resolve
+	// 2x2 subpixels asynchronously on the worker thread into sheetResolution^2 mip 0.
+	bakeResolution_ = std::min(2048u, config_.sheetResolution * 2u);
+	const std::uint32_t res = bakeResolution_;
 
 	bakeAlbedoRTV_ = nullptr;
 	bakeAlbedoRT_ = nullptr;
@@ -494,7 +636,8 @@ bool GpuImpostorBaker::BeginWorldspaceModels(
 	config_ = config;
 	config_.sheetResolution = SanitizeResolution(config_.sheetResolution);
 	config_.gridDim = std::clamp(config_.gridDim, 4u, 16u);
-	config_.maxSlices = std::clamp(config_.maxSlices, 32u, 2048u);
+	// 0 = Unlimited (up to D3D11's max 2048 Texture2DArray slices, dynamically sized to active unique models).
+	config_.maxSlices = (config_.maxSlices == 0u) ? 2048u : std::clamp(config_.maxSlices, 32u, 2048u);
 	mipLevels_ = ComputeBcSafeMipCount(config_.sheetResolution);
 	diskCache_ = std::make_unique<DiskCache>(config_.ddcRoot, kDdcFormatVersion);
 
@@ -566,6 +709,9 @@ bool GpuImpostorBaker::BeginWorldspaceModels(
 
 void GpuImpostorBaker::WorkerLoop(std::stop_token st)
 {
+	constexpr std::size_t kMaxGpuBakeQueueDepth = 6u;
+	constexpr std::size_t kMaxUploadQueueDepth = 16u;
+
 	while (!st.stop_requested()) {
 		CompressJob compressJob{};
 		bool hasCompress = false;
@@ -575,17 +721,23 @@ void GpuImpostorBaker::WorkerLoop(std::stop_token st)
 		{
 			std::unique_lock lk(queueMutex_);
 			queueCv_.wait(lk, st, [&]() {
-				return !compressQueue_.empty() || !prepareQueue_.empty();
+				const bool canCompress = !compressQueue_.empty() && uploadQueue_.size() < kMaxUploadQueueDepth;
+				const bool canPrepare = !prepareQueue_.empty() &&
+					gpuBakeQueue_.size() < kMaxGpuBakeQueueDepth &&
+					uploadQueue_.size() < kMaxUploadQueueDepth;
+				return canCompress || canPrepare;
 			});
 			if (st.stop_requested()) {
 				break;
 			}
 			// Prioritize finishing post-bake compression & DDC saves before queuing more bakes.
-			if (!compressQueue_.empty()) {
+			if (!compressQueue_.empty() && uploadQueue_.size() < kMaxUploadQueueDepth) {
 				compressJob = std::move(compressQueue_.front());
 				compressQueue_.pop_front();
 				hasCompress = true;
-			} else if (!prepareQueue_.empty()) {
+			} else if (!prepareQueue_.empty() &&
+				gpuBakeQueue_.size() < kMaxGpuBakeQueueDepth &&
+				uploadQueue_.size() < kMaxUploadQueueDepth) {
 				prepareJob = std::move(prepareQueue_.front());
 				prepareQueue_.pop_front();
 				hasPrepare = true;
@@ -668,7 +820,7 @@ void GpuImpostorBaker::ProcessPrepareJob(PrepareJob&& job)
 	bake.sliceIndex = job.sliceIndex;
 	bake.cacheKey = key;
 	bake.targetModelIndices = std::move(job.targetModelIndices);
-	bake.framingSphere = ComputeFramingSphere(modelOpt->bounds);
+	bake.framingSphere = ComputeTightFramingSphere(*modelOpt);
 	bake.isTruePbr = isTruePbr;
 	bake.submeshTextures.resize(modelOpt->submeshes.size());
 	for (std::size_t i = 0; i < modelOpt->submeshes.size(); ++i) {
@@ -694,16 +846,29 @@ void GpuImpostorBaker::ProcessPrepareJob(PrepareJob&& job)
 
 void GpuImpostorBaker::ProcessCompressJob(CompressJob&& job)
 {
+	// 0. Resolve 2x supersampled readback into sheetResolution x sheetResolution mip 0.
+	Rgba8Image resolvedAlbedo;
+	Rgba8Image resolvedNormal;
+	R8Image resolvedDepth;
+	Resolve2xSupersampledBake(
+		job.albedoMip0,
+		job.normalRoughMip0,
+		job.depthMip0,
+		config_.sheetResolution,
+		resolvedAlbedo,
+		resolvedNormal,
+		resolvedDepth);
+
 	// 1. Run transparent-RGB edge dilation + alpha-coverage-preserving mip generation on Albedo+Alpha!
 	FoliageMipOptions foliageOpts{};
-	foliageOpts.alphaCutoff = 0.5f;
+	foliageOpts.alphaCutoff = 0.35f;
 	foliageOpts.bc7Headroom = 0.03f;
 	foliageOpts.dilationPasses = 8u;
 	foliageOpts.maxMipLevels = mipLevels_;
 
-	const auto albedoMips = GenerateCoveragePreservingMipChain(job.albedoMip0, foliageOpts);
-	const auto normalMips = GenerateNormalRoughnessMipChain(job.normalRoughMip0, mipLevels_);
-	const auto depthMips = GenerateDepthMipChain(job.depthMip0, mipLevels_);
+	const auto albedoMips = GenerateCoveragePreservingMipChain(resolvedAlbedo, foliageOpts);
+	const auto normalMips = GenerateNormalRoughnessMipChain(resolvedNormal, mipLevels_);
+	const auto depthMips = GenerateDepthMipChain(resolvedDepth, mipLevels_);
 
 	ImpostorAssetBlob blob{};
 	blob.sheetResolution = config_.sheetResolution;
@@ -717,13 +882,20 @@ void GpuImpostorBaker::ProcessCompressJob(CompressJob&& job)
 	if (!CompressRgbaChainToBc3(albedoMips, blob.albedoMips) ||
 		!CompressRgbaChainToBc3(normalMips, blob.normalRoughMips) ||
 		!CompressR8ChainToBc4(depthMips, blob.depthMips)) {
+		if (!warnedCompressFail_.exchange(true, std::memory_order_relaxed)) {
+			logger::warn("[StreamLOD] DirectXTex BC3/BC4 compression failed for impostor slice {}", job.sliceIndex);
+		}
 		return;
 	}
 
 	// Persist atomically into StreamLOD/DDC/trees/<hh>/<hash>.imp
 	if (diskCache_) {
 		const auto serialized = blob.Serialize();
-		(void)diskCache_->Put("trees", job.cacheKey, serialized, "imp");
+		if (!diskCache_->Put("trees", job.cacheKey, serialized, "imp")) {
+			if (!warnedDdcWriteFail_.exchange(true, std::memory_order_relaxed)) {
+				logger::warn("[StreamLOD] Failed to persist impostor DDC blob to '{}'", PathToUtf8(config_.ddcRoot));
+			}
+		}
 	}
 
 	ReadyUploadJob upload{};
@@ -855,7 +1027,7 @@ bool GpuImpostorBaker::ExecuteSingleGpuBake(
 	ctx->PSSetSamplers(0, 1, &smp);
 
 	const std::uint32_t gridDim = config_.gridDim;
-	const float cellPx = static_cast<float>(config_.sheetResolution) / static_cast<float>(gridDim);
+	const float cellPx = static_cast<float>(bakeResolution_) / static_cast<float>(gridDim);
 
 	for (std::uint32_t cy = 0u; cy < gridDim; ++cy) {
 		for (std::uint32_t cx = 0u; cx < gridDim; ++cx) {
@@ -931,7 +1103,7 @@ bool GpuImpostorBaker::ExecuteSingleGpuBake(
 	ctx->CopyResource(stagingNormal_.get(), bakeNormalRT_.get());
 	ctx->CopyResource(stagingDepth_.get(), bakeDepthRT_.get());
 
-	const std::uint32_t res = config_.sheetResolution;
+	const std::uint32_t res = bakeResolution_;
 	outReadback.sliceIndex = job.sliceIndex;
 	outReadback.cacheKey = job.cacheKey;
 	outReadback.targetModelIndices = job.targetModelIndices;
@@ -1036,6 +1208,7 @@ bool GpuImpostorBaker::Tick(
 	}
 
 	bool anyUploaded = false;
+	bool wokeWorker = false;
 
 	// 1. Drain ready DDC cache hits & compressed slices into the Texture2DArray (very cheap).
 	for (std::uint32_t u = 0u; u < maxUploadsThisFrame; ++u) {
@@ -1045,6 +1218,7 @@ bool GpuImpostorBaker::Tick(
 			if (uploadQueue_.empty()) break;
 			job = std::move(uploadQueue_.front());
 			uploadQueue_.pop_front();
+			wokeWorker = true;
 		}
 		if (UploadCompressedSlice(ctx, job, currentTimer)) {
 			anyUploaded = true;
@@ -1059,6 +1233,7 @@ bool GpuImpostorBaker::Tick(
 			if (gpuBakeQueue_.empty()) break;
 			bakeJob = std::move(gpuBakeQueue_.front());
 			gpuBakeQueue_.pop_front();
+			wokeWorker = true;
 		}
 
 		CompressJob readback{};
@@ -1068,8 +1243,11 @@ bool GpuImpostorBaker::Tick(
 				std::scoped_lock lk(queueMutex_);
 				compressQueue_.push_back(std::move(readback));
 			}
-			queueCv_.notify_one();
+			wokeWorker = true;
 		}
+	}
+	if (wokeWorker) {
+		queueCv_.notify_one();
 	}
 
 	if (metaDirty_) {

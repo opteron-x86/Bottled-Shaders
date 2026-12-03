@@ -6,6 +6,8 @@
 #include <fstream>
 #include <system_error>
 
+#include "streamlod/PathUtf8.h"
+
 namespace streamlod
 {
 namespace
@@ -303,7 +305,7 @@ std::filesystem::path DiskCache::EntryPath(
         filename.push_back('.');
         filename.append(extension);
     }
-    return rootDir_ / std::filesystem::path(category) / shard / filename;
+    return rootDir_ / PathFromBytes(category) / PathFromBytes(shard) / PathFromBytes(filename);
 }
 
 bool DiskCache::Contains(
@@ -331,7 +333,7 @@ bool DiskCache::Put(
 
     const std::uint64_t nonce = g_tmpCounter.fetch_add(1u, std::memory_order_relaxed);
     const std::filesystem::path tempPath =
-        targetPath.parent_path() / (targetPath.filename().string() + "." + std::to_string(nonce) + ".tmp");
+        AppendPathSuffix(targetPath, "." + std::to_string(nonce) + ".tmp");
 
     CacheFileHeader header{};
     header.magic = kMagic;
@@ -424,23 +426,23 @@ bool DiskCache::Remove(
 DiskCacheStats DiskCache::ComputeStats(std::string_view category) const
 {
     DiskCacheStats stats{};
-    const std::filesystem::path base = category.empty() ? rootDir_ : (rootDir_ / category);
+    const std::filesystem::path base = category.empty() ? rootDir_ : (rootDir_ / PathFromBytes(category));
     std::error_code ec;
     if (!std::filesystem::exists(base, ec))
     {
         return stats;
     }
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(base, ec))
+    std::filesystem::recursive_directory_iterator it(
+        base, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec))
     {
-        if (ec)
-        {
-            break;
-        }
-        if (entry.is_regular_file(ec) && entry.path().extension() != ".tmp")
+        std::error_code entryEc;
+        if (it->is_regular_file(entryEc) && !entryEc && it->path().extension() != ".tmp")
         {
             ++stats.entryCount;
-            const auto sz = entry.file_size(ec);
-            if (!ec)
+            const auto sz = it->file_size(entryEc);
+            if (!entryEc)
             {
                 stats.totalBytes += sz;
             }

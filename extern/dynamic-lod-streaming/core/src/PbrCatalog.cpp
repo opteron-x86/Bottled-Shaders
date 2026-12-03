@@ -409,9 +409,254 @@ private:
     return 0;
 }
 
+[[nodiscard]] bool EndsWithIgnoreCase(std::string_view s, std::string_view suffix) noexcept
+{
+    if (s.size() < suffix.size()) return false;
+    return EqualsIgnoreCase(s.substr(s.size() - suffix.size()), suffix);
+}
+
+struct JsonPathContext
+{
+    std::string relDir;
+    bool isPbrNifPatcher = false;
+    const VirtualFileSystem* vfs = nullptr;
+};
+
+[[nodiscard]] JsonPathContext MakeJsonPathContext(
+    std::string_view vfsJsonPath,
+    const VirtualFileSystem* vfs)
+{
+    JsonPathContext ctx{};
+    ctx.vfs = vfs;
+    if (vfsJsonPath.empty())
+    {
+        return ctx;
+    }
+
+    const std::string norm = NormalizeVfsPath(vfsJsonPath);
+    std::string_view rest = norm;
+    constexpr std::string_view kPbrNifPatcher = "pbrnifpatcher\\";
+    constexpr std::string_view kPbrJsons = "pbrjsons\\";
+    if (rest.starts_with(kPbrNifPatcher))
+    {
+        rest.remove_prefix(kPbrNifPatcher.size());
+        ctx.isPbrNifPatcher = true;
+    }
+    else if (rest.starts_with(kPbrJsons))
+    {
+        rest.remove_prefix(kPbrJsons.size());
+    }
+
+    const std::size_t lastSlash = rest.rfind('\\');
+    if (lastSlash != std::string_view::npos)
+    {
+        ctx.relDir.assign(rest.substr(0, lastSlash));
+    }
+    return ctx;
+}
+
+void AppendUniqueCandidate(std::vector<std::string>& out, std::string base)
+{
+    if (base.empty())
+    {
+        return;
+    }
+    if (std::find(out.begin(), out.end(), base) == out.end())
+    {
+        out.push_back(std::move(base));
+    }
+}
+
+void AppendCandidateWithDiffuseSuffixStrip(std::vector<std::string>& out, const std::string& base)
+{
+    if (base.empty())
+    {
+        return;
+    }
+    AppendUniqueCandidate(out, base);
+    if (base.size() > 2u &&
+        base.ends_with("_d") &&
+        base[base.size() - 3u] != '\\')
+    {
+        AppendUniqueCandidate(out, base.substr(0, base.size() - 2u));
+    }
+}
+
+void ResolveVfsPbrTexturePaths(
+    const JsonObject& obj,
+    const JsonObject* defaults,
+    const JsonPathContext& ctx,
+    const std::string& rawMatchToken,
+    TruePbrRule& rule,
+    bool& outHasExplicitPath)
+{
+    auto pathOpt = TryString(obj, "path");
+    if ((!pathOpt || pathOpt->empty()) && defaults)
+    {
+        pathOpt = TryString(*defaults, "path");
+    }
+    outHasExplicitPath = pathOpt.has_value() && !pathOpt->empty();
+
+    if (!ctx.vfs)
+    {
+        return;
+    }
+
+    auto renameOpt = TryString(obj, "rename");
+    const std::string renameToken = (renameOpt && !renameOpt->empty())
+        ? NormalizeMatchToken(*renameOpt)
+        : std::string{};
+
+    const std::size_t tokenSlash = rawMatchToken.rfind('\\');
+    const std::string_view tokenLeaf = (tokenSlash == std::string_view::npos)
+        ? std::string_view(rawMatchToken)
+        : std::string_view(rawMatchToken).substr(tokenSlash + 1u);
+
+    std::vector<std::string> candidates;
+    candidates.reserve(4u);
+
+    constexpr std::string_view kTexPbr = "textures\\pbr\\";
+    if (outHasExplicitPath)
+    {
+        const std::string normPath = NormalizeMatchToken(*pathOpt);
+        if (!normPath.empty())
+        {
+            const std::string_view leaf = (!renameToken.empty() && renameToken.find('\\') == std::string::npos)
+                ? std::string_view(renameToken)
+                : tokenLeaf;
+            std::string fileCand(kTexPbr);
+            fileCand.append(normPath);
+
+            std::string dirCand;
+            if (!leaf.empty())
+            {
+                dirCand.reserve(kTexPbr.size() + normPath.size() + 1u + leaf.size());
+                dirCand.append(kTexPbr);
+                dirCand.append(normPath);
+                dirCand.push_back('\\');
+                dirCand.append(leaf);
+            }
+
+            const bool explicitDds = EndsWithIgnoreCase(*pathOpt, ".dds");
+            const bool endsWithLeaf = !leaf.empty() &&
+                (normPath == leaf ||
+                 (normPath.size() > leaf.size() &&
+                  normPath.ends_with(leaf) &&
+                  normPath[normPath.size() - leaf.size() - 1u] == '\\'));
+
+            if (explicitDds || endsWithLeaf)
+            {
+                AppendCandidateWithDiffuseSuffixStrip(candidates, fileCand);
+                AppendCandidateWithDiffuseSuffixStrip(candidates, dirCand);
+            }
+            else
+            {
+                AppendCandidateWithDiffuseSuffixStrip(candidates, dirCand);
+                AppendCandidateWithDiffuseSuffixStrip(candidates, fileCand);
+            }
+        }
+    }
+    else
+    {
+        if (!renameToken.empty())
+        {
+            if (renameToken.find('\\') != std::string::npos)
+            {
+                AppendCandidateWithDiffuseSuffixStrip(candidates, std::string(kTexPbr) + renameToken);
+            }
+            else if (!ctx.relDir.empty())
+            {
+                AppendCandidateWithDiffuseSuffixStrip(
+                    candidates, std::string(kTexPbr) + ctx.relDir + "\\" + renameToken);
+            }
+            else if (tokenSlash != std::string::npos)
+            {
+                AppendCandidateWithDiffuseSuffixStrip(
+                    candidates, std::string(kTexPbr) + rawMatchToken.substr(0, tokenSlash + 1u) + renameToken);
+            }
+            else
+            {
+                AppendCandidateWithDiffuseSuffixStrip(candidates, std::string(kTexPbr) + renameToken);
+            }
+        }
+
+        if (rawMatchToken.find('\\') != std::string::npos)
+        {
+            AppendCandidateWithDiffuseSuffixStrip(candidates, std::string(kTexPbr) + rawMatchToken);
+        }
+        else if (!ctx.relDir.empty())
+        {
+            AppendCandidateWithDiffuseSuffixStrip(
+                candidates, std::string(kTexPbr) + ctx.relDir + "\\" + rawMatchToken);
+        }
+        else
+        {
+            AppendCandidateWithDiffuseSuffixStrip(candidates, std::string(kTexPbr) + rawMatchToken);
+        }
+    }
+
+    if (candidates.empty())
+    {
+        return;
+    }
+
+    // Resolve diffuse first; only populate rule.diffusePath when the target DDS actually exists in VFS.
+    std::string matchedBase;
+    for (const std::string& base : candidates)
+    {
+        std::string diffCand = base + ".dds";
+        if (ctx.vfs->Exists(diffCand))
+        {
+            rule.diffusePath = std::move(diffCand);
+            matchedBase = base;
+            break;
+        }
+    }
+
+    const auto probeSuffixed = [&](std::string_view suffix) -> std::string {
+        if (!matchedBase.empty())
+        {
+            std::string direct = matchedBase + std::string(suffix);
+            if (ctx.vfs->Exists(direct))
+            {
+                return direct;
+            }
+            if (matchedBase.size() > 2u &&
+                matchedBase.ends_with("_d") &&
+                matchedBase[matchedBase.size() - 3u] != '\\')
+            {
+                std::string stripped = matchedBase.substr(0, matchedBase.size() - 2u) + std::string(suffix);
+                if (ctx.vfs->Exists(stripped))
+                {
+                    return stripped;
+                }
+            }
+        }
+        for (const std::string& base : candidates)
+        {
+            std::string cand = base + std::string(suffix);
+            if (ctx.vfs->Exists(cand))
+            {
+                return cand;
+            }
+        }
+        return {};
+    };
+
+    if (rule.normalPath.empty())
+    {
+        rule.normalPath = probeSuffixed("_n.dds");
+    }
+    if (rule.rmaosPath.empty())
+    {
+        rule.rmaosPath = probeSuffixed("_rmaos.dds");
+    }
+}
+
 void TryExtractRule(
     const JsonObject& obj,
     const JsonObject* defaults,
+    const JsonPathContext* pathCtx,
     std::vector<TruePbrRule>& outRules)
 {
     if (TryBool(obj, "delete") == true || TryBool(obj, "pbr") == false)
@@ -434,7 +679,7 @@ void TryExtractRule(
     }
 
     TruePbrRule rule{};
-    rule.matchDiffuse = std::move(matchToken);
+    rule.matchDiffuse = matchToken;
 
     if (auto cs = TryColorScale(obj))
     {
@@ -481,6 +726,23 @@ void TryExtractRule(
         rule.rmaosPath = NormalizePbrTexturePath(*r2);
     }
 
+    if (pathCtx)
+    {
+        bool hasExplicitPath = false;
+        ResolveVfsPbrTexturePaths(obj, defaults, *pathCtx, matchToken, rule, hasExplicitPath);
+
+        // In PBRNifPatcher\<subdir>\<file>.json, unqualified texture stems (e.g. "bark01",
+        // "ivy", "mountainslab02") are scoped to `<subdir>` matching Skyrim's `textures\<subdir>\`
+        // hierarchy, preventing collisions between identically named textures in different folders.
+        if (pathCtx->isPbrNifPatcher &&
+            !pathCtx->relDir.empty() &&
+            !hasExplicitPath &&
+            rule.matchDiffuse.find('\\') == std::string::npos)
+        {
+            rule.matchDiffuse = pathCtx->relDir + "\\" + rule.matchDiffuse;
+        }
+    }
+
     outRules.push_back(std::move(rule));
 }
 } // namespace
@@ -501,13 +763,21 @@ TruePbrCatalog TruePbrCatalog::LoadFromVfs(const VirtualFileSystem& vfs)
                 continue;
             }
             const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-            catalog.ParseJsonDocument(text);
+            catalog.ParseJsonDocument(text, path, &vfs);
         }
     }
     return catalog;
 }
 
 void TruePbrCatalog::ParseJsonDocument(std::string_view jsonText)
+{
+    ParseJsonDocument(jsonText, {}, nullptr);
+}
+
+void TruePbrCatalog::ParseJsonDocument(
+    std::string_view jsonText,
+    std::string_view vfsJsonPath,
+    const VirtualFileSystem* vfs)
 {
     // Strip UTF-8 BOM if present
     if (jsonText.size() >= 3u &&
@@ -525,6 +795,9 @@ void TruePbrCatalog::ParseJsonDocument(std::string_view jsonText)
         return;
     }
 
+    const JsonPathContext pathCtx = MakeJsonPathContext(vfsJsonPath, vfs);
+    const JsonPathContext* ctxPtr = (!vfsJsonPath.empty() || vfs != nullptr) ? &pathCtx : nullptr;
+
     ++filesParsed_;
     if (rootOpt->IsArray())
     {
@@ -532,7 +805,7 @@ void TruePbrCatalog::ParseJsonDocument(std::string_view jsonText)
         {
             if (elem.IsObject())
             {
-                TryExtractRule(std::get<JsonObject>(elem.data), nullptr, rules_);
+                TryExtractRule(std::get<JsonObject>(elem.data), nullptr, ctxPtr, rules_);
             }
         }
     }
@@ -550,13 +823,13 @@ void TruePbrCatalog::ParseJsonDocument(std::string_view jsonText)
             {
                 if (elem.IsObject())
                 {
-                    TryExtractRule(std::get<JsonObject>(elem.data), defaults, rules_);
+                    TryExtractRule(std::get<JsonObject>(elem.data), defaults, ctxPtr, rules_);
                 }
             }
         }
         else
         {
-            TryExtractRule(rootObj, nullptr, rules_);
+            TryExtractRule(rootObj, nullptr, ctxPtr, rules_);
         }
     }
 }

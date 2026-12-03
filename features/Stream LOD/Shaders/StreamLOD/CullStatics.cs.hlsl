@@ -1,0 +1,282 @@
+// ============================================================================
+// StreamLOD Milestone 3 — GPU Static Object Instance Culling Compute Shader
+// ----------------------------------------------------------------------------
+// Culls worldspace static object placements (mountains, cliffs, rocks, castles,
+// forts, bridges, ruins, walls, towers, architecture) on the GPU using:
+//   1. Active bit + optional runtime EnableParent visibility bitset
+//   2. Per-model GpuStaticModelBucket residency + exact 3D Euler XYZ framing sphere
+//   3. Live active 5x5 (uGridsToLoad^2) loaded-cell handoff bitmask
+//   4. Camera-relative min/max distance culling
+//   5. 6-plane world-space frustum sphere culling
+//   6. Screen-space projected pixel size culling
+//   7. Conservative Hi-Z depth pyramid occlusion culling (Standard-Z & Reverse-Z)
+//   8. Atomic compaction into per-model buckets (finalized by FinalizeMesh3DArgs)
+//      plus a groupshared-reduced total visible counter for zero-stall readback.
+// ============================================================================
+
+#include "Common/FrameBuffer.hlsli"
+#include "StreamLOD/Common.hlsli"
+
+// Byte-for-byte match with `streamlod::GpuStaticInstanceData` (64 bytes, 16-byte aligned).
+struct GpuStaticInstanceData
+{
+	float4 posAndScale;     // xyz = absolute world pos, w = uniform scale
+	float4 rotXyzAndRadius; // xyz = Euler XYZ radians (TESObjectREFR::data.angle), w = unscaled boundRadius
+	uint4 meta;             // x = modelIndex, y = flags, z = extraIndex, w = reserved
+	float4 colorAndFade;    // rgb = tint, w = fadeParam
+};
+
+// Byte-for-byte match with `streamlod::adapter::GpuStaticModelBucket` (32 bytes, 16-byte aligned).
+struct GpuStaticModelBucket
+{
+	float4 boundCenterAndRadius; // xyz = local tight framing sphere center, w = local tight framing sphere radius
+	uint bucketIndex;            // 0..BucketCount-1, or STREAMLOD_INVALID_BUCKET if not resident
+	uint instanceOffset;         // Start slot in shared StaticVisibleIndices buffer
+	uint instanceCapacity;       // Max visible instances reserved for this bucket
+	float readyTime;             // SharedData::Timer when static model became resident
+};
+
+// Byte-for-byte match with `streamlod::adapter::GpuStaticCullParamsCB`.
+cbuffer StaticCullParams : register(b0)
+{
+	float4 FrustumPlanes[6];
+
+	float MaxDistSq;
+	float MinDistSq;
+	float ProjScale;
+	float MinPixelSize;
+
+	float HiZEnabled;
+	float HiZWidth;
+	float HiZHeight;
+	float HiZTexelPixels;
+
+	float HiZMipCount;
+	float OcclusionBias;
+	float2 HiZUVScale;
+
+	int2 ActiveGridOrigin;
+	uint ActiveGridLength;
+	uint ActiveGridEnabled;
+
+	uint2 ActiveMaskLoHi;
+	uint InstanceCount;
+	uint CullFlags; // bit 0=frustum, bit 1=reverseZ, bit 2=checkVisibilityBits, bit 3=forceFarLod
+
+	uint BucketCount;
+	uint ModelCount;
+	float FarLodDistSq; // 0 = disabled (all instances routed to Near LOD0)
+	uint Reserved;
+};
+
+StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t0);
+Texture2D<float> HiZ : register(t1);
+StructuredBuffer<GpuStaticModelBucket> StaticBuckets : register(t2);
+StructuredBuffer<uint> EnableVisibilityBits : register(t3);
+
+RWStructuredBuffer<uint> StaticVisibleIndices : register(u0);
+RWByteAddressBuffer StaticModelCounts : register(u1);
+RWByteAddressBuffer TotalVisibleCounter : register(u2);
+
+static const uint kStaticCullFlagFrustum = 1u << 0;
+static const uint kStaticCullFlagReverseZ = 1u << 1;
+static const uint kStaticCullFlagCheckVisibilityBits = 1u << 2;
+static const uint kStaticCullFlagForceFarLod = 1u << 3;
+
+// Exact Skyrim NiMatrix3::SetEulerAnglesXYZ(eulerRad.x, eulerRad.y, eulerRad.z)
+// Equivalent to column-vector rotation R = Rx(-x) * Ry(-y) * Rz(-z).
+// Verified against CommonLibSSE-NG NiMatrix3.cpp and PenguLOD Transforms.cs.
+float3x3 StreamLODRotationMatrixXYZ(float3 eulerRad)
+{
+	float sx, cx, sy, cy, sz, cz;
+	sincos(eulerRad.x, sx, cx);
+	sincos(eulerRad.y, sy, cy);
+	sincos(eulerRad.z, sz, cz);
+
+	return float3x3(
+		cy * cz,                cy * sz,               -sy,
+		sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy,
+		cx * sy * cz + sx * sz, cx * sy * sz - sx * cz, cx * cy);
+}
+
+float3 StreamLODRotateXYZ(float3 v, float3 eulerRad)
+{
+	return mul(StreamLODRotationMatrixXYZ(eulerRad), v);
+}
+
+groupshared uint sGroupVisibleCount;
+
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
+{
+	if (gtid == 0u) {
+		sGroupVisibleCount = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint idx = tid.x;
+	bool visible = (idx < InstanceCount) && (BucketCount > 0u) && (ModelCount > 0u);
+
+	GpuStaticInstanceData inst = (GpuStaticInstanceData)0;
+	GpuStaticModelBucket bucket = (GpuStaticModelBucket)0;
+	bucket.bucketIndex = STREAMLOD_INVALID_BUCKET;
+
+	// 0a. Active flag + optional EnableParent visibility bitset check.
+	if (visible) {
+		inst = StaticInstances[idx];
+		if ((inst.meta.y & STREAMLOD_INST_ACTIVE) == 0u) {
+			visible = false;
+		} else if ((CullFlags & kStaticCullFlagCheckVisibilityBits) != 0u) {
+			if (!StreamLODIsBitSet(EnableVisibilityBits, idx)) {
+				visible = false;
+			}
+		}
+	}
+
+	// 0b. Model residency lookup via GpuStaticModelBucket.
+	if (visible) {
+		const uint modelIndex = inst.meta.x;
+		if (modelIndex >= ModelCount) {
+			visible = false;
+		} else {
+			bucket = StaticBuckets[modelIndex];
+			if (bucket.bucketIndex == STREAMLOD_INVALID_BUCKET || bucket.bucketIndex >= BucketCount) {
+				visible = false;
+			}
+		}
+	}
+
+	// 1. Live active 5x5 (or uGridsToLoad^2) loaded-cell handoff culling on REFR origin cell.
+	if (visible && ActiveGridEnabled != 0u && ActiveGridLength > 0u) {
+		const int2 cellCoord = StreamLODWorldToCell(inst.posAndScale.xy);
+		if (StreamLODIsCellAttached(cellCoord, ActiveGridOrigin, ActiveGridLength, ActiveMaskLoHi)) {
+			visible = false;
+		}
+	}
+
+	// Compute exact world-space framing sphere using Skyrim 3D Euler XYZ rotation.
+	float3 sphereCenterWorld = float3(0.0f, 0.0f, 0.0f);
+	float boundRadius = 1.0f;
+	float3 dv = float3(0.0f, 0.0f, 0.0f);
+	float distSq = 0.0f;
+
+	// 2. Camera-relative distance culling.
+	if (visible) {
+		const float scale = max(inst.posAndScale.w, 0.01f);
+		const float3 eulerRad = inst.rotXyzAndRadius.xyz;
+		sphereCenterWorld = inst.posAndScale.xyz + StreamLODRotateXYZ(bucket.boundCenterAndRadius.xyz * scale, eulerRad);
+		boundRadius = max(bucket.boundCenterAndRadius.w * scale, 1.0f);
+
+		dv = sphereCenterWorld - FrameBuffer::CameraPosAdjust.xyz;
+		distSq = dot(dv, dv);
+		if (distSq > MaxDistSq || distSq < MinDistSq) {
+			visible = false;
+		}
+	}
+
+	// 3. World-space 6-plane frustum sphere culling.
+	if (visible && (CullFlags & kStaticCullFlagFrustum) != 0u) {
+		[unroll]
+		for (uint p = 0u; p < 6u; ++p) {
+			if (dot(FrustumPlanes[p].xyz, sphereCenterWorld) - FrustumPlanes[p].w < -boundRadius) {
+				visible = false;
+			}
+		}
+	}
+
+	// 4. Screen-space projected pixel size culling.
+	float dist = 1.0f;
+	float projPx = 0.0f;
+	if (visible) {
+		dist = max(sqrt(distSq), 1.0f);
+		projPx = (boundRadius / dist) * ProjScale;
+		if (MinPixelSize > 0.0f && projPx < MinPixelSize) {
+			visible = false;
+		}
+	}
+
+	// 5. Conservative Hi-Z depth pyramid occlusion culling (Standard-Z & Reverse-Z).
+	// Skip Hi-Z when camera is inside or nearly touching the object's bounding sphere
+	// (e.g., giant nearby mountains) so near-plane clamping never falsely occludes it.
+	if (visible && HiZEnabled > 0.5f && HiZWidth > 0.0f && HiZHeight > 0.0f && dist > boundRadius * 1.05f) {
+		const float4 clipCenter = mul(FrameBuffer::CameraViewProj, float4(dv, 1.0f));
+		if (clipCenter.w > 0.0f) {
+			const float2 uv = (clipCenter.xy / clipCenter.w) * float2(0.5f, -0.5f) + 0.5f;
+			const float2 hiZSize = float2(HiZWidth, HiZHeight);
+			const float2 tc = uv * hiZSize * HiZUVScale;
+			const float rTexels = projPx / max(HiZTexelPixels, 1.0f);
+
+			const float wantLevel = ceil(log2(max(2.0f * rTexels, 1.0f)));
+			[branch]
+			if (wantLevel <= (HiZMipCount - 1.0f)) {
+				const int level = (int)wantLevel;
+				const float mipScale = exp2((float)level);
+				const float2 tcL = tc / mipScale;
+				const float rTL = rTexels / mipScale;
+				const int2 dimL = max(int2(ceil(hiZSize / mipScale)), int2(1, 1));
+
+				const int2 t0 = int2(floor(tcL - rTL));
+				const int2 t1 = int2(floor(tcL + rTL));
+
+				const float nearScale = max(dist - boundRadius, 0.0f) / dist;
+				const float3 dvNear = dv * nearScale;
+				const float4 clipNear = mul(FrameBuffer::CameraViewProj, float4(dvNear, 1.0f));
+				if (clipNear.w > 1e-4f) {
+					const float nearZ = clipNear.z / clipNear.w;
+
+#if defined(STREAMLOD_REVERSE_Z)
+					const bool reverseZ = true;
+#else
+					const bool reverseZ = (CullFlags & kStaticCullFlagReverseZ) != 0u;
+#endif
+					float tileRefDepth = reverseZ ? 1.0f : 0.0f;
+
+					[unroll]
+					for (int y = 0; y < 3; ++y) {
+						[unroll]
+						for (int x = 0; x < 3; ++x) {
+							if (t0.x + x <= t1.x && t0.y + y <= t1.y) {
+								const int2 coord = clamp(t0 + int2(x, y), int2(0, 0), dimL - 1);
+								const float sampleDepth = HiZ.Load(int3(coord, level));
+								tileRefDepth = reverseZ
+									? min(tileRefDepth, sampleDepth)
+									: max(tileRefDepth, sampleDepth);
+							}
+						}
+					}
+
+					const bool occluded = reverseZ
+						? (nearZ < tileRefDepth - OcclusionBias)
+						: (nearZ > tileRefDepth + OcclusionBias);
+					if (occluded) {
+						visible = false;
+					}
+				}
+			}
+		}
+	}
+
+	// 6. Compact surviving static instance into its per-model dual-tier indirect bucket:
+	//    Near LOD0 writes forward from front (counter = bucketIndex * 2 + 0);
+	//    Far  LOD1 writes backward from back (counter = bucketIndex * 2 + 1).
+	//    Mutually exclusive tiers guarantee nearCount + farCount <= instanceCapacity with zero extra VRAM.
+	if (visible) {
+		const bool forceFar = (CullFlags & kStaticCullFlagForceFarLod) != 0u;
+		const bool isFar = forceFar || (FarLodDistSq > 1.0f && distSq > FarLodDistSq);
+		const uint counterByteOffset = (bucket.bucketIndex * 2u + (isFar ? 1u : 0u)) * 4u;
+		uint localSlot = 0u;
+		StaticModelCounts.InterlockedAdd(counterByteOffset, 1u, localSlot);
+		if (localSlot < bucket.instanceCapacity) {
+			const uint writeIdx = isFar
+				? (bucket.instanceOffset + bucket.instanceCapacity - 1u - localSlot)
+				: (bucket.instanceOffset + localSlot);
+			StaticVisibleIndices[writeIdx] = idx;
+			InterlockedAdd(sGroupVisibleCount, 1u);
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+	if (gtid == 0u && sGroupVisibleCount > 0u) {
+		TotalVisibleCounter.InterlockedAdd(0u, sGroupVisibleCount);
+	}
+}

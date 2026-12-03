@@ -62,7 +62,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID)
 	const float clipZ = saturate(0.5f - 0.5f * fwdNorm);
 
 	vsout.Position = float4(ndcX, ndcY, clipZ, 1.0f);
-	vsout.NormalOS = normalize(v.normal);
+	vsout.NormalOS = (dot(v.normal, v.normal) > 1e-6f) ? normalize(v.normal) : float3(0.0f, 0.0f, 1.0f);
 	vsout.TexCoord = v.uv;
 	vsout.VertexColor = v.color;
 	vsout.SphereDepth01 = saturate(0.5f + 0.5f * fwdNorm);
@@ -113,18 +113,25 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	float ao = 1.0f;
 	if (hasRmaos) {
 		roughness = saturate(rmaos.r * RoughnessAndFlags.x + RoughnessAndFlags.y);
-		ao = lerp(0.5f, 1.0f, saturate(rmaos.b));
+		// Encode subtle linear AO into sRGB space so TreeImpostor's AlbedoToWorking pass
+		// applies it linearly without double-darkening distant canopies.
+		ao = sqrt(lerp(0.65f, 1.0f, saturate(rmaos.b)));
 	}
 
 	// Slightly bake ambient occlusion into distant impostor albedo so canopies retain depth.
 	albedo = saturate(albedo * ao);
 
-	float3 nOS = normalize(input.NormalOS);
+	float3 nOS = (dot(input.NormalOS, input.NormalOS) > 1e-6f)
+		? normalize(input.NormalOS)
+		: float3(0.0f, 0.0f, 1.0f);
 	if (doubleSided && !isFrontFace) {
 		nOS = -nOS;
 	}
 
-	psout.AlbedoAlpha = float4(albedo, alpha);
+	// Every fragment passing the NIF's native alpha test (often 0.12..0.31 on pine needles and
+	// broadleaf canopies) is a solid foliage/bark hit in the 2x supersampled bake target; the
+	// 2x2 downsample resolve turns subpixel hits into smooth coverage-preserving mip-0 alpha.
+	psout.AlbedoAlpha = float4(albedo, 1.0f);
 	psout.NormalRoughness = float4(nOS * 0.5f + 0.5f, roughness);
 	psout.DepthOffset = input.SphereDepth01;
 	return psout;

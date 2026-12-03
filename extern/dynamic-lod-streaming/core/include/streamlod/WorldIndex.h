@@ -6,13 +6,19 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "streamlod/DiskCache.h"
+#include "streamlod/StaticObjectTypes.h"
+#include "streamlod/TerrainTypes.h"
 #include "streamlod/Types.h"
 
 namespace streamlod
 {
+class BosWorldspaceEvaluator;
+struct BosApplyStats;
+
 // Identifies a single load-order entry for fast world-index cache validation.
 struct LoadOrderPluginStamp
 {
@@ -83,37 +89,64 @@ struct WorldspaceSection
 {
     WorldspaceId worldspaceId = kInvalidFormId;
     std::string editorId;
+    float defaultLandHeight = -2048.0f;
+    float defaultWaterHeight = 0.0f;
+
+    // Milestone 1: Trees
     CellCoord minCell{};
     CellCoord maxCell{};
     std::vector<WorldCellBucket> cells;
     std::vector<WorldPlacement> placements;
 
+    // Milestone 3: Static Objects (STAT / MSTT / ACTI)
+    CellCoord staticMinCell{};
+    CellCoord staticMaxCell{};
+    std::vector<WorldCellBucket> staticCells;
+    std::vector<WorldPlacement> staticPlacements;
+
+    // Milestone 2: Landscape cells (sorted by CellCoord after FinalizeSpatialBuckets)
+    std::vector<LandCellData> landCells;
+
     [[nodiscard]] const WorldCellBucket* FindCell(CellCoord coord) const noexcept;
+    [[nodiscard]] const WorldCellBucket* FindStaticCell(CellCoord coord) const noexcept;
+    [[nodiscard]] const LandCellData* FindLandCell(CellCoord coord) const noexcept;
 };
 
 // In-memory and binary-serializable world index (`StreamLOD/world_index.bin`).
-// M1a extends this with OS memory-mapped views for <150 ms warm boot.
+// Version 2 stores M1 trees, M2 terrain LAND/LTEX/TXST, and M3 static objects + MODS/MNAM/DNAM.
 class WorldIndex
 {
 public:
     static constexpr std::uint32_t kMagic = 0x58494C53u; // 'SLIX'
-    static constexpr std::uint32_t kFormatVersion = 1u;
+    static constexpr std::uint32_t kFormatVersion = 2u;
 
     ContentHash loadOrderFingerprint{};
     std::vector<IndexedBaseModel> models;
+    // Parallel to `models` (indexed by modelIndex; empty entries for non-static models).
+    std::vector<StaticModelExtra> staticExtras;
+    std::unordered_map<FormId, IndexedTextureSet> textureSets;
+    std::unordered_map<FormId, IndexedLandTexture> landTextures;
     std::vector<WorldspaceSection> worldspaces;
 
-    // Sorts placements by cell coordinate and builds contiguous WorldCellBucket ranges
-    // with per-cell AABBs and min/max cell extents for every worldspace.
+    // Sorts tree & static placements by cell coordinate, builds contiguous WorldCellBucket ranges
+    // with per-cell AABBs and min/max cell extents, and sorts landCells by CellCoord.
     void FinalizeSpatialBuckets();
 
     [[nodiscard]] const WorldspaceSection* FindWorldspace(WorldspaceId worldspaceId) const noexcept;
     [[nodiscard]] const WorldspaceSection* FindWorldspaceByEditorId(std::string_view editorId) const noexcept;
+    [[nodiscard]] const StaticModelExtra* FindStaticExtra(std::uint32_t modelIndex) const noexcept;
 
-    // Converts active placements in a worldspace into flat GPU instances ready for GpuCullPipeline.
+    // Converts active tree placements in a worldspace into flat GPU instances ready for GpuCullPipeline.
     [[nodiscard]] std::vector<GpuInstanceData> BuildGpuInstances(WorldspaceId worldspaceId) const;
 
-    // Atomic binary serialization / deserialization with CRC32 validation.
+    // Converts active static object placements in a worldspace into 64-byte GpuStaticInstanceData
+    // records ready for CullStatics.cs.hlsl / StaticObject3D.hlsl. Optionally applies BOS rules.
+    [[nodiscard]] std::vector<GpuStaticInstanceData> BuildStaticGpuInstances(
+        WorldspaceId worldspaceId,
+        const BosWorldspaceEvaluator* bosEval = nullptr,
+        BosApplyStats* bosStats = nullptr) const;
+
+    // Atomic binary serialization / deserialization with CRC32 validation (LZ4-compressed landCells).
     [[nodiscard]] bool SaveToFile(const std::filesystem::path& path) const;
     [[nodiscard]] static std::optional<WorldIndex> LoadFromFile(const std::filesystem::path& path);
 };

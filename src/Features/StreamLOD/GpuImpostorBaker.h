@@ -193,8 +193,11 @@ private:
 
 	std::uint32_t arrayCapacity_ = 0u;
 	std::uint32_t mipLevels_ = 1u;
+	std::uint32_t bakeResolution_ = 1024u;
 	bool initialized_ = false;
 	bool metaDirty_ = false;
+	std::atomic<bool> warnedCompressFail_{ false };
+	std::atomic<bool> warnedDdcWriteFail_{ false };
 
 	// Texture2DArray outputs (BC3 albedo+alpha, BC3 normal+roughness, BC4 depth)
 	winrt::com_ptr<ID3D11Texture2D> albedoArrayTex_;

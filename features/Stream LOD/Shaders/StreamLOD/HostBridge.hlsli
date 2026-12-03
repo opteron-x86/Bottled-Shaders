@@ -14,6 +14,10 @@
 #	include "Common/Color.hlsli"
 #endif
 
+#if defined(STREAMLOD_HOST_HAS_PRE_EXPOSURE)
+#	include "Common/PreExposure.hlsli"
+#endif
+
 namespace StreamLODHost
 {
 	// Converts an sRGB/authoring albedo color into the host's working lighting space.
@@ -77,6 +81,16 @@ namespace StreamLODHost
 		return saturate(rawFogFactor);
 #else
 		return saturate(Color::FogAlpha(rawFogFactor));
+#endif
+	}
+
+	// Encodes working scene radiance into host pre-exposure buffer space (matches Lighting.hlsl).
+	float3 EncodeScene(float3 value)
+	{
+#if defined(STREAMLOD_HOST_HAS_PRE_EXPOSURE)
+		return PreExposure::EncodeScene(value);
+#else
+		return value;
 #endif
 	}
 

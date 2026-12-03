@@ -20,8 +20,9 @@ struct TruePbrRule
     float roughnessScale = 1.0f;
     float roughnessOffset = 0.0f;
     float specularLevel = 0.04f;
-    std::string normalPath; // Optional normalized `textures\...dds`
-    std::string rmaosPath;  // Optional normalized `textures\...dds`
+    std::string diffusePath; // Optional normalized `textures\...dds`
+    std::string normalPath;  // Optional normalized `textures\...dds`
+    std::string rmaosPath;   // Optional normalized `textures\...dds`
 };
 
 // Zero-dependency catalog indexing Community Shaders / PGPatcher (`PBRJSONs\`) and
@@ -35,6 +36,13 @@ public:
     // Parses a single JSON document (supports array, `{default, entries}`, or single rule object,
     // plus `//` / `/* */` comments and trailing commas) and appends rules to this catalog.
     void ParseJsonDocument(std::string_view jsonText);
+
+    // Parses a single JSON document with optional VFS JSON path context and VFS lookup so
+    // PGLite / PBRNifPatcher rules can resolve existing `textures\pbr\...` diffuse/normal/rmaos paths.
+    void ParseJsonDocument(
+        std::string_view jsonText,
+        std::string_view vfsJsonPath,
+        const VirtualFileSystem* vfs);
 
     // Matches a normalized or raw diffuse texture path against loaded PBR rules using PenguLOD's
     // precedence: exact suffix (rank 2) > path-boundary prefix (rank 1), longer token wins,

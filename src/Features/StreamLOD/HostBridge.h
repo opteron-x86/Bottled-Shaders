@@ -12,13 +12,21 @@
 // Only thin host adapter files under `adapter/` include `HostBridge.h`.
 // ============================================================================
 
+#include <ShlObj.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <winrt/base.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <span>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -43,6 +51,8 @@
 #include "Features/TerrainShadows.h"
 #include "TruePBR.h"
 
+#include "streamlod/BosSwapCatalog.h"
+#include "streamlod/PathUtf8.h"
 #include "streamlod/PluginScanner.h"
 #include "streamlod/Types.h"
 
@@ -51,6 +61,48 @@
 #	include "Features/ReverseZ.h"
 #else
 #	define STREAMLOD_HOST_HAS_REVERSE_Z_FEATURE 0
+#endif
+
+#if __has_include("Features/Skylighting.h")
+#	define STREAMLOD_HOST_HAS_SKYLIGHTING 1
+#	include "Features/Skylighting.h"
+#else
+#	define STREAMLOD_HOST_HAS_SKYLIGHTING 0
+#endif
+
+#if __has_include("Features/TerrainBlending.h")
+#	define STREAMLOD_HOST_HAS_TERRAIN_BLENDING 1
+#	include "Features/TerrainBlending.h"
+#else
+#	define STREAMLOD_HOST_HAS_TERRAIN_BLENDING 0
+#endif
+
+#if __has_include("Features/LODBlending.h")
+#	define STREAMLOD_HOST_HAS_LOD_BLENDING 1
+#	include "Features/LODBlending.h"
+#else
+#	define STREAMLOD_HOST_HAS_LOD_BLENDING 0
+#endif
+
+#if __has_include("Features/ScreenshotFeature.h")
+#	define STREAMLOD_HOST_HAS_SCREENSHOT_FEATURE 1
+#	include "Features/ScreenshotFeature.h"
+#else
+#	define STREAMLOD_HOST_HAS_SCREENSHOT_FEATURE 0
+#endif
+
+#if __has_include("Features/Upscaling.h")
+#	define STREAMLOD_HOST_HAS_UPSCALING 1
+#	include "Features/Upscaling.h"
+#else
+#	define STREAMLOD_HOST_HAS_UPSCALING 0
+#endif
+
+#if __has_include("Utils/VersionedRelocation.h")
+#	define STREAMLOD_HOST_HAS_VERSIONED_RELOCATION 1
+#	include "Utils/VersionedRelocation.h"
+#else
+#	define STREAMLOD_HOST_HAS_VERSIONED_RELOCATION 0
 #endif
 
 // Detect whether the host fork promoted HiZPyramid to `src/HiZPyramid.h`
@@ -114,6 +166,701 @@ struct WeatherFogSnapshot
 #endif
 }
 
+// True ONLY while a water-reflection cubemap render pass is actively executing.
+// IMPORTANT: Do NOT use `globals::state->activeReflections` for pass gating — Bottled-Shaders
+// sets `activeReflections = true` in `Deferred::ReflectionsPrepasses()` before `Main_RenderDepth`
+// and leaves it sticky until `State::Reset()` after `Present()`.
+[[nodiscard]] inline bool IsInReflectionPass() noexcept
+{
+	if (!globals::state) {
+		return false;
+	}
+	if constexpr (requires {
+		globals::state->permutationData.ExtraShaderDescriptor;
+		State::ExtraShaderDescriptors::IsReflections;
+	}) {
+		return (globals::state->permutationData.ExtraShaderDescriptor &
+		        static_cast<std::uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0u;
+	} else {
+		return false;
+	}
+}
+
+// True while Skylighting is rendering its zenith/occlusion pass (we keep vanilla `.bto` active there
+// so Skylighting occlusion maps continue to see distant architecture/mountains).
+[[nodiscard]] inline bool IsInSkylightingOcclusionPass() noexcept
+{
+#if STREAMLOD_HOST_HAS_SKYLIGHTING
+	if constexpr (requires {
+		globals::features::skylighting.loaded;
+		globals::features::skylighting.inOcclusion;
+	}) {
+		return globals::features::skylighting.loaded && globals::features::skylighting.inOcclusion;
+	}
+#endif
+	return false;
+}
+
+// True when TerrainBlending is either absent/unloaded/disabled OR is currently inside the
+// exact main world Z-prepass callsite (`35560/36559 + Select(0x395, 0x395, 0x3B3)`).
+// Prevents a Detours hook on `Main_RenderDepth` from firing on secondary callers (shadows,
+// reflections, first-person, etc.).
+[[nodiscard]] inline bool IsTerrainBlendingInMainDepthPass() noexcept
+{
+#if STREAMLOD_HOST_HAS_TERRAIN_BLENDING
+	if (globals::features::terrainBlending.loaded && globals::features::terrainBlending.settings.Enabled) {
+		return globals::features::terrainBlending.renderDepth;
+	}
+#endif
+	return true;
+}
+
+// Diagnostic state for TerrainBlending::renderDepth (-1 = absent/disabled, 0 = false, 1 = true).
+[[nodiscard]] inline int GetTerrainBlendingRenderDepthState() noexcept
+{
+#if STREAMLOD_HOST_HAS_TERRAIN_BLENDING
+	if (globals::features::terrainBlending.loaded && globals::features::terrainBlending.settings.Enabled) {
+		return globals::features::terrainBlending.renderDepth ? 1 : 0;
+	}
+#endif
+	return -1;
+}
+
+struct PerFrameValidation
+{
+	bool valid = false;
+	bool hasCachedFrameBuffer = false;
+	bool eyeMatch = false;
+	bool perspective = false;
+	bool reversed = false;
+	float eyeDist = -1.0f;
+	std::int32_t shadowDepthStencil = -1;
+};
+
+// Exact 720-byte layout matching `Common/FrameBuffer.hlsli` (`cbuffer PerFrame : register(b12)`)
+// and `globals::FrameBuffer`.
+struct alignas(16) FallbackPerFrameCB
+{
+	Matrix CameraView{};
+	Matrix CameraProj{};
+	Matrix CameraViewProj{};
+	Matrix CameraViewProjUnjittered{};
+	Matrix CameraPreviousViewProjUnjittered{};
+	Matrix CameraProjUnjittered{};
+	Matrix CameraProjUnjitteredInverse{};
+	Matrix CameraViewInverse{};
+	Matrix CameraViewProjInverse{};
+	Matrix CameraProjInverse{};
+	float4 CameraPosAdjust{};
+	float4 CameraPreviousPosAdjust{};
+	float4 FrameParams{};
+	float4 DynamicResolutionParams1{};
+	float4 DynamicResolutionParams2{};
+};
+static_assert(sizeof(FallbackPerFrameCB) == 720);
+STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
+
+// Validates that `*globals::game::perFrame` (`b12`, mirrored by `globals::game::frameBufferCached`)
+// currently holds a perspective world camera matching `cam` and the expected Reverse-Z polarity.
+[[nodiscard]] inline PerFrameValidation ValidatePerFrameCamera(
+	const RE::NiCamera& cam,
+	bool expectReverseZ) noexcept
+{
+	PerFrameValidation out{};
+	if (globals::game::shadowState) {
+		out.shadowDepthStencil = static_cast<std::int32_t>(globals::game::shadowState->GetRuntimeData().depthStencil);
+	}
+
+	if constexpr (requires { globals::game::frameBufferCached; }) {
+		out.hasCachedFrameBuffer = true;
+		const auto& fb = globals::game::frameBufferCached;
+		const auto& pos = fb.GetCameraPosAdjust();
+		const auto& proj = fb.GetCameraProj();
+
+		const float dx = pos.x - cam.world.translate.x;
+		const float dy = pos.y - cam.world.translate.y;
+		const float dz = pos.z - cam.world.translate.z;
+		const float distSq = dx * dx + dy * dy + dz * dz;
+		out.eyeDist = std::isfinite(distSq) ? std::sqrt(distSq) : 1e30f;
+		out.eyeMatch = std::isfinite(out.eyeDist) && out.eyeDist < 64.0f;
+
+		out.perspective =
+			std::isfinite(proj.m[2][2]) &&
+			std::isfinite(proj.m[3][2]) &&
+			std::isfinite(proj.m[3][3]) &&
+			std::abs(proj.m[3][3]) < 1e-4f &&
+			std::abs(std::abs(proj.m[3][2]) - 1.0f) < 1e-3f;
+		out.reversed = out.perspective && (proj.m[2][2] * proj.m[3][2] < 0.0f);
+		out.valid = out.eyeMatch && out.perspective && (!expectReverseZ || out.reversed);
+	}
+
+	return out;
+}
+
+// Checks whether `shadowState->cameraData` & `posAdjust` currently hold `cam` with the expected
+// Reverse-Z polarity (which also reflects whether ReverseZ's `g_projectionReversed` is aligned).
+[[nodiscard]] inline bool IsShadowStateCameraReady(
+	const RE::NiCamera& cam,
+	bool expectReverseZ) noexcept
+{
+	auto* shadowState = globals::game::shadowState;
+	if (!shadowState) {
+		return false;
+	}
+	auto& rt = shadowState->GetRuntimeData();
+	const auto pos = rt.posAdjust.getEye();
+	const float dx = pos.x - cam.world.translate.x;
+	const float dy = pos.y - cam.world.translate.y;
+	const float dz = pos.z - cam.world.translate.z;
+	const float distSq = dx * dx + dy * dy + dz * dz;
+	if (!std::isfinite(distSq) || distSq >= 64.0f * 64.0f) {
+		return false;
+	}
+
+	const auto vd = rt.cameraData.getEye();
+	const auto& p = vd.projMat;
+	if (!std::isfinite(p.m[2][2]) || !std::isfinite(p.m[3][3]) || std::abs(p.m[3][3]) > 1e-4f) {
+		return false;
+	}
+	const float rowDev = std::abs(std::abs(p.m[2][3]) - 1.0f);
+	const float colDev = std::abs(std::abs(p.m[3][2]) - 1.0f);
+	const bool isRow2 = std::isfinite(p.m[2][3]) && rowDev < 1e-3f;
+	const bool isCol2 = std::isfinite(p.m[3][2]) && colDev < 1e-3f;
+	if (!isRow2 && !isCol2) {
+		return false;
+	}
+	const bool useRow2 = isRow2 && (!isCol2 || rowDev <= colDev);
+	const float persp = useRow2 ? p.m[2][3] : p.m[3][2];
+	const bool reversed = (p.m[2][2] * persp) < 0.0f;
+	return !expectReverseZ || reversed;
+}
+
+// Publishes `cam` via `graphicsState->SetCameraData(cam, 1)` (ensuring ReverseZ's
+// `g_projectionReversed` is synced) and builds a verified 720-byte `FrameBuffer` constant buffer
+// transposed into HLSL `row_major` column-vector layout for binding to `b12`.
+[[nodiscard]] inline bool BuildFallbackPerFrameBuffer(
+	RE::NiCamera* cam,
+	bool reverseZ,
+	FallbackPerFrameCB& outCB) noexcept
+{
+	if (!cam || !globals::game::graphicsState || !globals::game::shadowState) {
+		return false;
+	}
+
+	globals::game::graphicsState->SetCameraData(cam, 1);
+
+	auto& rt = globals::game::shadowState->GetRuntimeData();
+	const auto vd = rt.cameraData.getEye();
+	const auto pos = rt.posAdjust.getEye();
+	const auto prevPos = rt.previousPosAdjust.getEye();
+
+	const float dx = pos.x - cam->world.translate.x;
+	const float dy = pos.y - cam->world.translate.y;
+	const float dz = pos.z - cam->world.translate.z;
+	const float distSq = dx * dx + dy * dy + dz * dz;
+	if (!std::isfinite(distSq) || distSq >= 64.0f * 64.0f) {
+		return false;
+	}
+
+	const float colDev = std::abs(std::abs(vd.projMat.m[3][2]) - 1.0f);
+	const float rowDev = std::abs(std::abs(vd.projMat.m[2][3]) - 1.0f);
+	const bool isRow2 = std::isfinite(vd.projMat.m[3][3]) && std::abs(vd.projMat.m[3][3]) < 1e-4f &&
+	                    std::isfinite(vd.projMat.m[2][3]) && rowDev < 1e-3f;
+	const bool isCol2 = std::isfinite(vd.projMat.m[3][3]) && std::abs(vd.projMat.m[3][3]) < 1e-4f &&
+	                    std::isfinite(vd.projMat.m[3][2]) && colDev < 1e-3f;
+	if (!isRow2 && !isCol2) {
+		return false;
+	}
+
+	const bool transposeForHlsl = isRow2 && (!isCol2 || rowDev <= colDev);
+	const auto toHlsl = [transposeForHlsl](const Matrix& m) -> Matrix {
+		return transposeForHlsl ? m.Transpose() : m;
+	};
+
+	outCB = {};
+	outCB.CameraView = toHlsl(vd.viewMat);
+	outCB.CameraProj = toHlsl(vd.projMat);
+	outCB.CameraViewProj = toHlsl(vd.viewProjMat);
+	outCB.CameraViewProjUnjittered = toHlsl(vd.viewProjMatrixUnjittered);
+	outCB.CameraPreviousViewProjUnjittered = toHlsl(vd.previousViewProjMatrixUnjittered);
+	outCB.CameraProjUnjittered = toHlsl(vd.projMatrixUnjittered);
+
+	// Verify final HLSL row_major column-vector projection matrix invariants.
+	const bool uploadedPersp =
+		std::isfinite(outCB.CameraProj.m[2][2]) &&
+		std::isfinite(outCB.CameraProj.m[3][2]) &&
+		std::isfinite(outCB.CameraProj.m[3][3]) &&
+		std::abs(outCB.CameraProj.m[3][3]) < 1e-4f &&
+		std::abs(std::abs(outCB.CameraProj.m[3][2]) - 1.0f) < 1e-3f;
+	if (!uploadedPersp) {
+		return false;
+	}
+	if (reverseZ && !(outCB.CameraProj.m[2][2] * outCB.CameraProj.m[3][2] < 0.0f)) {
+		return false;
+	}
+
+	const float vpNorm =
+		std::abs(outCB.CameraViewProj.m[0][0]) +
+		std::abs(outCB.CameraViewProj.m[1][1]) +
+		std::abs(outCB.CameraViewProj.m[2][2]) +
+		std::abs(outCB.CameraViewProj.m[3][2]);
+	if (!std::isfinite(vpNorm) || vpNorm < 1e-5f) {
+		return false;
+	}
+
+	outCB.CameraProjUnjitteredInverse = outCB.CameraProjUnjittered.Invert();
+	outCB.CameraViewInverse = outCB.CameraView.Invert();
+	outCB.CameraViewProjInverse = outCB.CameraViewProj.Invert();
+	outCB.CameraProjInverse = outCB.CameraProj.Invert();
+
+	float drClampOffset = 0.0f;
+	float4 frameParams{ 1.0f / 2.2f, 0.0f, 0.0f, 0.0f };
+	if constexpr (requires { globals::game::frameBufferCached; }) {
+		const auto& fb = globals::game::frameBufferCached;
+		const auto& cachedPrevPos = fb.GetCameraPreviousPosAdjust();
+		if (std::isfinite(cachedPrevPos.w)) {
+			drClampOffset = cachedPrevPos.w;
+		}
+		const auto& cachedFp = fb.GetFrameParams();
+		if (std::isfinite(cachedFp.x) && cachedFp.x > 0.0f) {
+			frameParams = cachedFp;
+		}
+	}
+
+	outCB.CameraPosAdjust = float4{ pos.x, pos.y, pos.z, 0.0f };
+	outCB.CameraPreviousPosAdjust = float4{ prevPos.x, prevPos.y, prevPos.z, drClampOffset };
+	outCB.FrameParams = frameParams;
+
+	const auto& gsRt = globals::game::graphicsState->GetRuntimeData();
+	const float drW = (gsRt.dynamicResolutionWidthRatio > 1e-4f && gsRt.dynamicResolutionWidthRatio <= 1.0f)
+		? gsRt.dynamicResolutionWidthRatio
+		: 1.0f;
+	const float drH = (gsRt.dynamicResolutionHeightRatio > 1e-4f && gsRt.dynamicResolutionHeightRatio <= 1.0f)
+		? gsRt.dynamicResolutionHeightRatio
+		: 1.0f;
+	const float drPrevW = (gsRt.dynamicResolutionPreviousWidthRatio > 1e-4f && gsRt.dynamicResolutionPreviousWidthRatio <= 1.0f)
+		? gsRt.dynamicResolutionPreviousWidthRatio
+		: drW;
+	const float drPrevH = (gsRt.dynamicResolutionPreviousHeightRatio > 1e-4f && gsRt.dynamicResolutionPreviousHeightRatio <= 1.0f)
+		? gsRt.dynamicResolutionPreviousHeightRatio
+		: drH;
+
+	outCB.DynamicResolutionParams1 = float4{ drW, drH, drPrevW, drPrevH };
+	outCB.DynamicResolutionParams2 = float4{
+		1.0f / drW,
+		1.0f / drH,
+		drW - drClampOffset,
+		drPrevW - drClampOffset
+	};
+	return true;
+}
+
+// Resolves a relative path against Skyrim's game executable directory (matching ScreenshotFeature).
+[[nodiscard]] inline std::filesystem::path ResolveGameRootPath(const std::filesystem::path& path)
+{
+	std::filesystem::path resolved;
+	if (path.is_absolute()) {
+		resolved = path;
+	} else {
+		wchar_t buffer[MAX_PATH]{};
+		const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+		if (length > 0 && length < MAX_PATH) {
+			resolved = std::filesystem::path(buffer).parent_path() / path;
+		} else {
+			std::error_code ec;
+			resolved = std::filesystem::absolute(path, ec);
+		}
+	}
+	resolved.make_preferred();
+	return resolved;
+}
+
+struct SceneCaptureResult
+{
+	bool ok = false;
+	std::string source;
+	std::string error;
+	std::uint32_t width = 0u;
+	std::uint32_t height = 0u;
+	std::uint32_t dxgiFormat = 0u;
+	std::uint64_t bytesWritten = 0u;
+};
+
+namespace detail
+{
+[[nodiscard]] inline float HalfToFloat(std::uint16_t h) noexcept
+{
+	const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+	const std::uint32_t exp = (h >> 10) & 0x1Fu;
+	const std::uint32_t mant = h & 0x03FFu;
+	if (exp == 0u) {
+		if (mant != 0u) {
+			const float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+			return (sign != 0u) ? -v : v;
+		}
+		return 0.0f;
+	}
+	const std::uint32_t bits = (exp == 31u)
+		? (sign | 0x7F800000u | (mant << 13))
+		: (sign | ((exp + 112u) << 23) | (mant << 13));
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
+[[nodiscard]] inline float UFloat11ToFloat(std::uint32_t v) noexcept
+{
+	const std::uint32_t exp = (v >> 6) & 0x1Fu;
+	const std::uint32_t mant = v & 0x3Fu;
+	if (exp == 0u) {
+		return static_cast<float>(mant) * (1.0f / 1048576.0f);
+	}
+	if (exp == 31u) {
+		return (mant == 0u) ? 1e30f : 0.0f;
+	}
+	const std::uint32_t bits = ((exp + 112u) << 23) | (mant << 17);
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
+[[nodiscard]] inline float UFloat10ToFloat(std::uint32_t v) noexcept
+{
+	const std::uint32_t exp = (v >> 5) & 0x1Fu;
+	const std::uint32_t mant = v & 0x1Fu;
+	if (exp == 0u) {
+		return static_cast<float>(mant) * (1.0f / 524288.0f);
+	}
+	if (exp == 31u) {
+		return (mant == 0u) ? 1e30f : 0.0f;
+	}
+	const std::uint32_t bits = ((exp + 112u) << 23) | (mant << 18);
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
+[[nodiscard]] inline std::uint8_t Float01ToUnorm8(float v) noexcept
+{
+	if (!std::isfinite(v) || v <= 0.0f) {
+		return 0u;
+	}
+	if (v >= 1.0f) {
+		return 255u;
+	}
+	return static_cast<std::uint8_t>(v * 255.0f + 0.5f);
+}
+
+[[nodiscard]] inline ID3D11Texture2D* ResolveRenderTargetTexture2D(
+	const RE::BSGraphics::RenderTargetData& rt,
+	winrt::com_ptr<ID3D11Texture2D>& keepAlive) noexcept
+{
+	if (rt.texture) {
+		return rt.texture;
+	}
+	if (rt.SRV) {
+		winrt::com_ptr<ID3D11Resource> res;
+		rt.SRV->GetResource(res.put());
+		if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), keepAlive.put_void()))) {
+			return keepAlive.get();
+		}
+	}
+	if (rt.RTV) {
+		winrt::com_ptr<ID3D11Resource> res;
+		rt.RTV->GetResource(res.put());
+		if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), keepAlive.put_void()))) {
+			return keepAlive.get();
+		}
+	}
+	return nullptr;
+}
+} // namespace detail
+
+// Captures the active post-tonemap scene texture directly to an uncompressed 24-bit BMP on disk
+// via D3D11 staging readback (zero Windows Imaging Component / WIC dependency — works reliably
+// under Wine/Proton as well as native Windows, and captures the HUD-less DX12 wrapped backbuffer
+// when Bottled-Shaders' DX12 swap chain is active).
+[[nodiscard]] inline SceneCaptureResult CaptureSceneTextureToBmp(const std::filesystem::path& outputPath)
+{
+	SceneCaptureResult res{};
+	auto* device = globals::d3d::device;
+	auto* ctx = globals::d3d::context;
+	if (!device || !ctx) {
+		res.error = "D3D11 device/context unavailable";
+		return res;
+	}
+
+	winrt::com_ptr<ID3D11Texture2D> srcKeepAlive;
+	ID3D11Texture2D* srcTex = nullptr;
+
+#if STREAMLOD_HOST_HAS_UPSCALING
+	if constexpr (requires {
+		globals::features::upscaling.d3d12SwapChainActive;
+		globals::features::upscaling.dx12SwapChain.swapChainBufferWrapped;
+	}) {
+		auto& upscaling = globals::features::upscaling;
+		if (upscaling.d3d12SwapChainActive &&
+			upscaling.dx12SwapChain.swapChainBufferWrapped &&
+			upscaling.dx12SwapChain.swapChainBufferWrapped->resource11) {
+			srcTex = upscaling.dx12SwapChain.swapChainBufferWrapped->resource11;
+			res.source = "DX12SwapChain::swapChainBufferWrapped";
+		}
+	}
+#endif
+
+#if STREAMLOD_HOST_HAS_SCREENSHOT_FEATURE
+	if (!srcTex) {
+		if constexpr (requires { globals::features::screenshotFeature.GetFreshCleanScene(); }) {
+			if (globals::features::screenshotFeature.loaded) {
+				if (ID3D11Texture2D* clean = globals::features::screenshotFeature.GetFreshCleanScene()) {
+					srcTex = clean;
+					res.source = "ScreenshotFeature::CleanScene";
+				}
+			}
+		}
+	}
+#endif
+
+	if (!srcTex && globals::game::renderer) {
+		const auto& fb = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER];
+		srcTex = detail::ResolveRenderTargetTexture2D(fb, srcKeepAlive);
+		if (srcTex) {
+			res.source = "Renderer::kFRAMEBUFFER";
+		}
+	}
+
+	if (!srcTex && globals::d3d::swapChain) {
+		if (SUCCEEDED(globals::d3d::swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), srcKeepAlive.put_void())) && srcKeepAlive) {
+			srcTex = srcKeepAlive.get();
+			res.source = "SwapChain::BackBuffer0";
+		}
+	}
+
+	if (!srcTex) {
+		res.error = "No readable scene texture source available";
+		return res;
+	}
+
+	D3D11_TEXTURE2D_DESC srcDesc{};
+	srcTex->GetDesc(&srcDesc);
+	res.width = srcDesc.Width;
+	res.height = srcDesc.Height;
+	res.dxgiFormat = static_cast<std::uint32_t>(srcDesc.Format);
+
+	if (srcDesc.Width == 0u || srcDesc.Height == 0u || srcDesc.Width > 16384u || srcDesc.Height > 16384u) {
+		res.error = "Invalid source texture dimensions";
+		return res;
+	}
+	if (srcDesc.SampleDesc.Count > 1u) {
+		res.error = "Multisampled scene texture not supported for direct staging copy";
+		return res;
+	}
+
+	std::size_t srcBytesPerPixel = 0u;
+	switch (srcDesc.Format) {
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+	case DXGI_FORMAT_R11G11B10_FLOAT:
+		srcBytesPerPixel = 4u;
+		break;
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+		srcBytesPerPixel = 8u;
+		break;
+	default:
+		res.error = "Unsupported DXGI_FORMAT for direct BMP capture";
+		return res;
+	}
+
+	D3D11_TEXTURE2D_DESC stagingDesc = srcDesc;
+	stagingDesc.MipLevels = 1u;
+	stagingDesc.ArraySize = 1u;
+	stagingDesc.SampleDesc.Count = 1u;
+	stagingDesc.SampleDesc.Quality = 0u;
+	stagingDesc.Usage = D3D11_USAGE_STAGING;
+	stagingDesc.BindFlags = 0u;
+	stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	stagingDesc.MiscFlags = 0u;
+
+	winrt::com_ptr<ID3D11Texture2D> stagingTex;
+	if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, stagingTex.put())) || !stagingTex) {
+		res.error = "CreateTexture2D(staging) failed";
+		return res;
+	}
+
+	ctx->CopySubresourceRegion(stagingTex.get(), 0u, 0u, 0u, 0u, srcTex, 0u, nullptr);
+
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	if (FAILED(ctx->Map(stagingTex.get(), 0u, D3D11_MAP_READ, 0u, &mapped)) || !mapped.pData || mapped.RowPitch == 0u) {
+		res.error = "ID3D11DeviceContext::Map(staging) failed";
+		return res;
+	}
+
+	const std::uint32_t w = srcDesc.Width;
+	const std::uint32_t h = srcDesc.Height;
+	const std::size_t bmpRowStride = (static_cast<std::size_t>(w) * 3u + 3u) & ~std::size_t(3u);
+	const std::size_t pixelDataSize = bmpRowStride * static_cast<std::size_t>(h);
+	constexpr std::size_t kBmpHeaderSize = 54u;
+
+	std::vector<std::uint8_t> bmp(kBmpHeaderSize + pixelDataSize, 0u);
+
+	// 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER (little-endian, uncompressed 24-bit BGR)
+	auto writeU16 = [&bmp](std::size_t off, std::uint16_t v) {
+		bmp[off + 0u] = static_cast<std::uint8_t>(v & 0xFFu);
+		bmp[off + 1u] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+	};
+	auto writeU32 = [&bmp](std::size_t off, std::uint32_t v) {
+		bmp[off + 0u] = static_cast<std::uint8_t>(v & 0xFFu);
+		bmp[off + 1u] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+		bmp[off + 2u] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+		bmp[off + 3u] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+	};
+
+	bmp[0] = 'B';
+	bmp[1] = 'M';
+	writeU32(2u, static_cast<std::uint32_t>(bmp.size()));
+	writeU32(6u, 0u);
+	writeU32(10u, static_cast<std::uint32_t>(kBmpHeaderSize));
+	writeU32(14u, 40u);
+	writeU32(18u, w);
+	writeU32(22u, h); // positive = bottom-up DIB
+	writeU16(26u, 1u);
+	writeU16(28u, 24u);
+	writeU32(30u, 0u); // BI_RGB
+	writeU32(34u, static_cast<std::uint32_t>(pixelDataSize));
+	writeU32(38u, 2835u);
+	writeU32(42u, 2835u);
+	writeU32(46u, 0u);
+	writeU32(50u, 0u);
+
+	const auto* srcBase = static_cast<const std::uint8_t*>(mapped.pData);
+	const std::size_t mappedDepth = (mapped.DepthPitch != 0u)
+		? static_cast<std::size_t>(mapped.DepthPitch)
+		: (static_cast<std::size_t>(mapped.RowPitch) * static_cast<std::size_t>(h));
+	const std::size_t safeRows = std::min<std::size_t>(h, mappedDepth / static_cast<std::size_t>(mapped.RowPitch));
+	const std::size_t safeCols = std::min<std::size_t>(w, static_cast<std::size_t>(mapped.RowPitch) / srcBytesPerPixel);
+
+	for (std::size_t srcY = 0u; srcY < safeRows; ++srcY) {
+		const std::uint8_t* srcRow = srcBase + srcY * static_cast<std::size_t>(mapped.RowPitch);
+		const std::size_t dstY = static_cast<std::size_t>(h - 1u) - srcY;
+		std::uint8_t* dstRow = bmp.data() + kBmpHeaderSize + dstY * bmpRowStride;
+
+		switch (srcDesc.Format) {
+		case DXGI_FORMAT_R10G10B10A2_UNORM:
+		case DXGI_FORMAT_R10G10B10A2_TYPELESS: {
+			const auto* px = reinterpret_cast<const std::uint32_t*>(srcRow);
+			for (std::size_t x = 0u; x < safeCols; ++x) {
+				const std::uint32_t v = px[x];
+				const std::uint32_t r10 = v & 0x3FFu;
+				const std::uint32_t g10 = (v >> 10) & 0x3FFu;
+				const std::uint32_t b10 = (v >> 20) & 0x3FFu;
+				dstRow[x * 3u + 0u] = static_cast<std::uint8_t>((b10 * 255u + 511u) / 1023u);
+				dstRow[x * 3u + 1u] = static_cast<std::uint8_t>((g10 * 255u + 511u) / 1023u);
+				dstRow[x * 3u + 2u] = static_cast<std::uint8_t>((r10 * 255u + 511u) / 1023u);
+			}
+			break;
+		}
+		case DXGI_FORMAT_R8G8B8A8_UNORM:
+		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+		case DXGI_FORMAT_R8G8B8A8_TYPELESS: {
+			for (std::size_t x = 0u; x < safeCols; ++x) {
+				dstRow[x * 3u + 0u] = srcRow[x * 4u + 2u];
+				dstRow[x * 3u + 1u] = srcRow[x * 4u + 1u];
+				dstRow[x * 3u + 2u] = srcRow[x * 4u + 0u];
+			}
+			break;
+		}
+		case DXGI_FORMAT_B8G8R8A8_UNORM:
+		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+		case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+		case DXGI_FORMAT_B8G8R8X8_UNORM:
+		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+		case DXGI_FORMAT_B8G8R8X8_TYPELESS: {
+			for (std::size_t x = 0u; x < safeCols; ++x) {
+				dstRow[x * 3u + 0u] = srcRow[x * 4u + 0u];
+				dstRow[x * 3u + 1u] = srcRow[x * 4u + 1u];
+				dstRow[x * 3u + 2u] = srcRow[x * 4u + 2u];
+			}
+			break;
+		}
+		case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		case DXGI_FORMAT_R16G16B16A16_TYPELESS: {
+			const auto* px = reinterpret_cast<const std::uint16_t*>(srcRow);
+			for (std::size_t x = 0u; x < safeCols; ++x) {
+				dstRow[x * 3u + 0u] = detail::Float01ToUnorm8(detail::HalfToFloat(px[x * 4u + 2u]));
+				dstRow[x * 3u + 1u] = detail::Float01ToUnorm8(detail::HalfToFloat(px[x * 4u + 1u]));
+				dstRow[x * 3u + 2u] = detail::Float01ToUnorm8(detail::HalfToFloat(px[x * 4u + 0u]));
+			}
+			break;
+		}
+		case DXGI_FORMAT_R11G11B10_FLOAT: {
+			const auto* px = reinterpret_cast<const std::uint32_t*>(srcRow);
+			for (std::size_t x = 0u; x < safeCols; ++x) {
+				const std::uint32_t v = px[x];
+				dstRow[x * 3u + 0u] = detail::Float01ToUnorm8(detail::UFloat10ToFloat((v >> 22) & 0x3FFu));
+				dstRow[x * 3u + 1u] = detail::Float01ToUnorm8(detail::UFloat11ToFloat((v >> 11) & 0x7FFu));
+				dstRow[x * 3u + 2u] = detail::Float01ToUnorm8(detail::UFloat11ToFloat(v & 0x7FFu));
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	ctx->Unmap(stagingTex.get(), 0u);
+
+	std::filesystem::path normPath = outputPath;
+	normPath.make_preferred();
+	std::error_code ec;
+	if (normPath.has_parent_path()) {
+		std::filesystem::create_directories(normPath.parent_path(), ec);
+	}
+	std::filesystem::path tmpPath = normPath;
+	tmpPath += ".tmp";
+	{
+		std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+		if (!ofs.is_open()) {
+			res.error = "Failed to open temporary BMP file for writing";
+			return res;
+		}
+		ofs.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+		ofs.flush();
+		if (!ofs.good()) {
+			res.error = "Failed writing BMP data to disk";
+			std::filesystem::remove(tmpPath, ec);
+			return res;
+		}
+	}
+
+	ec.clear();
+	std::filesystem::rename(tmpPath, normPath, ec);
+	if (ec) {
+		ec.clear();
+		std::filesystem::remove(normPath, ec);
+		ec.clear();
+		std::filesystem::rename(tmpPath, normPath, ec);
+		if (ec) {
+			std::filesystem::remove(tmpPath, ec);
+			res.error = "Failed finalizing BMP file rename";
+			return res;
+		}
+	}
+
+	res.ok = true;
+	res.bytesWritten = static_cast<std::uint64_t>(bmp.size());
+	return res;
+}
+
 // True when the host's ReverseZ feature hooks ID3D11DeviceContext::OMSetDepthStencilState
 // and automatically flips D3D11_COMPARISON_LESS_EQUAL -> GREATER_EQUAL for main depth targets.
 // Passing an already-reversed state in that case would double-flip back to LESS_EQUAL!
@@ -132,6 +879,13 @@ struct WeatherFogSnapshot
 {
 	std::error_code ec;
 	return std::filesystem::exists(L"Data\\Shaders\\Common\\ColorManagement.hlsli", ec);
+}
+
+// Detects whether the host shader tree provides `Common/PreExposure.hlsli` (Bottled-Shaders 2.x).
+[[nodiscard]] inline bool HostUsesPreExposureHeader()
+{
+	std::error_code ec;
+	return std::filesystem::exists(L"Data\\Shaders\\Common\\PreExposure.hlsli", ec);
 }
 
 template <typename T>
@@ -158,11 +912,15 @@ inline void AppendHostShaderDefines(
 	bool reverseZ)
 {
 	const bool usesColorManagement = HostUsesColorManagementHeader();
+	const bool usesPreExposure = HostUsesPreExposureHeader();
 	if (deferredPass) {
 		defines.push_back({ "DEFERRED", "1" });
 	}
 	if (reverseZ) {
 		defines.push_back({ "STREAMLOD_REVERSE_Z", "1" });
+	}
+	if (usesPreExposure) {
+		defines.push_back({ "STREAMLOD_HOST_HAS_PRE_EXPOSURE", "1" });
 	}
 	if (usesColorManagement) {
 		defines.push_back({ "STREAMLOD_HOST_CS_COLOR_MANAGEMENT", "1" });
@@ -193,6 +951,22 @@ inline void AppendHostShaderDefines(
 	}
 	if (globals::features::exponentialHeightFog.loaded) {
 		defines.push_back({ "EXP_HEIGHT_FOG", "1" });
+	}
+#if STREAMLOD_HOST_HAS_LOD_BLENDING
+	if (globals::features::lodBlending.loaded) {
+		defines.push_back({ "LOD_BLENDING", "1" });
+	}
+#endif
+}
+
+// Returns the dedicated "LOD" feature category on hosts that define FeatureCategories::kLOD
+// (e.g. Bottled-Shaders), falling back cleanly to kLandscapeAndTextures on older forks.
+[[nodiscard]] inline std::string_view GetStreamLodFeatureCategory() noexcept
+{
+	if constexpr (requires { FeatureCategories::kLOD; }) {
+		return FeatureCategories::kLOD;
+	} else {
+		return FeatureCategories::kLandscapeAndTextures;
 	}
 }
 
@@ -321,11 +1095,46 @@ inline void AppendHostShaderDefines(
 	return snap;
 }
 
-// Returns the persistent writable cache directory for StreamLOD (`world_index.bin` and `DDC/`).
-// Lives inside CommunityShaders' plugin folder (never directly under Data/) to avoid MO2 USVFS locks.
-[[nodiscard]] inline std::filesystem::path GetStreamLODCacheDir()
+// Returns the legacy in-Data StreamLOD directory (used only as a fallback for autotest.json lookup).
+[[nodiscard]] inline std::filesystem::path GetLegacyStreamLODDataDir()
 {
 	return Util::PathHelpers::GetCommunityShaderPath() / "StreamLOD";
+}
+
+// Returns the persistent writable cache directory for StreamLOD (`world_index.bin` and `DDC/`).
+// Stored outside Skyrim's Data/ tree in `%LOCALAPPDATA%\StreamLOD` so MO2 USVFS and Linux/Fluorine
+// FUSE VFS_staging never index or fsync-copy gigabytes of baked DDC files into `overwrite/`.
+[[nodiscard]] inline std::filesystem::path GetStreamLODCacheDir()
+{
+	static const std::filesystem::path cachedPath = []() -> std::filesystem::path {
+		std::filesystem::path baseDir;
+		PWSTR knownPath = nullptr;
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &knownPath)) && knownPath) {
+			baseDir = std::filesystem::path(knownPath);
+			CoTaskMemFree(knownPath);
+		} else {
+			wchar_t envBuf[32768]{};
+			const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, static_cast<DWORD>(std::size(envBuf)));
+			if (len > 0u && len < std::size(envBuf)) {
+				baseDir = std::filesystem::path(envBuf, envBuf + len);
+			}
+		}
+
+		if (!baseDir.empty()) {
+			const std::filesystem::path candidate = baseDir / L"StreamLOD";
+			std::error_code ec;
+			std::filesystem::create_directories(candidate, ec);
+			if (!ec && std::filesystem::is_directory(candidate, ec)) {
+				logger::info("[StreamLOD] Using out-of-VFS persistent cache directory: {}", PathToUtf8(candidate));
+				return candidate;
+			}
+		}
+
+		const std::filesystem::path fallback = GetLegacyStreamLODDataDir();
+		logger::warn("[StreamLOD] Could not resolve %LOCALAPPDATA%; falling back to {}", PathToUtf8(fallback));
+		return fallback;
+	}();
+	return cachedPath;
 }
 
 // Returns the currently active exterior worldspace FormID, or kInvalidFormId in interiors/menus.
@@ -359,10 +1168,10 @@ inline void AppendHostShaderDefines(
 			continue; // Inactive / unloaded plugin
 		}
 		PluginSlot slot{};
-		slot.name = file->fileName;
+		slot.fullPath = dataDir / PathFromBytes(file->fileName);
+		slot.name = PathToUtf8(slot.fullPath.filename());
 		std::transform(slot.name.begin(), slot.name.end(), slot.name.begin(),
-			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		slot.fullPath = dataDir / file->fileName;
+			[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
 		slot.isLight = file->IsLight() || (file->compileIndex == 0xFEu);
 		slot.slotIndex = slot.isLight ? file->smallFileCompileIndex : file->compileIndex;
 		slots.push_back(std::move(slot));
@@ -424,11 +1233,162 @@ inline void BindDeferredGBufferTargets(ID3D11DeviceContext* ctx)
 	ctx->OMSetRenderTargets(8, targets, mainDSV);
 }
 
+// Binds only the main hardware depth-stencil view (`kMAIN`) with zero color render targets
+// for StreamLOD's depth prepass inside `Main_RenderDepth`.
+inline bool BindMainDepthOnlyTarget(ID3D11DeviceContext* ctx)
+{
+	auto* renderer = globals::game::renderer;
+	if (!renderer || !ctx) {
+		return false;
+	}
+	auto& dsvs = renderer->GetDepthStencilData().depthStencils;
+	ID3D11DepthStencilView* mainDSV = dsvs[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].views[0];
+	if (!mainDSV) {
+		return false;
+	}
+	ctx->OMSetRenderTargets(0, nullptr, mainDSV);
+	return true;
+}
+
+// Resolves a list of BOS EditorIDs once on the main thread against Skyrim's live form table.
+// Returns a map of lowercase EditorID -> runtime FormID.
+[[nodiscard]] inline std::unordered_map<std::string, FormId> ResolveBosEditorIds(
+	std::span<const std::string> editorIds)
+{
+	std::unordered_map<std::string, FormId> resolved;
+	resolved.reserve(editorIds.size());
+	for (const std::string& edid : editorIds) {
+		if (edid.empty()) {
+			continue;
+		}
+		if (const auto* form = RE::TESForm::LookupByEditorID(edid)) {
+			const FormId id = form->GetFormID();
+			if (id != kInvalidFormId) {
+				resolved.emplace(BosSwapCatalog::ToLowerAscii(edid), id);
+			}
+		}
+	}
+	return resolved;
+}
+
+// Tracks Skyrim's native `tll` (`ToggleLODLand`) console command & engine LOD visibility flags
+// so typing `tll` cleanly hides and restores StreamLOD alongside vanilla LOD.
+struct EngineLodVisibility
+{
+	bool terrainHidden = false;
+	bool objectsHidden = false;
+	bool treesHidden = false;
+
+	[[nodiscard]] bool AllHidden() const noexcept
+	{
+		return terrainHidden && objectsHidden && treesHidden;
+	}
+};
+
+namespace detail
+{
+inline std::atomic<bool> g_tllConsoleHidden{ false };
+inline RE::SCRIPT_FUNCTION::Execute_t* g_origToggleLodLandExecute = nullptr;
+
+inline bool ToggleLodLandExecuteHook(
+	const RE::SCRIPT_PARAMETER* a_paramInfo,
+	RE::SCRIPT_FUNCTION::ScriptData* a_scriptData,
+	RE::TESObjectREFR* a_thisObj,
+	RE::TESObjectREFR* a_containingObj,
+	RE::Script* a_scriptObj,
+	RE::ScriptLocals* a_locals,
+	double& a_result,
+	std::uint32_t& a_opcodeOffsetPtr)
+{
+	auto* tes = RE::TES::GetSingleton();
+	auto* ws = tes ? tes->GetRuntimeData2().worldSpace : nullptr;
+	auto* tm = ws ? ws->GetTerrainManager() : nullptr;
+
+	const bool beforeRootCulled = (tes && tes->lodLandRoot) ? tes->lodLandRoot->GetAppCulled() : false;
+	const bool beforeTreesHidden = tm ? tm->lodTreesHidden : false;
+	const std::uint16_t numParams = a_scriptData ? a_scriptData->numParams : 0u;
+
+	const bool ok = g_origToggleLodLandExecute
+		? g_origToggleLodLandExecute(
+			a_paramInfo, a_scriptData, a_thisObj, a_containingObj, a_scriptObj, a_locals, a_result, a_opcodeOffsetPtr)
+		: false;
+
+	tes = RE::TES::GetSingleton();
+	ws = tes ? tes->GetRuntimeData2().worldSpace : nullptr;
+	tm = ws ? ws->GetTerrainManager() : nullptr;
+
+	const bool afterRootCulled = (tes && tes->lodLandRoot) ? tes->lodLandRoot->GetAppCulled() : false;
+	const bool afterTreesHidden = tm ? tm->lodTreesHidden : false;
+
+	if (afterRootCulled != beforeRootCulled) {
+		g_tllConsoleHidden.store(afterRootCulled, std::memory_order_relaxed);
+	} else if (afterTreesHidden != beforeTreesHidden) {
+		g_tllConsoleHidden.store(afterTreesHidden, std::memory_order_relaxed);
+	} else if (numParams == 0u) {
+		// Engine flipped an internal LOD visibility flag rather than lodLandRoot/lodTreesHidden.
+		g_tllConsoleHidden.store(!g_tllConsoleHidden.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	} else {
+		// Explicit parameterized `tll <land> <objects> <trees> ...`: mirror observed state when available,
+		// otherwise toggle cleanly so parameterized console calls also respond.
+		g_tllConsoleHidden.store(!g_tllConsoleHidden.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	}
+
+	logger::info(
+		"[StreamLOD] Console ToggleLODLand (tll): numParams={}, lodLandRootCulled={}->{}, lodTreesHidden={}->{}, streamLodHidden={}",
+		numParams,
+		beforeRootCulled,
+		afterRootCulled,
+		beforeTreesHidden,
+		afterTreesHidden,
+		g_tllConsoleHidden.load(std::memory_order_relaxed));
+	return ok;
+}
+} // namespace detail
+
+inline bool InstallToggleLodCommandHook()
+{
+	if (detail::g_origToggleLodLandExecute != nullptr) {
+		return true;
+	}
+	if (auto* fn = RE::SCRIPT_FUNCTION::LocateConsoleCommand("ToggleLODLand"); fn && fn->executeFunction) {
+		detail::g_origToggleLodLandExecute = fn->executeFunction;
+		fn->executeFunction = &detail::ToggleLodLandExecuteHook;
+		return true;
+	}
+	return false;
+}
+
+[[nodiscard]] inline EngineLodVisibility QueryEngineLodVisibility() noexcept
+{
+	EngineLodVisibility vis{};
+	const bool consoleHidden = detail::g_tllConsoleHidden.load(std::memory_order_relaxed);
+	bool rootCulled = false;
+	bool treesHidden = false;
+	if (const auto* tes = RE::TES::GetSingleton()) {
+		if (tes->lodLandRoot && tes->lodLandRoot->GetAppCulled()) {
+			rootCulled = true;
+		}
+		if (const auto* ws = tes->GetRuntimeData2().worldSpace) {
+			if (const auto* tm = ws->GetTerrainManager()) {
+				treesHidden = tm->lodTreesHidden;
+			}
+		}
+	}
+	vis.terrainHidden = consoleHidden || rootCulled;
+	vis.objectsHidden = consoleHidden || rootCulled;
+	vis.treesHidden = consoleHidden || rootCulled || treesHidden;
+	return vis;
+}
+
 // RAII guard saving/restoring key D3D11 pipeline state so custom indirect passes
 // never corrupt Skyrim's RendererShadowState or downstream CS features.
 class ScopedD3D11StateGuard
 {
 public:
+	static constexpr UINT kSavedCBSlots = 14u;
+	static constexpr UINT kSavedSamplerSlots = 4u;
+	static constexpr UINT kSavedSrvSlots = 16u;
+
 	explicit ScopedD3D11StateGuard(ID3D11DeviceContext* ctx) :
 		ctx_(ctx)
 	{
@@ -445,7 +1405,18 @@ public:
 		ctx_->IAGetIndexBuffer(&indexBuffer_, &indexFormat_, &indexOffset_);
 		ctx_->VSGetShader(&vs_, nullptr, nullptr);
 		ctx_->PSGetShader(&ps_, nullptr, nullptr);
+		ctx_->GSGetShader(&gs_, nullptr, nullptr);
+		ctx_->HSGetShader(&hs_, nullptr, nullptr);
+		ctx_->DSGetShader(&ds_, nullptr, nullptr);
 		ctx_->CSGetShader(&cs_, nullptr, nullptr);
+		ctx_->VSGetConstantBuffers(0u, kSavedCBSlots, vsCBs_);
+		ctx_->PSGetConstantBuffers(0u, kSavedCBSlots, psCBs_);
+		ctx_->CSGetConstantBuffers(0u, kSavedCBSlots, csCBs_);
+		ctx_->VSGetSamplers(0u, kSavedSamplerSlots, vsSamplers_);
+		ctx_->PSGetSamplers(0u, kSavedSamplerSlots, psSamplers_);
+		ctx_->CSGetSamplers(0u, kSavedSamplerSlots, csSamplers_);
+		ctx_->VSGetShaderResources(0u, kSavedSrvSlots, vsSRVs_);
+		ctx_->PSGetShaderResources(0u, kSavedSrvSlots, psSRVs_);
 	}
 
 	~ScopedD3D11StateGuard()
@@ -453,24 +1424,44 @@ public:
 		if (!ctx_) {
 			return;
 		}
+		// Restore render targets/DSV FIRST so ReverseZ's OMSetRenderTargets hook updates
+		// `g_reverseTargetBound` before OMSetDepthStencilState/RSSetState/RSSetViewports remap.
+		// (ReverseZ hooks OMGetDepthStencilState/RSGetState/RSGetViewports to return unreversed
+		// canonical states, so rebinding them here never double-flips.)
 		ctx_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs_, dsv_);
 		ctx_->OMSetBlendState(blendState_, blendFactor_, sampleMask_);
 		ctx_->OMSetDepthStencilState(depthStencilState_, stencilRef_);
 		ctx_->RSSetState(rasterState_);
-		ctx_->RSSetViewports(numViewports_, viewports_);
+		if (numViewports_ > 0u) {
+			ctx_->RSSetViewports(numViewports_, viewports_);
+		}
 		ctx_->IASetInputLayout(inputLayout_);
 		ctx_->IASetPrimitiveTopology(topology_);
 		ctx_->IASetIndexBuffer(indexBuffer_, indexFormat_, indexOffset_);
 		ctx_->VSSetShader(vs_, nullptr, 0);
 		ctx_->PSSetShader(ps_, nullptr, 0);
+		ctx_->GSSetShader(gs_, nullptr, 0);
+		ctx_->HSSetShader(hs_, nullptr, 0);
+		ctx_->DSSetShader(ds_, nullptr, 0);
 		ctx_->CSSetShader(cs_, nullptr, 0);
+		ctx_->VSSetConstantBuffers(0u, kSavedCBSlots, vsCBs_);
+		ctx_->PSSetConstantBuffers(0u, kSavedCBSlots, psCBs_);
+		ctx_->CSSetConstantBuffers(0u, kSavedCBSlots, csCBs_);
+		ctx_->VSSetSamplers(0u, kSavedSamplerSlots, vsSamplers_);
+		ctx_->PSSetSamplers(0u, kSavedSamplerSlots, psSamplers_);
+		ctx_->CSSetSamplers(0u, kSavedSamplerSlots, csSamplers_);
+		ctx_->VSSetShaderResources(0u, kSavedSrvSlots, vsSRVs_);
+		ctx_->PSSetShaderResources(0u, kSavedSrvSlots, psSRVs_);
 
-		for (auto*& rtv : rtvs_) {
-			if (rtv) {
-				rtv->Release();
-				rtv = nullptr;
+		auto releaseArray = [](auto& arr) {
+			for (auto*& p : arr) {
+				if (p) {
+					p->Release();
+					p = nullptr;
+				}
 			}
-		}
+		};
+		releaseArray(rtvs_);
 		if (dsv_) dsv_->Release();
 		if (blendState_) blendState_->Release();
 		if (depthStencilState_) depthStencilState_->Release();
@@ -479,7 +1470,18 @@ public:
 		if (indexBuffer_) indexBuffer_->Release();
 		if (vs_) vs_->Release();
 		if (ps_) ps_->Release();
+		if (gs_) gs_->Release();
+		if (hs_) hs_->Release();
+		if (ds_) ds_->Release();
 		if (cs_) cs_->Release();
+		releaseArray(vsCBs_);
+		releaseArray(psCBs_);
+		releaseArray(csCBs_);
+		releaseArray(vsSamplers_);
+		releaseArray(psSamplers_);
+		releaseArray(csSamplers_);
+		releaseArray(vsSRVs_);
+		releaseArray(psSRVs_);
 	}
 
 	ScopedD3D11StateGuard(const ScopedD3D11StateGuard&) = delete;
@@ -504,7 +1506,18 @@ private:
 	UINT indexOffset_ = 0u;
 	ID3D11VertexShader* vs_ = nullptr;
 	ID3D11PixelShader* ps_ = nullptr;
+	ID3D11GeometryShader* gs_ = nullptr;
+	ID3D11HullShader* hs_ = nullptr;
+	ID3D11DomainShader* ds_ = nullptr;
 	ID3D11ComputeShader* cs_ = nullptr;
+	ID3D11Buffer* vsCBs_[kSavedCBSlots]{};
+	ID3D11Buffer* psCBs_[kSavedCBSlots]{};
+	ID3D11Buffer* csCBs_[kSavedCBSlots]{};
+	ID3D11SamplerState* vsSamplers_[kSavedSamplerSlots]{};
+	ID3D11SamplerState* psSamplers_[kSavedSamplerSlots]{};
+	ID3D11SamplerState* csSamplers_[kSavedSamplerSlots]{};
+	ID3D11ShaderResourceView* vsSRVs_[kSavedSrvSlots]{};
+	ID3D11ShaderResourceView* psSRVs_[kSavedSrvSlots]{};
 };
 
 } // namespace streamlod::host

@@ -38,13 +38,21 @@ struct NifMaterial
     std::array<std::string, 9> textureSlots{};
     float uvOffset[2]{ 0.0f, 0.0f };
     float uvScale[2]{ 1.0f, 1.0f };
+    std::array<float, 3> emissiveColor{ 0.0f, 0.0f, 0.0f };
+    float emissiveMultiple = 0.0f;
+    float alpha = 1.0f;
     float alphaTestThreshold = 0.5f;
+    std::uint32_t shaderType = 0u;
     bool alphaTestEnabled = false;
     bool alphaBlendEnabled = false;
     bool doubleSided = false;
     bool vertexColorsEnabled = false;
     bool isTreeAnim = false;
     bool isModelSpaceNormals = false;
+    bool hasGlowMap = false;
+    bool externalEmittance = false;
+    bool ownEmit = false;
+    bool isDecal = false;
     PbrMaterialInfo pbr{};
 };
 

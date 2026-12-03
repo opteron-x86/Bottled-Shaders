@@ -14,6 +14,8 @@ constexpr std::uint32_t kFlagFrustumCull = 1u << 0;
 constexpr std::uint32_t kFlagReverseZ = 1u << 1;
 constexpr std::uint32_t kFlagCheckModelMeta = 1u << 2;
 constexpr std::uint32_t kFlagCheckVisibilityBits = 1u << 3;
+constexpr std::uint32_t kFlagMesh3DEnabled = 1u << 4;
+constexpr std::uint32_t kFlagImpostorsEnabled = 1u << 5;
 
 struct DrawIndexedInstancedIndirectArgs
 {
@@ -223,8 +225,19 @@ bool GpuCullPipeline::DispatchCull(ID3D11DeviceContext* ctx, const CullDispatchI
 		return false;
 	}
 
+	const bool hasMesh3D =
+		input.enableMesh3D &&
+		input.tree3DBucketsSRV &&
+		input.mesh3DVisibleIndicesUAV &&
+		input.mesh3DModelCountsUAV &&
+		input.mesh3DBucketCount > 0u &&
+		input.mesh3DMaxDist > 0.0f;
+
 	const UINT clearZero[4]{ 0u, 0u, 0u, 0u };
 	ctx->ClearUnorderedAccessViewUint(instanceCountUAV_.get(), clearZero);
+	if (hasMesh3D) {
+		ctx->ClearUnorderedAccessViewUint(input.mesh3DModelCountsUAV, clearZero);
+	}
 
 	GpuCullParamsCB cb{};
 	for (std::size_t i = 0; i < 6u; ++i) {
@@ -257,39 +270,58 @@ bool GpuCullPipeline::DispatchCull(ID3D11DeviceContext* ctx, const CullDispatchI
 	cb.activeMaskLo = input.activeCells.MaskLo();
 	cb.activeMaskHi = input.activeCells.MaskHi();
 	cb.instanceCount = instanceCount_;
+	const bool checkMeta = (input.modelMetaSRV != nullptr) || hasMesh3D;
 	cb.flags = (input.enableFrustumCull ? kFlagFrustumCull : 0u) |
 	           (input.reverseZ ? kFlagReverseZ : 0u) |
-	           (input.modelMetaSRV ? kFlagCheckModelMeta : 0u) |
-	           (input.enableVisibilitySRV ? kFlagCheckVisibilityBits : 0u);
+	           (checkMeta ? kFlagCheckModelMeta : 0u) |
+	           (input.enableVisibilitySRV ? kFlagCheckVisibilityBits : 0u) |
+	           (hasMesh3D ? kFlagMesh3DEnabled : 0u) |
+	           ((input.enableImpostors && input.modelMetaSRV) ? kFlagImpostorsEnabled : 0u);
+
+	cb.mesh3DMaxDist = hasMesh3D ? std::max(1.0f, input.mesh3DMaxDist) : 0.0f;
+	cb.mesh3DFadeStart = hasMesh3D
+		? std::max(0.0f, cb.mesh3DMaxDist - std::max(0.0f, input.mesh3DFadeWidth))
+		: 0.0f;
+	cb.mesh3DBucketCount = hasMesh3D ? input.mesh3DBucketCount : 0u;
 
 	cullParamsCB_->Update(cb);
 
+	ID3D11Buffer* pf = input.perFrameOverride
+		? input.perFrameOverride
+		: (globals::game::perFrame.get() ? *globals::game::perFrame.get() : nullptr);
+	if (!pf) {
+		return false;
+	}
+
 	ID3D11Buffer* cbs[1]{ cullParamsCB_->CB() };
-	ID3D11Buffer* perFrameCB[1]{ *globals::game::perFrame.get() };
-	ID3D11ShaderResourceView* srvs[4]{
+	ID3D11Buffer* perFrameCB[1]{ pf };
+	ID3D11ShaderResourceView* srvs[5]{
 		instancesBuf_->srv.get(),
 		input.hiZ.valid ? input.hiZ.srv : nullptr,
 		input.modelMetaSRV,
-		input.enableVisibilitySRV
+		input.enableVisibilitySRV,
+		hasMesh3D ? input.tree3DBucketsSRV : nullptr
 	};
-	ID3D11UnorderedAccessView* uavs[2]{
+	ID3D11UnorderedAccessView* uavs[4]{
 		visibleIndicesBuf_->uav.get(),
-		instanceCountUAV_.get()
+		instanceCountUAV_.get(),
+		hasMesh3D ? input.mesh3DVisibleIndicesUAV : nullptr,
+		hasMesh3D ? input.mesh3DModelCountsUAV : nullptr
 	};
 
 	ctx->CSSetShader(cs, nullptr, 0);
 	ctx->CSSetConstantBuffers(0, 1, cbs);
 	ctx->CSSetConstantBuffers(12, 1, perFrameCB);
-	ctx->CSSetShaderResources(0, 4, srvs);
-	ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+	ctx->CSSetShaderResources(0, 5, srvs);
+	ctx->CSSetUnorderedAccessViews(0, hasMesh3D ? 4u : 2u, uavs, nullptr);
 
 	const std::uint32_t groups = (instanceCount_ + kCullGroupSize - 1u) / kCullGroupSize;
 	ctx->Dispatch(groups, 1u, 1u);
 
-	ID3D11UnorderedAccessView* nullUAVs[2]{ nullptr, nullptr };
-	ID3D11ShaderResourceView* nullSRVs[4]{ nullptr, nullptr, nullptr, nullptr };
-	ctx->CSSetUnorderedAccessViews(0, 2, nullUAVs, nullptr);
-	ctx->CSSetShaderResources(0, 4, nullSRVs);
+	ID3D11UnorderedAccessView* nullUAVs[4]{ nullptr, nullptr, nullptr, nullptr };
+	ID3D11ShaderResourceView* nullSRVs[5]{ nullptr, nullptr, nullptr, nullptr, nullptr };
+	ctx->CSSetUnorderedAccessViews(0, 4, nullUAVs, nullptr);
+	ctx->CSSetShaderResources(0, 5, nullSRVs);
 	ctx->CSSetShader(nullptr, nullptr, 0);
 
 	return true;

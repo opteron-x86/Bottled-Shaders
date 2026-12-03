@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "streamlod/Decompress.h"
+#include "streamlod/PathUtf8.h"
 
 namespace streamlod
 {
@@ -51,7 +52,7 @@ template <typename T>
 {
     std::string posixPath(normalized);
     std::replace(posixPath.begin(), posixPath.end(), '\\', '/');
-    return std::filesystem::path(posixPath);
+    return PathFromBytes(posixPath);
 }
 
 // Case-insensitive relative file resolution under a loose directory on Linux/POSIX filesystems
@@ -82,7 +83,7 @@ template <typename T>
             continue;
         }
 
-        const std::filesystem::path exactChild = cur / std::filesystem::path(seg);
+        const std::filesystem::path exactChild = cur / PathFromBytes(seg);
         if (std::filesystem::exists(exactChild, ec))
         {
             cur = exactChild;
@@ -90,15 +91,13 @@ template <typename T>
         }
 
         bool found = false;
-        for (const auto& dirEntry : std::filesystem::directory_iterator(cur, ec))
+        std::filesystem::directory_iterator it(cur, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec))
         {
-            if (ec)
+            if (LowerAscii(PathToUtf8(it->path().filename())) == seg)
             {
-                break;
-            }
-            if (LowerAscii(dirEntry.path().filename().string()) == seg)
-            {
-                cur = dirEntry.path();
+                cur = it->path();
                 found = true;
                 break;
             }
@@ -608,20 +607,19 @@ std::uint32_t VirtualFileSystem::AutoMountDataDirectory(
 
     // Build case-insensitive map of all `.bsa` files inside dataDir.
     std::unordered_map<std::string, std::filesystem::path> bsaByLowerName;
-    for (const auto& entry : std::filesystem::directory_iterator(dataDir, ec))
+    std::filesystem::directory_iterator dirIt(dataDir, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::directory_iterator dirEnd;
+    for (; !ec && dirIt != dirEnd; dirIt.increment(ec))
     {
-        if (ec)
-        {
-            break;
-        }
-        if (!entry.is_regular_file(ec))
+        std::error_code fileEc;
+        if (!dirIt->is_regular_file(fileEc) || fileEc)
         {
             continue;
         }
-        const std::string lowerName = LowerAscii(entry.path().filename().string());
+        const std::string lowerName = LowerAscii(PathToUtf8(dirIt->path().filename()));
         if (EndsWithAscii(lowerName, ".bsa"))
         {
-            bsaByLowerName.emplace(lowerName, entry.path());
+            bsaByLowerName.emplace(lowerName, dirIt->path());
         }
     }
 
@@ -801,12 +799,17 @@ std::vector<std::string> VirtualFileSystem::EnumerateFiles(
             {
                 // Single-segment case-insensitive fallback for top-level roots like `PBRNifPatcher` / `PBRJSONs`
                 bool matched = false;
-                for (const auto& entry : std::filesystem::directory_iterator(root, ec))
+                ec.clear();
+                std::filesystem::directory_iterator rootIt(
+                    root, std::filesystem::directory_options::skip_permission_denied, ec);
+                const std::filesystem::directory_iterator rootEnd;
+                for (; !ec && rootIt != rootEnd; rootIt.increment(ec))
                 {
-                    if (!ec && entry.is_directory(ec) &&
-                        LowerAscii(entry.path().filename().string()) == normPrefix)
+                    std::error_code entryEc;
+                    if (rootIt->is_directory(entryEc) && !entryEc &&
+                        LowerAscii(PathToUtf8(rootIt->path().filename())) == normPrefix)
                     {
-                        candidate = entry.path();
+                        candidate = rootIt->path();
                         matched = true;
                         break;
                     }
@@ -819,27 +822,89 @@ std::vector<std::string> VirtualFileSystem::EnumerateFiles(
             scanRoot = candidate;
         }
 
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(scanRoot, ec))
+        ec.clear();
+        std::filesystem::recursive_directory_iterator recIt(
+            scanRoot, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::recursive_directory_iterator recEnd;
+        for (; !ec && recIt != recEnd; recIt.increment(ec))
         {
-            if (ec)
-            {
-                break;
-            }
-            if (!entry.is_regular_file(ec))
+            std::error_code entryEc;
+            if (!recIt->is_regular_file(entryEc) || entryEc)
             {
                 continue;
             }
-            const std::filesystem::path rel = std::filesystem::relative(entry.path(), root, ec);
-            if (ec)
+            const std::filesystem::path rel = std::filesystem::relative(recIt->path(), root, entryEc);
+            if (entryEc)
             {
                 continue;
             }
-            std::string norm = NormalizeVfsPath(rel.string());
+            std::string norm = NormalizeVfsPath(PathToUtf8(rel));
             if (!normPrefix.empty() && !StartsWithAscii(norm, normPrefix))
             {
                 continue;
             }
             if (!lowerExt.empty() && !EndsWithAscii(norm, lowerExt))
+            {
+                continue;
+            }
+            addUnique(std::move(norm));
+        }
+    }
+
+    std::sort(results.begin(), results.end());
+    return results;
+}
+
+std::vector<std::string> VirtualFileSystem::EnumerateRootFiles(std::string_view suffix) const
+{
+    const std::string lowerSuffix = LowerAscii(suffix);
+
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> results;
+
+    const auto addUnique = [&](std::string path) {
+        if (seen.insert(path).second)
+        {
+            results.push_back(std::move(path));
+        }
+    };
+
+    // 1. Top-level BSA entries (no '\' separator)
+    std::vector<std::string> bsaBatch;
+    for (const BsaArchive& arc : archives_)
+    {
+        bsaBatch.clear();
+        arc.EnumeratePaths({}, lowerSuffix, bsaBatch);
+        for (std::string& p : bsaBatch)
+        {
+            if (p.find('\\') == std::string::npos)
+            {
+                addUnique(std::move(p));
+            }
+        }
+    }
+
+    // 2. Non-recursive top-level loose directory scan (fast even under MO2 USVFS)
+    std::error_code ec;
+    for (const std::filesystem::path& root : looseRoots_)
+    {
+        ec.clear();
+        std::filesystem::directory_iterator dirIt(
+            root, std::filesystem::directory_options::skip_permission_denied, ec);
+        const std::filesystem::directory_iterator dirEnd;
+        for (; !ec && dirIt != dirEnd; dirIt.increment(ec))
+        {
+            std::error_code entryEc;
+            if (!dirIt->is_regular_file(entryEc) || entryEc)
+            {
+                continue;
+            }
+            std::string norm = NormalizeVfsPath(PathToUtf8(dirIt->path().filename()));
+            if (norm.empty())
+            {
+                continue;
+            }
+            if (!lowerSuffix.empty() && !EndsWithAscii(norm, lowerSuffix))
             {
                 continue;
             }

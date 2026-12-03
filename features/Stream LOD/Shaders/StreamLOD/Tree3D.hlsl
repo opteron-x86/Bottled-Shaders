@@ -1,0 +1,366 @@
+// ============================================================================
+// StreamLOD Milestone 1b — Tier-0 Near-Ring GPU-Instanced 3D Tree Mesh LOD
+// ----------------------------------------------------------------------------
+// Renders QEM-simplified 3D tree meshes for the near 5-12 cell ring outside
+// Skyrim's loaded cells via per-submesh DrawIndexedInstancedIndirect + vertex
+// pulling, with:
+//   - Complementary screen-door dither cross-fade into M1a octahedral impostors
+//   - Smooth dither fade-in as newly simplified 3D models stream in
+//   - Exact zero-ghosting TAA/DLSS/FSR screen-space motion vectors
+//   - Full Linear Lighting, Effects11, TruePBR RMAOS, Terrain Shadows,
+//     Cloud Shadows, IBL, Skylighting/SSGI (Deferred G-Buffer), Weather Fog,
+//     Exponential Height Fog, and Water Reflections.
+// ============================================================================
+
+#include "Common/FrameBuffer.hlsli"
+#include "Common/GBuffer.hlsli"
+#include "Common/MotionBlur.hlsli"
+#include "Common/Permutation.hlsli"
+#include "Common/Random.hlsli"
+#include "Common/SharedData.hlsli"
+#include "StreamLOD/Common.hlsli"
+
+// Byte-for-byte match with `streamlod::NifVertex` (48 bytes).
+struct Tree3DVertex
+{
+	float3 position;
+	float3 normal;
+	float2 uv;
+	float4 color;
+};
+
+// Byte-for-byte match with `StreamLOD::RenderParamsCB` (112 bytes).
+cbuffer RenderParams : register(b0)
+{
+	float4 FogNearColorAndValid; // rgb = near fog color, w = fogValid (0/1)
+	float4 FogFarColorAndDebug;  // rgb = far fog color, w = debugColorByCell (0/1)
+	float4 FogParam;             // x = near/(far-near), y = 1/(far-near), z = fogPower, w = fogMax
+	int2 ActiveGridOrigin;
+	uint ActiveGridLength;
+	uint RenderFlags;            // bit 0 = reverseZ, bit 1 = inReflection
+	float4 ImpostorTuning;       // x = alphaCutoff, y = parallaxStrength, z = fadeInDuration, w = sheetResolution
+	float4 CrossFadeParams;      // x = fadeStart, y = invFadeWidth (0 if disabled), z = fadeEnd, w = unused
+	float CurrentTimer;
+	uint DitherFrameCount;
+	float2 TimingReserved;
+};
+
+// Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
+cbuffer CellFadeParams : register(b2)
+{
+	float4 CellFade[16];
+};
+
+// Byte-for-byte match with `streamlod::adapter::Tree3DDrawParamsCB` (48 bytes).
+cbuffer Tree3DDrawParams : register(b1)
+{
+	uint InstanceOffset;
+	uint MaterialFlags;
+	float ReadyTime;
+	float AlphaTestThreshold;
+
+	float4 ColorScale;      // rgb = PBR colorScale
+	float4 RoughnessParams; // x = scale, y = offset, z = hasRmaos (0/1), w = unused
+};
+
+static const uint kMatFlagAlphaTest = 1u << 0;
+static const uint kMatFlagVertexColors = 1u << 1;
+static const uint kMatFlagDoubleSided = 1u << 2;
+static const uint kMatFlagTruePbr = 1u << 3;
+static const uint kMatFlagFoliage = 1u << 4;
+
+struct VS_OUTPUT
+{
+	float4 Position : SV_POSITION0;
+	float4 WorldPosition : POSITION1;         // Camera-relative position this frame
+	float4 PreviousWorldPosition : POSITION2; // Camera-relative position previous frame
+	float3 NormalWS : NORMAL0;
+	float2 TexCoord : TEXCOORD0;
+	float4 VertexColor : COLOR0;
+	float4 FogData : TEXCOORD1;               // rgb = raw fog color, a = raw fog factor
+	float2 FadeParams : TEXCOORD2;            // x = streamFadeIn [0..1], y = crossFadeT [0..1] (0=full 3D, 1=full impostor)
+};
+
+#ifdef VSHADER
+
+StructuredBuffer<Tree3DVertex> MeshVertices : register(t0);
+StructuredBuffer<GpuInstanceData> Instances : register(t1);
+StructuredBuffer<uint> VisibleIndices : register(t2);
+StructuredBuffer<GpuTree3DModelBucket> Tree3DBuckets : register(t3);
+StructuredBuffer<GpuImpostorModelMeta> ModelMeta : register(t4);
+
+float3 DebugCellColor(int2 cellCoord)
+{
+	uint h = (uint)(cellCoord.x * 73856093) ^ (uint)(cellCoord.y * 19349663);
+	float r = 0.25f + 0.65f * ((h & 0xFFu) / 255.0f);
+	float g = 0.25f + 0.65f * (((h >> 8u) & 0xFFu) / 255.0f);
+	float b = 0.25f + 0.65f * (((h >> 16u) & 0xFFu) / 255.0f);
+	return float3(r, g, b);
+}
+
+VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+
+	const uint realIdx = VisibleIndices[InstanceOffset + instanceID];
+	const GpuInstanceData inst = Instances[realIdx];
+	const Tree3DVertex v = MeshVertices[vertexID];
+	const uint modelIdx = asuint(inst.rotRadiusIdxFlg.z);
+
+	const float scale = max(inst.posAndScale.w, 0.01f);
+	const float rotZ = inst.rotRadiusIdxFlg.x;
+
+	const float3 localPos = StreamLODRotateZ(v.position * scale, rotZ);
+	const float3 rawNormalWS = StreamLODRotateZ(v.normal, rotZ);
+	const float3 normalWS = (dot(rawNormalWS, rawNormalWS) > 1e-6f)
+		? normalize(rawNormalWS)
+		: float3(0.0f, 0.0f, 1.0f);
+	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
+
+	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
+
+	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	vsout.WorldPosition = worldPos;
+	vsout.PreviousWorldPosition = prevWorldPos;
+	vsout.NormalWS = normalWS;
+	vsout.TexCoord = v.uv;
+
+	float3 vcol = ((MaterialFlags & kMatFlagVertexColors) != 0u) ? v.color.rgb : float3(1.0f, 1.0f, 1.0f);
+	vcol *= inst.colorAndFade.rgb;
+	if (FogFarColorAndDebug.w > 0.5f) {
+		vcol = DebugCellColor(StreamLODWorldToCell(inst.posAndScale.xy));
+	}
+	vsout.VertexColor = float4(saturate(vcol), inst.colorAndFade.w);
+
+	// Use the exact same framing-sphere center distance as CullInstances.cs.hlsl & TreeImpostor.hlsl
+	// so complementary screen-door cross-fade matches pixel-for-pixel across the transition band.
+	const GpuTree3DModelBucket bucket = Tree3DBuckets[modelIdx];
+	const GpuImpostorModelMeta meta = ModelMeta[modelIdx];
+	const bool impReady = (meta.flags & STREAMLOD_META_READY) != 0u;
+	const float3 sphereOffset = impReady ? meta.boundCenterAndRadius.xyz : bucket.boundCenterAndRadius.xyz;
+	const float3 centerWorld = inst.posAndScale.xyz + StreamLODRotateZ(sphereOffset * scale, rotZ);
+	const float centerDist = length(centerWorld - FrameBuffer::CameraPosAdjust.xyz);
+
+	const float fadeDuration = max(ImpostorTuning.z, 0.01f);
+	const float cellFade = StreamLODLookupCellFade(
+		StreamLODWorldToCell(inst.posAndScale.xy),
+		ActiveGridOrigin,
+		ActiveGridLength,
+		CellFade);
+	const float streamFadeIn =
+		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade;
+	const float crossFadeT = (CrossFadeParams.y > 0.0f && impReady)
+		? saturate((centerDist - CrossFadeParams.x) * CrossFadeParams.y)
+		: 0.0f;
+	vsout.FadeParams = float2(streamFadeIn, crossFadeT);
+
+	// Match Lighting.hlsl vanilla distance fog formula.
+	float fogFactor = 0.0f;
+	float3 fogColor = FogFarColorAndDebug.rgb;
+	if (FogNearColorAndValid.w > 0.5f) {
+		const float dist = length(worldPos.xyz);
+		const float linRamp = saturate(dist * FogParam.y - FogParam.x);
+		fogFactor = min(FogParam.w, pow(max(linRamp, 1e-6f), FogParam.z));
+		if (linRamp <= 0.0f) {
+			fogFactor = 0.0f;
+		}
+		fogColor = lerp(FogNearColorAndValid.rgb, FogFarColorAndDebug.rgb, fogFactor);
+	}
+	vsout.FogData = float4(fogColor, fogFactor);
+
+	return vsout;
+}
+
+#endif // VSHADER
+
+#ifdef PSHADER
+
+SamplerState AnisoWrapSampler : register(s0);
+SamplerState LinearSampler : register(s1);
+Texture2D<float4> TexDiffuse : register(t0);
+Texture2D<float4> TexRmaos : register(t1);
+
+#	if defined(DEPTH_ONLY)
+
+void main(VS_OUTPUT input)
+{
+	// Sample diffuse alpha unconditionally before any discard so FXC emits 0 gradient warnings.
+	const float texAlpha = TexDiffuse.Sample(AnisoWrapSampler, input.TexCoord).a;
+
+	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
+	if (alphaTest && texAlpha < AlphaTestThreshold) {
+		discard;
+	}
+
+	const float streamFadeIn = input.FadeParams.x;
+	const float crossFadeT = input.FadeParams.y;
+	if (streamFadeIn < 0.995f || crossFadeT > 0.001f) {
+		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
+		if (crossFadeT > 0.001f && noise < crossFadeT) {
+			discard;
+		}
+		if (streamFadeIn < 0.995f && streamFadeIn < noise) {
+			discard;
+		}
+	}
+}
+
+#	else
+
+#		if !defined(DYNAMIC_CUBEMAPS) && defined(IBL)
+#			undef IBL
+#		endif
+
+#		if defined(IBL)
+#			include "IBL/IBL.hlsli"
+#		endif
+
+#		include "StreamLOD/HostBridge.hlsli"
+
+#		if defined(EXP_HEIGHT_FOG)
+#			define SampColorSampler LinearSampler
+#			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
+#		endif
+
+#		include "Common/ShadowSampling.hlsli"
+
+struct PS_OUTPUT
+{
+	float4 Diffuse : SV_Target0;
+#		if defined(DEFERRED)
+	float2 MotionVector : SV_Target1;
+	float4 NormalRoughness : SV_Target2;
+	float4 Albedo : SV_Target3;
+	float4 Specular : SV_Target4;
+	float4 Reflectance : SV_Target5;
+	float4 Masks : SV_Target6;
+	float4 Masks2 : SV_Target7;
+#		endif
+};
+
+PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
+{
+	PS_OUTPUT psout = (PS_OUTPUT)0;
+
+	// Sample textures unconditionally before any discard/branching so FXC emits 0 gradient warnings.
+	const float4 tex = TexDiffuse.Sample(AnisoWrapSampler, input.TexCoord);
+	const float4 rmaos = TexRmaos.Sample(AnisoWrapSampler, input.TexCoord);
+
+	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
+	if (alphaTest && tex.a < AlphaTestThreshold) {
+		discard;
+	}
+
+	// Screen-door dither for stream fade-in, active-cell fade-out, and complementary 3D <-> impostor cross-fade.
+	// Uses TimingParams.y so depth prepass and deferred color pass produce bit-identical dither masks.
+	const float streamFadeIn = input.FadeParams.x;
+	const float crossFadeT = input.FadeParams.y;
+	if (streamFadeIn < 0.995f || crossFadeT > 0.001f) {
+		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
+		if (crossFadeT > 0.001f && noise < crossFadeT) {
+			discard;
+		}
+		if (streamFadeIn < 0.995f && streamFadeIn < noise) {
+			discard;
+		}
+	}
+
+	float3 rawAlbedo = saturate(tex.rgb * ColorScale.rgb * input.VertexColor.rgb);
+
+	float roughness = 0.85f;
+	float ao = 1.0f;
+	if (RoughnessParams.z > 0.5f) {
+		roughness = saturate(rmaos.r * RoughnessParams.x + RoughnessParams.y);
+		ao = lerp(0.65f, 1.0f, saturate(rmaos.b));
+	}
+
+	float3 normalWS = (dot(input.NormalWS, input.NormalWS) > 1e-6f)
+		? normalize(input.NormalWS)
+		: float3(0.0f, 0.0f, 1.0f);
+	if ((MaterialFlags & kMatFlagDoubleSided) != 0u && !isFrontFace) {
+		normalWS = -normalWS;
+	}
+
+	const float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * ao;
+
+	// Soft wrapped Lambert for foliage canopies matching M1a impostors seamlessly across the handoff.
+	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const bool isFoliage = ((MaterialFlags & kMatFlagFoliage) != 0u) || alphaTest;
+	const float ndotl = isFoliage
+		? saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f)
+		: saturate(dot(normalWS, sunDir));
+	const float worldShadow = ShadowSampling::GetWorldShadow(
+		input.WorldPosition.xyz,
+		FrameBuffer::CameraPosAdjust.xyz);
+
+	float3 directLight = StreamLODHost::EvaluateDirectionalLightColor() * ndotl * worldShadow;
+
+#		if defined(EXP_HEIGHT_FOG)
+	if (SharedData::exponentialHeightFogSettings.enabled) {
+		directLight *= ExponentialHeightFog::GetSunlightFogAttenuation(
+			input.WorldPosition.xyz,
+			FrameBuffer::CameraPosAdjust.xyz);
+	}
+#		endif
+
+	const float3 ambientLight = StreamLODHost::EvaluateAmbientColor(normalWS, input.WorldPosition.xyz);
+	float3 litColor = (directLight + ambientLight) * baseAlbedo;
+
+#		if !defined(DEFERRED)
+	// Forward / water-reflection pass applies weather fog + Exponential Height Fog directly.
+	// Deferred passes intentionally omit fog here (matching Lighting.hlsl) because the host's
+	// post-deferred ViewAtmosphere / ISSAOComposite pass applies atmospheric fog once using depth.
+	const float3 fogColor = StreamLODHost::FogColorToWorking(input.FogData.rgb);
+	const float fogFactor = StreamLODHost::FogFactorToWorking(input.FogData.a);
+
+#			if defined(EXP_HEIGHT_FOG)
+	if (SharedData::exponentialHeightFogSettings.enabled) {
+		const bool inReflection = (RenderFlags & 2u) != 0u;
+		const float4 screenPos = float4(
+			input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy,
+			input.Position.z,
+			1.0f);
+		const float4 expFog = inReflection
+			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
+				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos)
+			: ExponentialHeightFog::GetExponentialHeightFog(
+				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos);
+
+		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
+			litColor = lerp(litColor, fogColor, fogFactor);
+		}
+		litColor = lerp(litColor, expFog.rgb, expFog.w);
+	} else {
+		litColor = lerp(litColor, fogColor, fogFactor);
+	}
+#			else
+	litColor = lerp(litColor, fogColor, fogFactor);
+#			endif
+#		endif
+
+	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+
+#		if defined(DEFERRED)
+	psout.MotionVector = MotionBlur::GetSSMotionVector(
+		input.WorldPosition,
+		input.PreviousWorldPosition);
+
+	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
+	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(baseAlbedo, 1.0f);
+	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	psout.Reflectance = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+	const float3 ambientContribution = ambientLight * baseAlbedo;
+	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
+	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+#		endif
+
+	return psout;
+}
+
+#	endif // DEPTH_ONLY
+
+#endif // PSHADER

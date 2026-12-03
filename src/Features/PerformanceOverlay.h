@@ -20,7 +20,8 @@ enum class SpecialShaderType
 	Total = -1,
 	Other = -2,
 	CSPasses = -3,
-	Present = -4
+	Present = -4,
+	LOD = -5
 };
 
 // Constants for special draw call values

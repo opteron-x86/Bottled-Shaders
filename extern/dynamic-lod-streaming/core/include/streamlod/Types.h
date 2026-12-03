@@ -179,7 +179,7 @@ struct BoundingSphere
     float radius = 0.0f;
 };
 
-// Bit flags stored in GpuInstanceData::flags.
+// Bit flags stored in GpuInstanceData::flags and GpuStaticInstanceData::meta[1].
 enum class InstanceFlags : std::uint32_t
 {
     None = 0u,
@@ -188,6 +188,8 @@ enum class InstanceFlags : std::uint32_t
     IsTreeImpostor = 1u << 2,
     IsStaticMesh = 1u << 3,
     IsDebugMarker = 1u << 4,
+    DirectionalSnow = 1u << 5,
+    HasDistantLod = 1u << 6,
 };
 
 [[nodiscard]] constexpr std::uint32_t operator|(InstanceFlags a, InstanceFlags b) noexcept

@@ -1,0 +1,474 @@
+#include "streamlod/StaticObjectTypes.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <string_view>
+
+#include "streamlod/BsaArchive.h"
+#include "streamlod/NifLoader.h"
+#include "streamlod/PbrCatalog.h"
+#include "streamlod/WorldIndex.h"
+
+namespace streamlod
+{
+namespace
+{
+[[nodiscard]] bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool EndsWithIgnoreCaseAscii(std::string_view s, std::string_view suffix) noexcept
+{
+    if (s.size() < suffix.size())
+    {
+        return false;
+    }
+    return EqualsIgnoreCaseAscii(s.substr(s.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] bool ContainsLower(std::string_view haystackLower, std::string_view needleLower) noexcept
+{
+    return haystackLower.find(needleLower) != std::string_view::npos;
+}
+
+[[nodiscard]] bool IsPbrTexturePath(std::string_view path)
+{
+    return NormalizeVfsPath(path).starts_with("textures\\pbr\\");
+}
+
+[[nodiscard]] std::string ToLowerNormalizedPath(std::string_view path)
+{
+    std::string out(path.size(), '\0');
+    for (std::size_t i = 0; i < path.size(); ++i)
+    {
+        char c = path[i];
+        if (c == '/')
+        {
+            c = '\\';
+        }
+        else if (c >= 'A' && c <= 'Z')
+        {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        out[i] = c;
+    }
+    return out;
+}
+
+[[nodiscard]] std::string_view FilenameOfLower(std::string_view lowerPath) noexcept
+{
+    const std::size_t sep = lowerPath.find_last_of('\\');
+    return (sep == std::string_view::npos) ? lowerPath : lowerPath.substr(sep + 1u);
+}
+
+[[nodiscard]] bool IsExcludedPathSegmentOrPrefix(std::string_view lowerPath, bool hasExplicitLod) noexcept
+{
+    if (lowerPath.empty() || !EndsWithIgnoreCaseAscii(lowerPath, ".nif"))
+    {
+        return true;
+    }
+
+    const std::string_view file = FilenameOfLower(lowerPath);
+
+    // Always exclude invisible engine markers, triggers, collision primitives, occluders,
+    // FX planes, decals, generated LOD blocks, actors, weapons, armor, UI, sky, and audio.
+    static constexpr std::string_view kAlwaysExcludedSubstrings[] = {
+        "\\markers\\",
+        "markers\\",
+        "markerx",
+        "xmarker",
+        "cocmarker",
+        "mapmarker",
+        "doormarker",
+        "furnmarker",
+        "idlemarker",
+        "headingmarker",
+        "travelmarker",
+        "collision",
+        "colbox",
+        "trigger",
+        "occluder",
+        "portal",
+        "roombound",
+        "multibound",
+        "boundbox",
+        "acoustic",
+        "shadowplane",
+        "lightbeam",
+        "godray",
+        "cobweb",
+        "spiderweb",
+        "decal",
+        "blood",
+        "\\effects\\",
+        "meshes\\effects\\",
+        "\\fx\\",
+        "meshes\\fx\\",
+        "\\magic\\",
+        "meshes\\magic\\",
+        "\\sky\\",
+        "meshes\\sky\\",
+        "\\water\\",
+        "meshes\\water\\",
+        "meshes\\interface\\",
+        "meshes\\loadscreenart\\",
+        "meshes\\actors\\",
+        "meshes\\weapons\\",
+        "meshes\\armor\\",
+        "meshes\\clothes\\",
+        "meshes\\ambient\\",
+        "meshes\\terrain\\",
+        "lodwindowglow",
+        "windowglow",
+        "glowwindow",
+        "vvardenfellplume",
+        "scatteredembers",
+        "waterfall",
+        "dyndolod",
+        "ssepengulod",
+        "pengulod",
+        "_lod_",
+        "_lod0",
+        "_lod1",
+        "_lod2",
+        "_lod3",
+        "dummy",
+        "invisible",
+        "placeholder",
+        "editor",
+        "debug"
+    };
+
+    for (const std::string_view pat : kAlwaysExcludedSubstrings)
+    {
+        if (ContainsLower(lowerPath, pat))
+        {
+            return true;
+        }
+    }
+
+    // Engine marker filenames (e.g. markercocheading.nif, markerroad01.nif)
+    if (file.starts_with("marker"))
+    {
+        return true;
+    }
+
+    // FX filenames (e.g. fxmistlow01.nif, fxfog01.nif, fxsmoke..., dlc1fx..., dlc2fx..., *fxwater*, *fxfire*)
+    if (file.starts_with("fx") || file.starts_with("dlc1fx") || file.starts_with("dlc2fx"))
+    {
+        return true;
+    }
+    static constexpr std::string_view kExcludedFxFileSubstrings[] = {
+        "fxfire",
+        "fxflame",
+        "fxsmoke",
+        "fxmist",
+        "fxfog",
+        "fxsteam",
+        "fxwater",
+        "fxember",
+        "fxlight",
+        "fxglow"
+    };
+    for (const std::string_view pat : kExcludedFxFileSubstrings)
+    {
+        if (ContainsLower(file, pat))
+        {
+            return true;
+        }
+    }
+
+    // Small interior/prop directories excluded unless the plugin explicitly flagged HasDistantLOD / MNAM.
+    if (!hasExplicitLod)
+    {
+        static constexpr std::string_view kSoftExcludedSubstrings[] = {
+            "meshes\\clutter\\",
+            "\\clutter\\",
+            "meshes\\furniture\\",
+            "\\furniture\\",
+            "meshes\\plants\\",
+            "\\plants\\",
+            "meshes\\flora\\",
+            "\\flora\\",
+            "meshes\\critters\\",
+            "\\critters\\",
+            "\\grass\\",
+            "meshes\\grass\\",
+            "\\traps\\",
+            "meshes\\traps\\",
+            "dust",
+            "mist",
+            "fogplane",
+            "steam",
+            "smoke"
+        };
+
+        for (const std::string_view pat : kSoftExcludedSubstrings)
+        {
+            if (ContainsLower(lowerPath, pat))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+} // namespace
+
+std::uint32_t ApplyTextureSetOverrides(
+    NifModel& model,
+    const StaticModelExtra& extra,
+    const std::unordered_map<FormId, IndexedTextureSet>& txstMap,
+    const TruePbrCatalog* pbrCatalog)
+{
+    if (model.submeshes.empty() || extra.alternateTextures.empty() || txstMap.empty())
+    {
+        return 0u;
+    }
+
+    std::uint32_t modifiedCount = 0u;
+    std::vector<bool> submeshTouched(model.submeshes.size(), false);
+
+    for (const AlternateTextureSlot& alt : extra.alternateTextures)
+    {
+        if (alt.textureSetFormId == kInvalidFormId)
+        {
+            continue;
+        }
+        const auto txIt = txstMap.find(alt.textureSetFormId);
+        if (txIt == txstMap.end())
+        {
+            continue;
+        }
+        const IndexedTextureSet& txst = txIt->second;
+
+        // Match target submesh: prefer exact case-insensitive shapeName match,
+        // disambiguating duplicate names with shapeIndex, or fall back to shapeIndex.
+        std::size_t targetIdx = model.submeshes.size();
+
+        if (!alt.shapeName.empty())
+        {
+            std::vector<std::size_t> nameMatches;
+            for (std::size_t i = 0; i < model.submeshes.size(); ++i)
+            {
+                if (EqualsIgnoreCaseAscii(model.submeshes[i].name, alt.shapeName))
+                {
+                    nameMatches.push_back(i);
+                }
+            }
+
+            if (nameMatches.size() == 1u)
+            {
+                targetIdx = nameMatches[0];
+            }
+            else if (nameMatches.size() > 1u)
+            {
+                for (const std::size_t idx : nameMatches)
+                {
+                    if (idx == alt.shapeIndex)
+                    {
+                        targetIdx = idx;
+                        break;
+                    }
+                }
+                if (targetIdx == model.submeshes.size())
+                {
+                    // Pick first unmatched candidate, or first match if all already touched.
+                    targetIdx = nameMatches[0];
+                    for (const std::size_t idx : nameMatches)
+                    {
+                        if (!submeshTouched[idx])
+                        {
+                            targetIdx = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (alt.shapeIndex < model.submeshes.size() &&
+                     model.submeshes[alt.shapeIndex].name.empty())
+            {
+                targetIdx = alt.shapeIndex;
+            }
+        }
+        else if (alt.shapeIndex < model.submeshes.size())
+        {
+            targetIdx = alt.shapeIndex;
+        }
+
+        if (targetIdx >= model.submeshes.size())
+        {
+            continue;
+        }
+
+        NifMaterial& mat = model.submeshes[targetIdx].material;
+        bool changed = false;
+
+        if (!txst.diffusePath.empty())
+        {
+            mat.textureSlots[0] = txst.diffusePath;
+            changed = true;
+        }
+        if (!txst.normalPath.empty())
+        {
+            mat.textureSlots[1] = txst.normalPath;
+            changed = true;
+        }
+        if (!txst.rmaosOrSpecPath.empty())
+        {
+            mat.textureSlots[2] = txst.rmaosOrSpecPath;
+            if (EndsWithIgnoreCaseAscii(txst.rmaosOrSpecPath, "_rmaos.dds"))
+            {
+                mat.textureSlots[6] = txst.rmaosOrSpecPath;
+                mat.pbr.isTruePbr = true;
+                mat.pbr.rmaosPath = txst.rmaosOrSpecPath;
+            }
+            changed = true;
+        }
+        else if (!txst.glowOrEnvPath.empty())
+        {
+            mat.textureSlots[2] = txst.glowOrEnvPath;
+            changed = true;
+        }
+
+        if (changed && pbrCatalog && !mat.textureSlots[0].empty())
+        {
+            if (const TruePbrRule* rule = pbrCatalog->Match(mat.textureSlots[0]))
+            {
+                mat.pbr.isTruePbr = true;
+                mat.pbr.colorScale = rule->colorScale;
+                mat.pbr.roughnessScale = rule->roughnessScale;
+                mat.pbr.roughnessOffset = rule->roughnessOffset;
+                mat.pbr.specularLevel = rule->specularLevel;
+                if (!rule->diffusePath.empty() && !IsPbrTexturePath(mat.textureSlots[0]))
+                {
+                    mat.textureSlots[0] = rule->diffusePath;
+                }
+                if (!rule->normalPath.empty())
+                {
+                    mat.pbr.normalOverridePath = rule->normalPath;
+                }
+                if (!rule->rmaosPath.empty())
+                {
+                    mat.pbr.rmaosPath = rule->rmaosPath;
+                }
+            }
+        }
+
+        if (changed)
+        {
+            if (!submeshTouched[targetIdx])
+            {
+                submeshTouched[targetIdx] = true;
+                ++modifiedCount;
+            }
+        }
+    }
+
+    return modifiedCount;
+}
+
+bool IsQualifyingStaticModel(
+    const IndexedBaseModel& model,
+    const StaticModelExtra& extra,
+    float minSpan) noexcept
+{
+    if (model.kind != BaseFormKind::Static &&
+        model.kind != BaseFormKind::MovableStatic &&
+        model.kind != BaseFormKind::Activator)
+    {
+        return false;
+    }
+
+    const bool hasExplicitLod = extra.hasDistantLodFlag || !extra.lodMeshPath.empty();
+    const std::string lowerPath = ToLowerNormalizedPath(model.modelPath);
+    if (IsExcludedPathSegmentOrPrefix(lowerPath, hasExplicitLod))
+    {
+        return false;
+    }
+
+    // Extra activator filtering: exclude invisible/small interactive gadgets & water sheets
+    // unless explicitly marked HasDistantLOD / MNAM.
+    if (model.kind == BaseFormKind::Activator && !hasExplicitLod)
+    {
+        static constexpr std::string_view kActivatorExcluded[] = {
+            "orevein",
+            "button",
+            "lever",
+            "pullchain",
+            "switch",
+            "water",
+            "waterfall",
+            "rapids",
+            "stream",
+            "fire",
+            "flame",
+            "ember",
+            "candle",
+            "torch",
+            "brazier"
+        };
+        for (const std::string_view pat : kActivatorExcluded)
+        {
+            if (ContainsLower(lowerPath, pat))
+            {
+                return false;
+            }
+        }
+    }
+
+    // If explicitly marked HasDistantLOD or has an authored MNAM LOD mesh, qualify even if OBND is absent.
+    if (hasExplicitLod)
+    {
+        return true;
+    }
+
+    if (!model.localBounds.IsValid())
+    {
+        return false;
+    }
+
+    const float dx = model.localBounds.max.x - model.localBounds.min.x;
+    const float dy = model.localBounds.max.y - model.localBounds.min.y;
+    const float dz = model.localBounds.max.z - model.localBounds.min.z;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
+    {
+        return false;
+    }
+
+    const float maxSpan = std::max({ dx, dy, dz });
+    const float effectiveMinSpan = (model.kind == BaseFormKind::Activator)
+        ? std::max(minSpan * 2.0f, 256.0f)
+        : std::max(minSpan, 1.0f);
+
+    if (maxSpan < effectiveMinSpan)
+    {
+        return false;
+    }
+
+    // Reject razor-thin flat ground overlays/decals/puddles (which would z-fight with terrain clipmap).
+    if (dz < 12.0f && std::max(dx, dy) >= 128.0f)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+} // namespace streamlod

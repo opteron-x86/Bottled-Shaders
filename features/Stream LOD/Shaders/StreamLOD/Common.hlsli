@@ -12,6 +12,7 @@ static const uint STREAMLOD_INST_IS_DEBUG_MARKER = 1u << 4;
 
 static const uint STREAMLOD_META_READY = 1u << 0;
 static const uint STREAMLOD_META_TRUE_PBR = 1u << 1;
+static const uint STREAMLOD_INVALID_BUCKET = 0xFFFFFFFFu;
 
 // Byte-for-byte match with `streamlod::GpuInstanceData` (48 bytes, 16-byte aligned).
 struct GpuInstanceData
@@ -29,6 +30,16 @@ struct GpuImpostorModelMeta
 	uint gridDim;
 	float readyTime;
 	uint flags; // bit 0 = ready, bit 1 = truePbr
+};
+
+// Byte-for-byte match with `streamlod::adapter::GpuTree3DModelBucket` (32 bytes, 16-byte aligned).
+struct GpuTree3DModelBucket
+{
+	float4 boundCenterAndRadius; // xyz = local tight framing sphere center, w = local framing sphere radius
+	uint bucketIndex;            // 0..maxBuckets-1, or STREAMLOD_INVALID_BUCKET if not resident
+	uint instanceOffset;         // Start slot in shared Mesh3DVisibleIndices buffer
+	uint instanceCapacity;       // Max visible instances reserved for this bucket
+	float readyTime;             // SharedData::Timer when 3D mesh became resident
 };
 
 // Byte-for-byte match with `streamlod::TestMeshVertex` (48 bytes).
@@ -66,6 +77,31 @@ bool StreamLODIsCellAttached(
 	uint word = (bitIndex < 32u) ? maskLoHi.x : maskLoHi.y;
 	uint bit = 1u << (bitIndex & 31u);
 	return (word & bit) != 0u;
+}
+
+// Looks up smooth active-cell fade-out factor [0..1] (1 = outside active grid / fully visible,
+// smoothly ramps 1 -> 0 over ActiveCellFadeSeconds once a cell attaches).
+float StreamLODLookupCellFade(
+	int2 cellCoord,
+	int2 gridOrigin,
+	uint gridLength,
+	float4 cellFade[16])
+{
+	if (gridLength == 0u) {
+		return 1.0f;
+	}
+	int2 local = cellCoord - gridOrigin;
+	if (local.x < 0 || local.y < 0 ||
+		(uint)local.x >= gridLength || (uint)local.y >= gridLength) {
+		return 1.0f;
+	}
+	uint idx = (uint)local.y * gridLength + (uint)local.x;
+	if (idx >= 64u) {
+		return 1.0f;
+	}
+	float4 v = cellFade[idx >> 2u];
+	uint comp = idx & 3u;
+	return (comp == 0u) ? v.x : ((comp == 1u) ? v.y : ((comp == 2u) ? v.z : v.w));
 }
 
 bool StreamLODIsBitSet(StructuredBuffer<uint> bitset, uint bitIndex)
