@@ -30,6 +30,28 @@ namespace StreamLODHost
 #endif
 	}
 
+	// Converts an sRGB TruePBR diffuse texture into the host's working lighting space
+	// (matches hardware _SRGB decode + Color::EnbColorPow in Lighting.hlsl without applying
+	// the non-PBR Linear Lighting DiffuseToWorking curve).
+	float3 PbrAlbedoToWorking(float3 srgbColor)
+	{
+#if defined(STREAMLOD_HOST_CS_COLOR_MANAGEMENT)
+		return Color::EnbColorPow(ColorManagement::SRGBToWorking(srgbColor));
+#else
+		return Color::Diffuse(srgbColor);
+#endif
+	}
+
+	// Converts a normalized sRGB vertex color into the host's working lighting space.
+	float3 VertexColorToWorking(float3 srgbVertexColor)
+	{
+#if defined(STREAMLOD_HOST_CS_COLOR_MANAGEMENT)
+		return ColorManagement::SRGBToWorking(srgbVertexColor);
+#else
+		return Color::Diffuse(srgbVertexColor);
+#endif
+	}
+
 	// Evaluates the host's directional sun/moon light intensity matching Linear Lighting & Effects11.
 	float3 EvaluateDirectionalLightColor()
 	{

@@ -84,6 +84,13 @@
 #	define STREAMLOD_HOST_HAS_LOD_BLENDING 0
 #endif
 
+#if __has_include("Features/TerrainVariation.h")
+#	define STREAMLOD_HOST_HAS_TERRAIN_VARIATION 1
+#	include "Features/TerrainVariation.h"
+#else
+#	define STREAMLOD_HOST_HAS_TERRAIN_VARIATION 0
+#endif
+
 #if __has_include("Features/ScreenshotFeature.h")
 #	define STREAMLOD_HOST_HAS_SCREENSHOT_FEATURE 1
 #	include "Features/ScreenshotFeature.h"
@@ -901,6 +908,19 @@ template <typename T>
 	} else {
 		return false;
 	}
+}
+
+// Queries whether Terrain Variation's LOD tiling breakup should be applied when baking StreamLOD
+// terrain RVT pages. Follows the host's live `Terrain Variation -> Apply to LOD Terrain` toggle
+// when loaded, and defaults to true on forks without a TerrainVariation feature.
+[[nodiscard]] inline bool IsHostTerrainVariationLodEnabled() noexcept
+{
+#if STREAMLOD_HOST_HAS_TERRAIN_VARIATION
+	if (globals::features::terrainVariation.loaded) {
+		return globals::features::terrainVariation.settings.enableLODTerrainTilingFix != 0u;
+	}
+#endif
+	return true;
 }
 
 // Appends host-active rendering feature defines (Linear Lighting, Effects11, TruePBR,

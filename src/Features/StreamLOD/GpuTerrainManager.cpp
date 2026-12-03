@@ -644,6 +644,7 @@ void GpuTerrainManager::Release()
 	textureCache_.clear();
 	ReleaseRvtPool(farRvt_);
 	ReleaseRvtPool(nearRvt_);
+	hasStochasticTilingState_ = false;
 	atlasMeta_ = {};
 
 	srvHeightmap_ = nullptr;
@@ -1606,6 +1607,11 @@ bool GpuTerrainManager::BakeRvtSlice(
 			if ((layerFlags & 0xFu) == 0u) {
 				layerFlags |= 1u;
 			}
+			// Bit 16 enables Deliot & Heitz 2-tap stochastic tiling breakup during RVT page bake
+			// (follows live Terrain Variation -> Apply to LOD Terrain setting, 0.00 ms per-frame cost).
+			if (lastStochasticTilingEnabled_) {
+				layerFlags |= (1u << 16u);
+			}
 
 			// Map clipped world rect -> RTV texture UV [0..1] -> D3D11 NDC (V=0 at NDC Y=+1, V=1 at NDC Y=-1)
 			// so TerrainClipmap's South->North sliceUV matches rendered slice texels with zero Y-flip!
@@ -1863,6 +1869,25 @@ void GpuTerrainManager::Tick(
 
 	if (!atlasReady_.load(std::memory_order_acquire) || !farRvt_.IsReadyForSampling()) {
 		return;
+	}
+
+	// Track live Terrain Variation -> Apply to LOD Terrain toggle; re-bake resident RVT tiles in-place
+	// (nearest first, zero blank flash) whenever the user flips it.
+	const bool curStochastic = streamlod::host::IsHostTerrainVariationLodEnabled();
+	if (!hasStochasticTilingState_) {
+		lastStochasticTilingEnabled_ = curStochastic;
+		hasStochasticTilingState_ = true;
+	} else if (curStochastic != lastStochasticTilingEnabled_) {
+		lastStochasticTilingEnabled_ = curStochastic;
+		const auto markPoolRebake = [](RvtPool& pool) {
+			for (RvtTileState& ts : pool.tiles) {
+				if (ts.physicalSlice != kRvtInvalidSlice) {
+					ts.needsUpgrade = true;
+				}
+			}
+		};
+		markPoolRebake(nearRvt_);
+		markPoolRebake(farRvt_);
 	}
 
 	// 2. Drain budgeted async LTEX DDS uploads onto GPU.

@@ -493,6 +493,8 @@ private:
 	RvtPool farRvt_{};  // Tier 1: 2x2 cells (8192u) per 256px slice (32u/texel, ~65k radius)
 	RvtPool nearRvt_{}; // Tier 0: 1x1 cell  (4096u) per 512px slice ( 8u/texel, ~22k radius)
 	std::uint64_t rvtTickFrame_ = 1u;
+	bool lastStochasticTilingEnabled_ = true;
+	bool hasStochasticTilingState_ = false;
 
 	// Resident LTEX materials & deduplicated mip-clamped GPU texture cache
 	std::vector<ResidentMaterial> materials_;

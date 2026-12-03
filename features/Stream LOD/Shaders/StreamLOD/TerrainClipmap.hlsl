@@ -483,6 +483,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	float3 normalWS = float3(0.0f, 0.0f, 1.0f);
 	float3 baseAlbedo = float3(0.2f, 0.2f, 0.2f);
 	float roughness = 0.88f;
+	float ao = 1.0f;
 	float3 ambientLight = float3(0.0f, 0.0f, 0.0f);
 	float3 litColor = float3(0.0f, 0.0f, 0.0f);
 	float3 reflectance = float3(0.0f, 0.0f, 0.0f);
@@ -552,8 +553,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 #		endif
 		float3 rawAlbedo = (landValid < 0.1f)
 			? float3(0.05f, 0.08f, 0.10f)
-			: saturate(vclrTint * earthBase * macroMod);
-		float ao = 1.0f;
+			: saturate(earthBase * macroMod);
+		float pbrWeight = 0.0f;
 
 		// 2-Tier Cascaded GPU Runtime Virtual Texture (RVT) lookup with analytic SampleGrad:
 		//   Tier 0 (Near RVT): 1x1 cell (4096u) @ 512px -> 8u/texel (4x sharper near border!)
@@ -567,6 +568,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 			float3 nearNormalWS = normalWS;
 			float nearRoughness = roughness;
 			float nearAO = ao;
+			float nearPbrWeight = 0.0f;
 
 			if ((TerrainFlags & kTerrainFlagEnableNearRvt) != 0u &&
 				NearRvtGridWidth > 0u && NearRvtGridHeight > 0u) {
@@ -597,6 +599,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 								nearDdyUV);
 
 							nearAlbedo = nAlb.rgb;
+							nearPbrWeight = saturate(nAlb.a);
 							nearNormalWS = UnpackWorldNormalRG(nNR.rg);
 							nearRoughness = saturate(nNR.b);
 							nearAO = saturate(nNR.a);
@@ -638,6 +641,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 
 							const float3 rvtNormalWS = UnpackWorldNormalRG(rvtNR.rg);
 							rawAlbedo = lerp(rawAlbedo, rvtAlb.rgb, farFade);
+							pbrWeight = lerp(pbrWeight, saturate(rvtAlb.a), farFade);
 							normalWS = normalize(lerp(normalWS, rvtNormalWS, farFade));
 							roughness = lerp(roughness, saturate(rvtNR.b), farFade);
 							ao = lerp(ao, saturate(rvtNR.a), farFade);
@@ -648,6 +652,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 
 			if (hasNearSample) {
 				rawAlbedo = lerp(rawAlbedo, nearAlbedo, nearWeight);
+				pbrWeight = lerp(pbrWeight, nearPbrWeight, nearWeight);
 				normalWS = normalize(lerp(normalWS, nearNormalWS, nearWeight));
 				roughness = lerp(roughness, nearRoughness, nearWeight);
 				ao = lerp(ao, nearAO, nearWeight);
@@ -710,18 +715,48 @@ PS_OUTPUT main(VS_OUTPUT input)
 			}
 		}
 
-		if (FogFarColorAndDebug.w > 0.5f) {
+		const bool debugCellMode = (FogFarColorAndDebug.w > 0.5f);
+		if (debugCellMode) {
 			rawAlbedo = DebugTerrainColor(StreamLODWorldToCell(input.AbsWorldXY), RingLevel);
 		}
 
-		baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * ao;
+		// Match active Lighting.hlsl terrain albedo & VCLR decode per pixel across TruePBR and non-PBR layers:
+		//   - Non-PBR: DiffuseToWorking(rawAlbedo) * SRGBToWorking(vclr / max(r, g, b))
+		//   - TruePBR: SRGBToWorking(rawAlbedo) * PBRVertexColorToLinear(vclr) with TruePBR VertexAOStrength
+		//   - RMAOS AO attenuates ambient/indirect light only (never crushing direct sunlight).
+		const float3 vanillaBase = StreamLODHost::AlbedoToWorking(rawAlbedo);
+		if (debugCellMode) {
+			baseAlbedo = vanillaBase;
+		} else {
+			const float3 pbrBase = StreamLODHost::PbrAlbedoToWorking(rawAlbedo);
+
+			const float vMax = max(max(vclrTint.r, vclrTint.g), vclrTint.b);
+			const float3 normVclr = (vMax > 1e-4f) ? (vclrTint / vMax) : float3(1.0f, 1.0f, 1.0f);
+			const float3 nonPbrVC = StreamLODHost::VertexColorToWorking(normVclr);
+			const float3 nonPbrAlbedo = vanillaBase * nonPbrVC;
+
+#		if defined(STREAMLOD_HOST_CS_COLOR_MANAGEMENT) && defined(TRUE_PBR)
+			float3 pbrVC = ColorManagement::PBRVertexColorToLinear(vclrTint);
+			const float pbrVAO = max(max(pbrVC.x, pbrVC.y), pbrVC.z);
+			pbrVC = (pbrVAO == 0.0f)
+				? float3(1.0f, 1.0f, 1.0f)
+				: pbrVC * lerp(1.0f / max(pbrVAO, 0.001f), 1.0f, SharedData::truePBRSettings.VertexAOStrength);
+			pbrVC = Color::LinearSRGBToWorking(pbrVC);
+			const float3 pbrAlbedo = Color::LinearToPBRMaterial(Color::PBRMaterialToLinear(pbrBase) * pbrVC);
+#		else
+			const float3 pbrAlbedo = pbrBase * nonPbrVC;
+#		endif
+
+			baseAlbedo = lerp(nonPbrAlbedo, pbrAlbedo, pbrWeight);
+		}
+
 #		if defined(LOD_BLENDING)
 		baseAlbedo = pow(abs(baseAlbedo), SharedData::lodBlendingSettings.LODTerrainGamma) *
 			SharedData::lodBlendingSettings.LODTerrainBrightness;
 #		endif
 		const float ndotl = saturate(dot(normalWS, sunDir));
 		ambientLight = StreamLODHost::EvaluateAmbientColor(normalWS, input.WorldPosition.xyz);
-		litColor = (dirLightColor * ndotl + ambientLight) * baseAlbedo;
+		litColor = (dirLightColor * ndotl + ambientLight * ao) * baseAlbedo;
 	}
 
 #		if !defined(DEFERRED)
@@ -769,7 +804,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	psout.Reflectance = float4(reflectance, 1.0f);
 
-	const float3 ambientContribution = ambientLight * baseAlbedo;
+	const float3 ambientContribution = ambientLight * ao * baseAlbedo;
 	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);

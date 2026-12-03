@@ -29,7 +29,7 @@ struct LODBlending : Feature
 		float LODTerrainGamma = 1;
 		float LODObjectGamma = 1;
 		float LODObjectSnowGamma = 1;
-		float pad;
+		uint SuppressActiveCellLodBlend = 0;  // Runtime-populated in FeatureBuffer.cpp when StreamLOD Terrain LOD is active
 	};
 
 	Settings settings;

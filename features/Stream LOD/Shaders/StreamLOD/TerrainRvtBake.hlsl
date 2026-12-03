@@ -3,14 +3,18 @@
 // ----------------------------------------------------------------------------
 // Renders one landscape quadrant (2048 x 2048 world units, plus seamless tile
 // border gutters) into a physical RVT slice MRT:
-//   SV_Target0 (R8G8B8A8_UNORM): Baked sRGB Albedo (RGB) + 1.0 (A)
+//   SV_Target0 (R8G8B8A8_UNORM): Pure blended sRGB Albedo (RGB) + TruePBR weight (A)
+//                                (VCLR is applied live in TerrainClipmap.hlsl so
+//                                DisableTerrainVertexColors & TruePBR VertexAOStrength
+//                                match active cells without rebaking RVT!)
 //   SV_Target1 (R8G8B8A8_UNORM): Packed World-Space Normal XY (RG = n*0.5+0.5),
 //                                Roughness (B), Ambient Occlusion (A)
 //
 // Blends all 4 quadrant LTEX layers (Diffuse + Tangent Normal + optional
-// TruePBR RMAOS) using `TexSplatWeights`, modulates with `VCLR` vertex colors
-// and macro world normal (`VNML`), and adds subtle dual-octave macro breakup
-// noise to eliminate open-tundra tiling.
+// TruePBR RMAOS) using `TexSplatWeights`, optionally applying Deliot & Heitz
+// 2-tap height-aware stochastic UV breakup (bit 16 of LayerFlagsMask, matching
+// Terrain Variation at 0.00 ms per-frame cost), macro world normal (`VNML`),
+// and subtle dual-octave macro breakup noise.
 // ============================================================================
 
 // Byte-for-byte match with `streamlod::adapter::TerrainRvtBakeCB` (160 bytes).
@@ -37,7 +41,7 @@ cbuffer RvtBakeParams : register(b0)
 	float UvScalePerWorldUnit;   // textureRepeatsPerCell / 4096.0 (default 24.0 / 4096.0)
 	float DetailNormalStrength;  // Tangent-space detail normal blend strength (default 0.75)
 	float MacroNoiseStrength;    // Subtle tiling breakup amplitude (default 0.06)
-	uint LayerFlagsMask;         // bits 0..3: valid, 4..7: isTruePbr, 8..11: hasNormal, 12..15: hasRmaos
+	uint LayerFlagsMask;         // bits 0..3: valid, 4..7: isTruePbr, 8..11: hasNormal, 12..15: hasRmaos, 16: stochasticTiling
 
 	float4 LayerRoughnessScale;  // Per-layer TruePBR roughness scale
 	float4 LayerRoughnessOffset; // Per-layer TruePBR roughness offset
@@ -148,10 +152,96 @@ float3 UnpackTangentNormal(float4 nSample, bool hasNormal)
 	return normalize(float3(xy.x, xy.y, max(z, 0.05f)));
 }
 
-void EvaluateLayer(
-	float4 diffSample,
-	float4 normSample,
-	float4 rmaosSample,
+// Deliot & Heitz 2-tap skewed hex-lattice stochastic UV offsets (matching TerrainVariation.hlsli).
+// Uses analytic ddx/ddy gradients via SampleGrad so mip selection stays 100% seamless across hex edges.
+static const float kStochasticHeightInfluence = 0.3f;
+static const float kStochasticLatticeScale = 0.75f;
+static const float kStochasticWrapPeriod = 4096.0f;
+static const float kStochasticTapSwapFade = 0.1f;
+static const float kStochasticDominanceGuard = 0.02f;
+
+struct StochasticTapOffsets
+{
+	float2 offset1;
+	float2 offset2;
+	float tap1Weight;
+};
+
+float2 HashStochastic2D(float2 s)
+{
+	s = frac(s * float2(1271.5151f, 3337.8237f));
+	s += dot(s, s.yx + 19.19f);
+	return frac((s.xx + s.yy) * s.yx);
+}
+
+float2 WrapStochasticCell(float2 cell)
+{
+	return cell - kStochasticWrapPeriod * floor(cell / kStochasticWrapPeriod);
+}
+
+StochasticTapOffsets ComputeStochasticOffsets(float2 uv)
+{
+	const float2x2 skewMat = float2x2(1.0f, 0.0f, -0.57735027f, 1.15470054f);
+	const float2 skewUV = mul(skewMat, uv * kStochasticLatticeScale);
+	const float2 vxID = floor(skewUV);
+	const float2 f = frac(skewUV);
+	const float bz = 1.0f - f.x - f.y;
+
+	float2 c0Cell, c1Cell, c2Cell;
+	float c0W, c1W, c2W;
+	if (bz > 0.0f) {
+		c0Cell = vxID;
+		c0W = bz;
+		c1Cell = vxID + float2(0.0f, 1.0f);
+		c1W = f.y;
+		c2Cell = vxID + float2(1.0f, 0.0f);
+		c2W = f.x;
+	} else {
+		c0Cell = vxID + 1.0f;
+		c0W = -bz;
+		c1Cell = vxID + float2(1.0f, 0.0f);
+		c1W = 1.0f - f.y;
+		c2Cell = vxID + float2(0.0f, 1.0f);
+		c2W = 1.0f - f.x;
+	}
+
+	if (c1W > c0W) {
+		float2 tc = c0Cell; c0Cell = c1Cell; c1Cell = tc;
+		float tw = c0W; c0W = c1W; c1W = tw;
+	}
+	if (c2W > c0W) {
+		float2 tc = c0Cell; c0Cell = c2Cell; c2Cell = tc;
+		float tw = c0W; c0W = c2W; c2W = tw;
+	}
+	if (c2W > c1W) {
+		float2 tc = c1Cell; c1Cell = c2Cell; c2Cell = tc;
+		float tw = c1W; c1W = c2W; c2W = tw;
+	}
+
+	float w1 = saturate(c0W);
+	w1 *= w1;
+	float w2 = saturate(c1W);
+	w2 *= w2;
+	const float rankFade = smoothstep(0.0f, kStochasticTapSwapFade, c1W - c2W);
+	const float dominanceGuard = smoothstep(0.0f, kStochasticDominanceGuard, c0W - c1W);
+	w2 *= lerp(1.0f, rankFade, dominanceGuard);
+
+	StochasticTapOffsets o;
+	o.offset1 = HashStochastic2D(WrapStochasticCell(c0Cell));
+	o.offset2 = HashStochastic2D(WrapStochasticCell(c1Cell));
+	o.tap1Weight = w1 / max(w1 + w2, 1e-6f);
+	return o;
+}
+
+void SampleAndEvaluateLayer(
+	Texture2D<float4> texDiff,
+	Texture2D<float4> texNorm,
+	Texture2D<float4> texRmaos,
+	float2 texUV,
+	float2 ddxUv,
+	float2 ddyUv,
+	bool useStochastic,
+	StochasticTapOffsets st,
 	uint layerIdx,
 	float roughScale,
 	float roughOffset,
@@ -165,12 +255,48 @@ void EvaluateLayer(
 	const bool hasNormal = ((LayerFlagsMask >> (8u + layerIdx)) & 1u) != 0u;
 	const bool hasRmaos = ((LayerFlagsMask >> (12u + layerIdx)) & 1u) != 0u;
 
+	float4 diffSample;
+	float4 normSample = float4(0.5f, 0.5f, 1.0f, 0.0f);
+	float4 rmaosSample = float4(0.85f, 0.0f, 1.0f, 0.04f);
+
+	if (useStochastic) {
+		const float4 d1 = texDiff.SampleGrad(AnisoWrapSampler, texUV + st.offset1, ddxUv, ddyUv);
+		const float4 d2 = texDiff.SampleGrad(AnisoWrapSampler, texUV + st.offset2, ddxUv, ddyUv);
+		const float h1 = lerp(dot(d1.rgb, float3(0.2125f, 0.7154f, 0.0721f)), d1.a, step(0.001f, d1.a));
+		const float h2 = lerp(dot(d2.rgb, float3(0.2125f, 0.7154f, 0.0721f)), d2.a, step(0.001f, d2.a));
+		const float bw1 = st.tap1Weight * (1.0f + kStochasticHeightInfluence * h1);
+		const float bw2 = (1.0f - st.tap1Weight) * (1.0f + kStochasticHeightInfluence * h2);
+		const float tap1 = bw1 / max(bw1 + bw2, 1e-6f);
+		diffSample = lerp(d2, d1, tap1);
+
+		if (hasNormal) {
+			const float4 n1 = texNorm.SampleGrad(AnisoWrapSampler, texUV + st.offset1, ddxUv, ddyUv);
+			const float4 n2 = texNorm.SampleGrad(AnisoWrapSampler, texUV + st.offset2, ddxUv, ddyUv);
+			normSample = lerp(n2, n1, tap1);
+		}
+		if (isTruePbr && hasRmaos) {
+			const float4 r1 = texRmaos.SampleGrad(AnisoWrapSampler, texUV + st.offset1, ddxUv, ddyUv);
+			const float4 r2 = texRmaos.SampleGrad(AnisoWrapSampler, texUV + st.offset2, ddxUv, ddyUv);
+			rmaosSample = lerp(r2, r1, tap1);
+		}
+	} else {
+		diffSample = texDiff.SampleGrad(AnisoWrapSampler, texUV, ddxUv, ddyUv);
+		if (hasNormal) {
+			normSample = texNorm.SampleGrad(AnisoWrapSampler, texUV, ddxUv, ddyUv);
+		}
+		if (isTruePbr && hasRmaos) {
+			rmaosSample = texRmaos.SampleGrad(AnisoWrapSampler, texUV, ddxUv, ddyUv);
+		}
+	}
+
 	outAlbedo = diffSample.rgb;
 	outNormalTS = UnpackTangentNormal(normSample, hasNormal);
 
 	if (isTruePbr && hasRmaos) {
 		outRoughness = saturate(rmaosSample.r * roughScale + roughOffset);
-		outAO = lerp(0.55f, 1.0f, saturate(rmaosSample.b));
+		// Store raw RMAOS AO (floor 0.25 so corrupt black AO maps never crush ambient);
+		// TerrainClipmap.hlsl applies AO to ambient/indirect light only, matching Lighting.hlsl.
+		outAO = max(saturate(rmaosSample.b), 0.25f);
 	} else {
 		// Vanilla Skyrim landscape textures store specular mask in normal map alpha.
 		const float specMask = hasNormal ? saturate(normSample.a) : 0.1f;
@@ -192,26 +318,12 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float2 splatUV = lerp(SplatUvMin, SplatUvMax, input.QuadUv);
 
 	// Skyrim landscape UV convention: +U = East (+X), +V = South (-Y).
+	// Compute analytic UV derivatives unconditionally before any stochastic offset or layer branch.
 	const float2 texUV = float2(input.AbsWorldXY.x, -input.AbsWorldXY.y) * UvScalePerWorldUnit;
-
-	// Sample all textures unconditionally (hardware computes exact anisotropic/trilinear mips).
-	const float4 d0 = TexDiffuse0.Sample(AnisoWrapSampler, texUV);
-	const float4 d1 = TexDiffuse1.Sample(AnisoWrapSampler, texUV);
-	const float4 d2 = TexDiffuse2.Sample(AnisoWrapSampler, texUV);
-	const float4 d3 = TexDiffuse3.Sample(AnisoWrapSampler, texUV);
-
-	const float4 n0 = TexNormal0.Sample(AnisoWrapSampler, texUV);
-	const float4 n1 = TexNormal1.Sample(AnisoWrapSampler, texUV);
-	const float4 n2 = TexNormal2.Sample(AnisoWrapSampler, texUV);
-	const float4 n3 = TexNormal3.Sample(AnisoWrapSampler, texUV);
-
-	const float4 r0 = TexRmaos0.Sample(AnisoWrapSampler, texUV);
-	const float4 r1 = TexRmaos1.Sample(AnisoWrapSampler, texUV);
-	const float4 r2 = TexRmaos2.Sample(AnisoWrapSampler, texUV);
-	const float4 r3 = TexRmaos3.Sample(AnisoWrapSampler, texUV);
+	const float2 ddxUv = ddx(texUV);
+	const float2 ddyUv = ddy(texUV);
 
 	float4 w = TexSplatWeights.Sample(LinearClampSampler, splatUV);
-	const float4 vclr = TexVertexColor.Sample(LinearClampSampler, atlasUV);
 	const float2 macroNormalRG = TexWorldNormal.Sample(LinearClampSampler, atlasUV);
 
 	// Mask weights to valid material slots and re-normalize safely (zero-black-hole guarantee).
@@ -234,26 +346,71 @@ PS_OUTPUT main(VS_OUTPUT input)
 		w = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	}
 
-	float3 alb0, alb1, alb2, alb3;
-	float3 nts0, nts1, nts2, nts3;
-	float rough0, rough1, rough2, rough3;
-	float ao0, ao1, ao2, ao3;
+	const bool useStochastic = ((LayerFlagsMask >> 16u) & 1u) != 0u;
+	StochasticTapOffsets st = (StochasticTapOffsets)0;
+	if (useStochastic) {
+		st = ComputeStochasticOffsets(texUV);
+	}
 
-	EvaluateLayer(d0, n0, r0, 0u, LayerRoughnessScale.x, LayerRoughnessOffset.x, LayerSpecExponent.x, alb0, nts0, rough0, ao0);
-	EvaluateLayer(d1, n1, r1, 1u, LayerRoughnessScale.y, LayerRoughnessOffset.y, LayerSpecExponent.y, alb1, nts1, rough1, ao1);
-	EvaluateLayer(d2, n2, r2, 2u, LayerRoughnessScale.z, LayerRoughnessOffset.z, LayerSpecExponent.z, alb2, nts2, rough2, ao2);
-	EvaluateLayer(d3, n3, r3, 3u, LayerRoughnessScale.w, LayerRoughnessOffset.w, LayerSpecExponent.w, alb3, nts3, rough3, ao3);
+	float3 blendedAlbedo = float3(0.0f, 0.0f, 0.0f);
+	float3 blendedNts = float3(0.0f, 0.0f, 0.0f);
+	float blendedRough = 0.0f;
+	float blendedAO = 0.0f;
 
-	float3 blendedAlbedo = alb0 * w.x + alb1 * w.y + alb2 * w.z + alb3 * w.w;
-	const float3 blendedNts = normalize(nts0 * w.x + nts1 * w.y + nts2 * w.z + nts3 * w.w);
-	const float blendedRough = rough0 * w.x + rough1 * w.y + rough2 * w.z + rough3 * w.w;
-	const float blendedAO = ao0 * w.x + ao1 * w.y + ao2 * w.z + ao3 * w.w;
+	[branch] if (w.x > 1e-4f) {
+		float3 alb; float3 nts; float rgh; float ao;
+		SampleAndEvaluateLayer(TexDiffuse0, TexNormal0, TexRmaos0, texUV, ddxUv, ddyUv, useStochastic, st, 0u,
+			LayerRoughnessScale.x, LayerRoughnessOffset.x, LayerSpecExponent.x, alb, nts, rgh, ao);
+		blendedAlbedo += alb * w.x;
+		blendedNts += nts * w.x;
+		blendedRough += rgh * w.x;
+		blendedAO += ao * w.x;
+	}
+	[branch] if (w.y > 1e-4f) {
+		float3 alb; float3 nts; float rgh; float ao;
+		SampleAndEvaluateLayer(TexDiffuse1, TexNormal1, TexRmaos1, texUV, ddxUv, ddyUv, useStochastic, st, 1u,
+			LayerRoughnessScale.y, LayerRoughnessOffset.y, LayerSpecExponent.y, alb, nts, rgh, ao);
+		blendedAlbedo += alb * w.y;
+		blendedNts += nts * w.y;
+		blendedRough += rgh * w.y;
+		blendedAO += ao * w.y;
+	}
+	[branch] if (w.z > 1e-4f) {
+		float3 alb; float3 nts; float rgh; float ao;
+		SampleAndEvaluateLayer(TexDiffuse2, TexNormal2, TexRmaos2, texUV, ddxUv, ddyUv, useStochastic, st, 2u,
+			LayerRoughnessScale.z, LayerRoughnessOffset.z, LayerSpecExponent.z, alb, nts, rgh, ao);
+		blendedAlbedo += alb * w.z;
+		blendedNts += nts * w.z;
+		blendedRough += rgh * w.z;
+		blendedAO += ao * w.z;
+	}
+	[branch] if (w.w > 1e-4f) {
+		float3 alb; float3 nts; float rgh; float ao;
+		SampleAndEvaluateLayer(TexDiffuse3, TexNormal3, TexRmaos3, texUV, ddxUv, ddyUv, useStochastic, st, 3u,
+			LayerRoughnessScale.w, LayerRoughnessOffset.w, LayerSpecExponent.w, alb, nts, rgh, ao);
+		blendedAlbedo += alb * w.w;
+		blendedNts += nts * w.w;
+		blendedRough += rgh * w.w;
+		blendedAO += ao * w.w;
+	}
 
-	// Modulate with Skyrim VCLR vertex colors and subtle dual-octave macro breakup noise.
+	const float ntsLenSq = dot(blendedNts, blendedNts);
+	blendedNts = (ntsLenSq > 1e-6f) ? (blendedNts * rsqrt(ntsLenSq)) : float3(0.0f, 0.0f, 1.0f);
+
+	// Subtle dual-octave macro breakup noise (keep VCLR live in TerrainClipmap.hlsl for exact active parity).
 	const float nCoarse = ValueNoise2D(input.AbsWorldXY * 0.00035f);
 	const float nFine = ValueNoise2D(input.AbsWorldXY * 0.0016f);
 	const float macroMod = 1.0f + ((nCoarse * 0.65f + nFine * 0.35f) * 2.0f - 1.0f) * MacroNoiseStrength;
-	blendedAlbedo = saturate(blendedAlbedo * vclr.rgb * macroMod);
+	blendedAlbedo = saturate(blendedAlbedo * macroMod);
+
+	// Pack exact splat-weighted TruePBR layer fraction in Albedo.a so TerrainClipmap.hlsl matches
+	// active Lighting.hlsl's exact TruePBR vs non-PBR albedo & VCLR decode per pixel.
+	const float4 pbrMask = float4(
+		(float)((LayerFlagsMask >> 4u) & 1u),
+		(float)((LayerFlagsMask >> 5u) & 1u),
+		(float)((LayerFlagsMask >> 6u) & 1u),
+		(float)((LayerFlagsMask >> 7u) & 1u));
+	const float pbrWeight = saturate(dot(w, pbrMask));
 
 	// Combine tangent-space detail normal with macro VNML world normal in Skyrim's
 	// East (+X) / North (+Y) / Up (+Z) basis (where +V = South = -Y).
@@ -271,7 +428,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	worldN.z = max(worldN.z, 0.05f);
 	worldN = normalize(worldN);
 
-	psout.Albedo = float4(blendedAlbedo, 1.0f);
+	psout.Albedo = float4(blendedAlbedo, pbrWeight);
 	psout.NormalRoughnessAO = float4(worldN.xy * 0.5f + 0.5f, saturate(blendedRough), saturate(blendedAO));
 	return psout;
 }

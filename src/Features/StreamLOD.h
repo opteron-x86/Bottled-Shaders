@@ -175,6 +175,14 @@ public:
 		return settings.EnableDepthPrepass ? std::min(settings.DepthPrepassMode, 2u) : 0u;
 	}
 
+	/** @brief Returns true when StreamLOD GPU Terrain LOD is actively replacing vanilla .btr terrain
+	 *         (used by FeatureBuffer / Lighting.hlsl to suppress active-cell vanilla .btr LOD_LAND_BLEND). */
+	[[nodiscard]] bool IsSuppressingActiveTerrainLodBlend() const noexcept
+	{
+		return loaded && settings.Enabled && settings.EnableTerrainLOD &&
+		       settings.SuppressVanillaTerrainLOD && terrainManager_.IsAtlasReady();
+	}
+
 	/** @brief Primary-view draw calls submitted by StreamLOD during the latest rendered frame (for Performance Overlay). */
 	[[nodiscard]] uint32_t GetLastFrameDrawCalls() const noexcept { return lastFrameDrawCalls_; }
 
