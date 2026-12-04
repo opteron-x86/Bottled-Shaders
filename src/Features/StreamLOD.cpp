@@ -646,7 +646,7 @@ void StreamLOD::LoadSettings(json& o_json)
 	}
 	ClampStreamLODSettings(settings);
 	autoPresetApplied_ = false;
-	if (settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto) && gpuVramInfo_.valid) {
+	if (settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto)) {
 		ApplyQualityPreset(streamlod::QualityPreset::Auto);
 	}
 	testSceneDirty_ = true;
@@ -667,8 +667,7 @@ void StreamLOD::RestoreDefaultSettings()
 	settings = {};
 	useCustomAnchor_ = false;
 	autoPresetApplied_ = false;
-	if (gpuVramInfo_.valid &&
-		settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto)) {
+	if (settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto)) {
 		ApplyQualityPreset(streamlod::QualityPreset::Auto);
 	}
 	testSceneDirty_ = true;
@@ -745,7 +744,7 @@ void StreamLOD::ApplyQualityPreset(streamlod::QualityPreset preset)
 	tree3DConfigDirty_ = true;
 	terrainConfigDirty_ = true;
 	staticConfigDirty_ = true;
-	if (preset == streamlod::QualityPreset::Auto) {
+	if (preset == streamlod::QualityPreset::Auto && gpuVramInfo_.valid) {
 		autoPresetApplied_ = true;
 	}
 
@@ -787,8 +786,14 @@ void StreamLOD::RefreshGpuVramInfo(bool force)
 
 void StreamLOD::StartAsyncCacheInventoryScan()
 {
+	if (cacheClearInProgress_.load(std::memory_order_acquire)) {
+		// Active clear worker automatically refreshes inventory upon completion.
+		return;
+	}
 	bool expected = false;
-	if (!cacheScanInProgress_.compare_exchange_strong(expected, true)) {
+	if (!cacheScanInProgress_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		// Never drop a rescan request: signal the active scanner to run one more pass before exiting.
+		cacheRescanQueued_.store(true, std::memory_order_release);
 		return;
 	}
 	if (cacheScanThread_.joinable()) {
@@ -796,63 +801,131 @@ void StreamLOD::StartAsyncCacheInventoryScan()
 	}
 	const std::filesystem::path cacheDir = streamlod::host::GetStreamLODCacheDir();
 	cacheScanThread_ = std::jthread([this, cacheDir](std::stop_token) {
-		const auto inv = streamlod::ComputeStreamLodCacheInventory(cacheDir);
-		{
-			std::scoped_lock lk(cacheInventoryMutex_);
-			cacheInventory_ = inv;
-			cacheInventoryValid_ = true;
-		}
+		do {
+			cacheRescanQueued_.store(false, std::memory_order_release);
+			const auto inv = streamlod::ComputeStreamLodCacheInventory(cacheDir);
+			{
+				std::scoped_lock lk(cacheInventoryMutex_);
+				cacheInventory_ = inv;
+			}
+			cacheInventoryValid_.store(true, std::memory_order_release);
+		} while (cacheRescanQueued_.exchange(false, std::memory_order_acq_rel));
 		cacheScanInProgress_.store(false, std::memory_order_release);
 	});
 }
 
 void StreamLOD::ClearCacheBucket(std::string_view bucket)
 {
-	const std::filesystem::path cacheDir = streamlod::host::GetStreamLODCacheDir();
-	const streamlod::DiskCache ddc(cacheDir / "DDC", 0u);
-	std::uint64_t removed = 0u;
-	std::error_code ec;
+	constexpr uint32_t kRebuildWorldIndex = 1u << 0;
+	constexpr uint32_t kRebuildTrees      = 1u << 1;
+	constexpr uint32_t kRebuildTrees3D    = 1u << 2;
+	constexpr uint32_t kRebuildTerrain    = 1u << 3;
+	constexpr uint32_t kRebuildStatics    = 1u << 4;
 
-	if (bucket == "world_index") {
-		if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
-			removed = 1u;
-		}
-		StartAsyncWorldDiscovery(true);
-		cacheActionStatus_ = "Rebuilding World Index from active load order...";
-	} else if (bucket == "trees") {
-		removed = ddc.ClearCategory("trees");
-		bakerConfigDirty_ = true;
-		cacheActionStatus_ = std::format("Cleared {} tree impostor cache files; rebaking on demand.", removed);
-	} else if (bucket == "trees3d") {
-		removed = ddc.ClearCategory("trees3d");
-		tree3DConfigDirty_ = true;
-		cacheActionStatus_ = std::format("Cleared {} 3D tree cache files; rebuilding on demand.", removed);
-	} else if (bucket == "terrain") {
-		removed = ddc.ClearCategory("terrain");
-		terrainConfigDirty_ = true;
-		terrainShadowsFedAtlasGen_ = 0u;
-		cacheActionStatus_ = std::format("Cleared {} terrain cache files; rebuilding atlas.", removed);
-	} else if (bucket == "statics") {
-		removed = ddc.ClearCategory("statics");
-		staticConfigDirty_ = true;
-		cacheActionStatus_ = std::format("Cleared {} static object cache files; rebuilding on demand.", removed);
-	} else if (bucket == "all") {
-		if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
-			++removed;
-		}
-		removed += ddc.ClearCategory();
-		bakerConfigDirty_ = true;
-		tree3DConfigDirty_ = true;
-		terrainConfigDirty_ = true;
-		staticConfigDirty_ = true;
-		terrainShadowsFedAtlasGen_ = 0u;
-		StartAsyncWorldDiscovery(true);
-		cacheActionStatus_ = std::format("Cleared {} cached files and started fresh load-order scan.", removed);
+	const bool touchesIndex = (bucket == "world_index" || bucket == "all");
+	if (touchesIndex && scanInProgress_.load(std::memory_order_acquire)) {
+		std::scoped_lock lk(cacheInventoryMutex_);
+		cacheActionStatus_ = "Wait for active load-order scan to finish before rebuilding World Index.";
+		return;
 	}
 
-	logger::info("[StreamLOD] Cache action '{}' removed {} files", bucket, removed);
+	bool expected = false;
+	if (!cacheClearInProgress_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		return;
+	}
+
+	// Pause ONLY the affected subsystems' background worker threads before launching async file deletion
+	// so no worker writes/renames into DDC/<bucket> concurrently while files are being removed.
+	uint32_t rebuildMask = 0u;
+	if (bucket == "world_index") {
+		rebuildMask = kRebuildWorldIndex;
+	} else if (bucket == "trees") {
+		impostorBaker_.PauseForCacheClear();
+		rebuildMask = kRebuildTrees;
+	} else if (bucket == "trees3d") {
+		tree3DManager_.PauseForCacheClear();
+		rebuildMask = kRebuildTrees3D;
+	} else if (bucket == "terrain") {
+		terrainManager_.PauseForCacheClear();
+		rebuildMask = kRebuildTerrain;
+	} else if (bucket == "statics") {
+		staticObjectManager_.PauseForCacheClear();
+		rebuildMask = kRebuildStatics;
+	} else if (bucket == "other") {
+		rebuildMask = 0u;
+	} else if (bucket == "all") {
+		impostorBaker_.PauseForCacheClear();
+		tree3DManager_.PauseForCacheClear();
+		terrainManager_.PauseForCacheClear();
+		staticObjectManager_.PauseForCacheClear();
+		rebuildMask = kRebuildWorldIndex | kRebuildTrees | kRebuildTrees3D | kRebuildTerrain | kRebuildStatics;
+	} else {
+		cacheClearInProgress_.store(false, std::memory_order_release);
+		return;
+	}
+
 	confirmClearAllCache_ = false;
-	StartAsyncCacheInventoryScan();
+	{
+		std::scoped_lock lk(cacheInventoryMutex_);
+		cacheActionStatus_ = std::format("Clearing '{}' cache in background...", bucket);
+	}
+
+	if (cacheClearThread_.joinable()) {
+		cacheClearThread_.join();
+	}
+
+	const std::filesystem::path cacheDir = streamlod::host::GetStreamLODCacheDir();
+	const std::string bucketOwned(bucket);
+	cacheClearThread_ = std::jthread([this, cacheDir, bucketOwned, rebuildMask](std::stop_token) {
+		const streamlod::DiskCache ddc(cacheDir / "DDC", 0u);
+		std::uint64_t removed = 0u;
+		std::error_code ec;
+		std::string statusMsg;
+
+		if (bucketOwned == "world_index") {
+			if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
+				removed = 1u;
+			}
+			statusMsg = "Cleared World Index; rescanning active load order...";
+		} else if (bucketOwned == "trees") {
+			removed = ddc.ClearCategory("trees");
+			statusMsg = std::format("Cleared {} tree impostor cache files; rebaking on demand.", removed);
+		} else if (bucketOwned == "trees3d") {
+			removed = ddc.ClearCategory("trees3d");
+			statusMsg = std::format("Cleared {} 3D tree cache files; rebuilding on demand.", removed);
+		} else if (bucketOwned == "terrain") {
+			removed = ddc.ClearCategory("terrain");
+			statusMsg = std::format("Cleared {} terrain cache files; rebuilding atlas.", removed);
+		} else if (bucketOwned == "statics") {
+			removed = ddc.ClearCategory("statics");
+			statusMsg = std::format("Cleared {} static object cache files; rebuilding on demand.", removed);
+		} else if (bucketOwned == "other") {
+			static constexpr std::string_view kKnownCats[] = { "trees", "trees3d", "terrain", "statics" };
+			removed = ddc.ClearOtherCategories(kKnownCats);
+			statusMsg = std::format("Cleared {} other cached files.", removed);
+		} else if (bucketOwned == "all") {
+			if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
+				++removed;
+			}
+			removed += ddc.ClearCategory();
+			statusMsg = std::format("Cleared {} cached files; starting fresh load-order scan.", removed);
+		}
+
+		// Compute fresh post-delete inventory immediately on this worker thread (never stale!).
+		const auto inv = streamlod::ComputeStreamLodCacheInventory(cacheDir);
+		{
+			std::scoped_lock lk(cacheInventoryMutex_);
+			cacheInventory_ = inv;
+			cacheActionStatus_ = std::move(statusMsg);
+		}
+		cacheInventoryValid_.store(true, std::memory_order_release);
+
+		logger::info("[StreamLOD] Async cache action '{}' removed {} files", bucketOwned, removed);
+		if (rebuildMask != 0u) {
+			pendingPostClearRebuildMask_.fetch_or(rebuildMask, std::memory_order_acq_rel);
+		}
+		cacheClearInProgress_.store(false, std::memory_order_release);
+	});
 }
 
 streamlod::adapter::ImpostorBakeConfig StreamLOD::BuildBakerConfig() const
@@ -956,37 +1029,46 @@ void StreamLOD::DrawSettings()
 	}
 
 	ImGui::Spacing();
-	ImGui::BeginDisabled(!settings.Enabled);
 
 	if (ImGui::BeginTabBar("##StreamLODTabs", ImGuiTabBarFlags_None)) {
 		if (ImGui::BeginTabItem(T(TKEY("tab_general"), "General"))) {
+			ImGui::BeginDisabled(!settings.Enabled);
 			DrawGeneralTab();
+			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem(T(TKEY("tab_trees"), "Trees"))) {
+			ImGui::BeginDisabled(!settings.Enabled);
 			DrawTreesTab();
+			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem(T(TKEY("tab_terrain"), "Terrain"))) {
+			ImGui::BeginDisabled(!settings.Enabled);
 			DrawTerrainTab();
+			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem(T(TKEY("tab_objects"), "Objects"))) {
+			ImGui::BeginDisabled(!settings.Enabled);
 			DrawObjectsTab();
+			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem(T(TKEY("tab_world_effects"), "World & Effects"))) {
+			ImGui::BeginDisabled(!settings.Enabled);
 			DrawWorldAndEffectsTab();
+			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
+		// Keep Cache & Stats accessible even when Dynamic LOD is disabled so users can clear
+		// or rebuild a corrupt cache and rescan load order without enabling rendering first.
 		if (ImGui::BeginTabItem(T(TKEY("tab_cache_stats"), "Cache & Stats"))) {
 			DrawCacheAndStatsTab();
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
 	}
-
-	ImGui::EndDisabled();
 }
 
 void StreamLOD::DrawGeneralTab()
@@ -1536,7 +1618,32 @@ void StreamLOD::DrawWorldAndEffectsTab()
 
 void StreamLOD::DrawCacheAndStatsTab()
 {
-	if (!cacheInventoryValid_ && !cacheScanInProgress_.load(std::memory_order_acquire)) {
+	// Drain any completed async cache-clear rebuild flags even if Dynamic LOD is currently disabled.
+	if (!cacheClearInProgress_.load(std::memory_order_acquire)) {
+		const uint32_t mask = pendingPostClearRebuildMask_.exchange(0u, std::memory_order_acq_rel);
+		if (mask != 0u) {
+			if ((mask & (1u << 0)) != 0u) {
+				StartAsyncWorldDiscovery(true);
+			}
+			if ((mask & (1u << 1)) != 0u) {
+				bakerConfigDirty_ = true;
+			}
+			if ((mask & (1u << 2)) != 0u) {
+				tree3DConfigDirty_ = true;
+			}
+			if ((mask & (1u << 3)) != 0u) {
+				terrainConfigDirty_ = true;
+				terrainShadowsFedAtlasGen_ = 0u;
+			}
+			if ((mask & (1u << 4)) != 0u) {
+				staticConfigDirty_ = true;
+			}
+		}
+	}
+
+	if (!cacheInventoryValid_.load(std::memory_order_acquire) &&
+		!cacheScanInProgress_.load(std::memory_order_acquire) &&
+		!cacheClearInProgress_.load(std::memory_order_acquire)) {
 		StartAsyncCacheInventoryScan();
 	}
 	if (globals::profiler) {
@@ -1553,11 +1660,17 @@ void StreamLOD::DrawCacheAndStatsTab()
 	ImGui::Spacing();
 	ImGui::SeparatorText(T(TKEY("prewarm_section"), "Worldspace Streaming & Pre-Warm"));
 
+	ImGui::BeginDisabled(!settings.Enabled);
 	ImGui::Checkbox(T(TKEY("prewarm_worldspace"), "Pre-warm Current Worldspace Faster"), &settings.PrewarmCurrentWorldspace);
+	ImGui::EndDisabled();
 	ImGui::SameLine();
+	const bool worldScanning = scanInProgress_.load(std::memory_order_acquire);
+	const bool clearing = cacheClearInProgress_.load(std::memory_order_acquire);
+	ImGui::BeginDisabled(worldScanning || clearing);
 	if (ImGui::Button(T(TKEY("rescan_plugins"), "Rescan Load Order"))) {
 		StartAsyncWorldDiscovery(true);
 	}
+	ImGui::EndDisabled();
 
 	// Aggregate streaming / pre-warm progress across Horizon Atlas, Tree Impostors, 3D Trees, and Statics.
 	const uint32_t totalUnits =
@@ -1584,18 +1697,20 @@ void StreamLOD::DrawCacheAndStatsTab()
 
 	ImGui::TextDisabled("Location: %s", streamlod::PathToUtf8(streamlod::host::GetStreamLODCacheDir()).c_str());
 	const bool scanning = cacheScanInProgress_.load(std::memory_order_acquire);
-	ImGui::BeginDisabled(scanning);
-	if (ImGui::Button(scanning ? "Scanning..." : "Refresh Cache Sizes")) {
+	const bool cacheBusy = scanning || clearing;
+	ImGui::BeginDisabled(cacheBusy);
+	if (ImGui::Button(clearing ? "Clearing..." : (scanning ? "Scanning..." : "Refresh Cache Sizes"))) {
 		StartAsyncCacheInventoryScan();
 	}
 	ImGui::EndDisabled();
 
 	streamlod::StreamLodCacheInventory inv{};
-	bool invReady = false;
+	std::string statusSnapshot;
+	const bool invReady = cacheInventoryValid_.load(std::memory_order_acquire);
 	{
 		std::scoped_lock lk(cacheInventoryMutex_);
 		inv = cacheInventory_;
-		invReady = cacheInventoryValid_;
+		statusSnapshot = cacheActionStatus_;
 	}
 
 	if (ImGui::BeginTable("##StreamLODCacheTable", 4,
@@ -1606,7 +1721,7 @@ void StreamLOD::DrawCacheAndStatsTab()
 		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 95.0f);
 		ImGui::TableHeadersRow();
 
-		auto drawBucketRow = [&](const char* label, const streamlod::DiskCacheStats& st, const char* btnLabel, std::string_view key) {
+		auto drawBucketRow = [&](const char* label, const streamlod::DiskCacheStats& st, const char* btnLabel, std::string_view key, bool extraDisable = false) {
 			ImGui::PushID(label);
 			ImGui::TableNextRow();
 			ImGui::TableNextColumn();
@@ -1624,17 +1739,22 @@ void StreamLOD::DrawCacheAndStatsTab()
 				ImGui::TextDisabled("...");
 			}
 			ImGui::TableNextColumn();
+			ImGui::BeginDisabled(cacheBusy || extraDisable);
 			if (ImGui::SmallButton(btnLabel)) {
 				ClearCacheBucket(key);
 			}
+			ImGui::EndDisabled();
 			ImGui::PopID();
 		};
 
-		drawBucketRow("World Index", inv.worldIndex, "Rebuild", "world_index");
+		drawBucketRow("World Index", inv.worldIndex, "Rebuild", "world_index", worldScanning);
 		drawBucketRow("Tree Impostors", inv.treeImpostors, "Clear", "trees");
 		drawBucketRow("3D Trees", inv.trees3d, "Clear", "trees3d");
 		drawBucketRow("Terrain Atlases", inv.terrain, "Clear", "terrain");
 		drawBucketRow("Static Objects", inv.statics, "Clear", "statics");
+		if (invReady && inv.other.entryCount > 0u) {
+			drawBucketRow("Other Cached Data", inv.other, "Clear", "other");
+		}
 
 		ImGui::TableNextRow();
 		ImGui::TableNextColumn();
@@ -1652,6 +1772,7 @@ void StreamLOD::DrawCacheAndStatsTab()
 			ImGui::TextDisabled("...");
 		}
 		ImGui::TableNextColumn();
+		ImGui::BeginDisabled(cacheBusy || worldScanning);
 		if (!confirmClearAllCache_) {
 			if (ImGui::SmallButton("Clear All")) {
 				confirmClearAllCache_ = true;
@@ -1665,12 +1786,13 @@ void StreamLOD::DrawCacheAndStatsTab()
 				confirmClearAllCache_ = false;
 			}
 		}
+		ImGui::EndDisabled();
 
 		ImGui::EndTable();
 	}
 
-	if (!cacheActionStatus_.empty()) {
-		ImGui::TextDisabled("%s", cacheActionStatus_.c_str());
+	if (!statusSnapshot.empty()) {
+		ImGui::TextDisabled("%s", statusSnapshot.c_str());
 	}
 
 	ImGui::Spacing();
@@ -2535,6 +2657,29 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 			activeSeason_ = desiredSeason;
 		}
 	}
+	if (cacheClearInProgress_.load(std::memory_order_acquire)) {
+		// Hold subsystem restarts while async disk cache deletion is running so no worker races on DDC files.
+		return;
+	}
+	if (const uint32_t mask = pendingPostClearRebuildMask_.exchange(0u, std::memory_order_acq_rel); mask != 0u) {
+		if ((mask & (1u << 0)) != 0u) {
+			StartAsyncWorldDiscovery(true);
+		}
+		if ((mask & (1u << 1)) != 0u) {
+			bakerConfigDirty_ = true;
+		}
+		if ((mask & (1u << 2)) != 0u) {
+			tree3DConfigDirty_ = true;
+		}
+		if ((mask & (1u << 3)) != 0u) {
+			terrainConfigDirty_ = true;
+			terrainShadowsFedAtlasGen_ = 0u;
+		}
+		if ((mask & (1u << 4)) != 0u) {
+			staticConfigDirty_ = true;
+		}
+	}
+
 	if (currentWs == activeWorldspaceId_ &&
 		!worldspaceDirty_ &&
 		!bakerConfigDirty_ &&
@@ -2553,9 +2698,21 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 		return;
 	}
 
-	// Fast paths: if only one subsystem's config changed in the same worldspace, restart
-	// only that subsystem without reallocating unaffected GPU pools.
-	if (currentWs == activeWorldspaceId_ && !worldspaceDirty_ && !bakerConfigDirty_) {
+	// Fast paths: if only individual subsystem configs changed in the same worldspace, restart
+	// only those subsystems without reallocating or reloading unaffected GPU pools.
+	if (currentWs == activeWorldspaceId_ && !worldspaceDirty_) {
+		if (bakerConfigDirty_) {
+			bakerConfigDirty_ = false;
+			if (!activeModelIndices_.empty()) {
+				(void)impostorBaker_.BeginWorldspaceModels(
+					device,
+					bundle->vfs,
+					bundle->pbrCatalog,
+					bundle->index.models,
+					activeModelIndices_,
+					BuildBakerConfig());
+			}
+		}
 		if (tree3DConfigDirty_) {
 			tree3DConfigDirty_ = false;
 			if (!activeModelIndices_.empty()) {

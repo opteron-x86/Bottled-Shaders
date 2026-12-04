@@ -473,12 +473,13 @@ namespace StreamLODHost
 		float3 normalWS,
 		float viewDist,
 		inout float3 albedo,
-		inout float roughness)
+		inout float roughness,
+		uint eyeIndex)
 	{
 #if defined(PSHADER) && defined(SNOW_COVER) && defined(STREAMLOD_USE_SNOW_COVER)
 		[branch]
 		if (SharedData::snowCoverSettings.EnableSnowCover != 0u && !SharedData::InInterior) {
-			const float3 absWorldPos = worldPosCamRel + StreamLODCameraPosAdjust().xyz;
+			const float3 absWorldPos = worldPosCamRel + StreamLODCameraPosAdjust(eyeIndex).xyz;
 			// Match DistantTree.hlsl & Lighting.hlsl TREE_ANIM upward bias for foliage canopies.
 			const float3 snowNormal = normalize(normalWS + float3(0.0f, 0.0f, 0.5f));
 			float snowEnvMult = 0.0f;

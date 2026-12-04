@@ -1076,6 +1076,16 @@ void GpuStaticObjectManager::StopWorkers()
 	workers_.clear();
 }
 
+void GpuStaticObjectManager::PauseForCacheClear()
+{
+	generation_.fetch_add(1u, std::memory_order_acq_rel);
+	StopWorkers();
+	std::scoped_lock lk(queueMutex_);
+	prepareQueue_.clear();
+	uploadQueue_.clear();
+	failedQueue_.clear();
+}
+
 void GpuStaticObjectManager::Release()
 {
 	StopWorkers();

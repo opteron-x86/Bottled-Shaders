@@ -251,8 +251,8 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float3 absWorldNow = basePos + staticOffset + windNow;
 	const float3 absWorldPrev = basePos + staticOffset + windPrev;
 
-	const float4 worldPos = float4(absWorldNow - StreamLODCameraPosAdjust().xyz, 1.0f);
-	const float4 prevWorldPos = float4(absWorldPrev - StreamLODCameraPreviousPosAdjust().xyz, 1.0f);
+	const float4 worldPos = float4(absWorldNow - StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPrev - StreamLODCameraPreviousPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, 1.0f);
 
 	// Soft upward-biased foliage normal for organic illumination (avoids harsh flat-card lighting).
 	const float3 cardFace = normalize(cross(rightAxis, upAxis));
@@ -264,7 +264,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float2 atlasNorm = (blade.posAndYaw.xy - AtlasWorldMin) * AtlasInvWorldSize;
 	const bool inAtlas = all(atlasNorm >= 0.0f) && all(atlasNorm <= 1.0f);
 
-	vsout.Position = mul(StreamLODCameraViewProj(), worldPos);
+	vsout.Position = mul(StreamLODCameraViewProj(StreamLODGetEyeIndex(RenderFlags)), worldPos);
 	vsout.WorldPosition = worldPos;
 	vsout.PreviousWorldPosition = prevWorldPos;
 	vsout.NormalWS = softNormal;
@@ -407,7 +407,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 #	if defined(SNOW_COVER)
 	// Optional Bottled-Shaders seasonal/weather snow cover tint (100% safe if SNOW_COVER is undefined).
 	if (SharedData::snowCoverSettings.EnableSnowCover) {
-		const float3 absPos = input.WorldPosition.xyz + StreamLODCameraPosAdjust().xyz;
+		const float3 absPos = input.WorldPosition.xyz + StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz;
 		const float envMult = (absPos.z - SharedData::snowCoverSettings.SnowHeightOffset +
 			SharedData::snowCoverSettings.SeasonalAltitude) / max(SharedData::snowCoverSettings.BlendSmoothness, 1.0f);
 		const float fadeStart = SharedData::snowCoverSettings.WeatherFadeStart;
@@ -442,7 +442,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float backlit = pow(saturate(dot(-viewDir, sunDir)), 3.0f) * 0.22f * heightT;
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		input.WorldPosition.xyz,
-		StreamLODCameraPosAdjust().xyz);
+		StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz);
 
 	float3 directLight = StreamLODHost::EvaluateDirectionalLightColor() * (ndotl + backlit) * worldShadow;
 
@@ -450,7 +450,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
 		directLight *= ExponentialHeightFog::GetSunlightFogAttenuation(
 			input.WorldPosition.xyz,
-			StreamLODCameraPosAdjust().xyz);
+			StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz);
 	}
 #	endif
 
@@ -471,9 +471,9 @@ PS_OUTPUT main(VS_OUTPUT input)
 			1.0f);
 		const float4 expFog = inReflection
 			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
-				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos)
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, fogColor, screenPos)
 			: ExponentialHeightFog::GetExponentialHeightFog(
-				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos);
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, fogColor, screenPos);
 
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
 			litColor = lerp(litColor, fogColor, fogFactor);
@@ -494,7 +494,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		input.WorldPosition,
 		input.PreviousWorldPosition);
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false));
+	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);

@@ -681,6 +681,22 @@ void GpuTerrainManager::StopWorkers()
 	}
 }
 
+void GpuTerrainManager::PauseForCacheClear()
+{
+	generation_.fetch_add(1u, std::memory_order_acq_rel);
+	StopWorkers();
+	atlasBuilding_.store(false, std::memory_order_release);
+	{
+		std::scoped_lock lk(readyAtlasMutex_);
+		readyAtlas_.reset();
+	}
+	{
+		std::scoped_lock lk(texQueueMutex_);
+		materialReadQueue_.clear();
+		materialUploadQueue_.clear();
+	}
+}
+
 void GpuTerrainManager::Release()
 {
 	StopWorkers();

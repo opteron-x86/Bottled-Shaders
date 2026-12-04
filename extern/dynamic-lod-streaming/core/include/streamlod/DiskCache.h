@@ -109,6 +109,11 @@ public:
     // Returns the number of regular files deleted.
     std::uint64_t ClearCategory(std::string_view category = {}) const;
 
+    // Removes all cached files/subdirectories directly under `<root>` whose top-level name
+    // is NOT listed in `keepCategories` (e.g., stray or legacy DDC buckets shown as "Other").
+    // Returns the number of regular files deleted.
+    std::uint64_t ClearOtherCategories(std::span<const std::string_view> keepCategories) const;
+
 private:
     std::filesystem::path rootDir_;
     std::uint32_t formatVersion_ = 1u;

@@ -73,9 +73,9 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	// Skyrim renders in camera-relative world coordinates (`absWorldPos - CameraPosAdjust`).
 	// Using `CameraPreviousPosAdjust` for the previous frame produces exact zero-ghosting
 	// motion vectors for static world objects under TAA / DLSS / FSR.
-	const float4 worldPos = float4(absWorldPos - StreamLODCameraPosAdjust().xyz, 1.0f);
-	const float4 prevWorldPos = float4(absWorldPos - StreamLODCameraPreviousPosAdjust().xyz, 1.0f);
-	const float4 clipPos = mul(StreamLODCameraViewProj(), worldPos);
+	const float4 worldPos = float4(absWorldPos - StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPos - StreamLODCameraPreviousPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz, 1.0f);
+	const float4 clipPos = mul(StreamLODCameraViewProj(StreamLODGetEyeIndex(RenderFlags)), worldPos);
 
 	vsout.Position = clipPos;
 	vsout.WorldPosition = worldPos;
@@ -156,7 +156,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float ndotl = saturate(dot(normalWS, sunDir));
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		input.WorldPosition.xyz,
-		StreamLODCameraPosAdjust().xyz);
+		StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz);
 
 	float3 directLight = StreamLODHost::EvaluateDirectionalLightColor() * ndotl * worldShadow;
 
@@ -164,7 +164,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
 		directLight *= ExponentialHeightFog::GetSunlightFogAttenuation(
 			input.WorldPosition.xyz,
-			StreamLODCameraPosAdjust().xyz);
+			StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz);
 	}
 #	endif
 
@@ -188,12 +188,12 @@ PS_OUTPUT main(VS_OUTPUT input)
 		float4 expFog = inReflection
 			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
 				input.WorldPosition.xyz,
-				StreamLODCameraPosAdjust().xyz,
+				StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz,
 				fogColor,
 				screenPos)
 			: ExponentialHeightFog::GetExponentialHeightFog(
 				input.WorldPosition.xyz,
-				StreamLODCameraPosAdjust().xyz,
+				StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz,
 				fogColor,
 				screenPos);
 
@@ -216,7 +216,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		input.WorldPosition,
 		input.PreviousWorldPosition);
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false));
+	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
 	// Roughness = 0.85 -> Glossiness = 0.15 (matte foliage/bark test surface)
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), 0.15f, 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);

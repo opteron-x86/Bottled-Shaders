@@ -538,6 +538,59 @@ std::uint64_t DiskCache::ClearCategory(std::string_view category) const
     return removedCount;
 }
 
+std::uint64_t DiskCache::ClearOtherCategories(std::span<const std::string_view> keepCategories) const
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(rootDir_, ec) || !std::filesystem::is_directory(rootDir_, ec))
+    {
+        return 0u;
+    }
+
+    std::uint64_t removedCount = 0u;
+    std::vector<std::filesystem::path> rootEntries;
+    std::filesystem::directory_iterator it(
+        rootDir_, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec))
+    {
+        rootEntries.push_back(it->path());
+    }
+
+    for (const auto& entry : rootEntries)
+    {
+        const std::string name = PathToUtf8(entry.filename());
+        bool keep = false;
+        for (const std::string_view k : keepCategories)
+        {
+            if (name == k)
+            {
+                keep = true;
+                break;
+            }
+        }
+        if (keep)
+        {
+            continue;
+        }
+
+        std::error_code entryEc;
+        if (std::filesystem::is_directory(entry, entryEc) && !entryEc)
+        {
+            removedCount += ClearCategory(name);
+        }
+        else if (std::filesystem::is_regular_file(entry, entryEc) && !entryEc)
+        {
+            std::error_code rmEc;
+            if (std::filesystem::remove(entry, rmEc) && !rmEc)
+            {
+                ++removedCount;
+            }
+        }
+    }
+
+    return removedCount;
+}
+
 StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::path& cacheRoot)
 {
     StreamLodCacheInventory inv{};

@@ -120,17 +120,23 @@ void main(uint3 tid : SV_DispatchThreadID)
 		}
 	}
 
-	// 2. Camera-relative vector & distance culling.
-	const float3 dv = sphereCenterWorld - StreamLODCameraPosAdjust().xyz;
+	// 2. Camera-relative vector & distance culling (stereo midpoint + IPD padding under VR).
+	const float3 dv = sphereCenterWorld - StreamLODStereoMidpointPos();
 	const float distSq = dot(dv, dv);
 	if (distSq > MaxDistSq || distSq < MinDistSq)
 		return;
+
+#if defined(FRAMEBUFFER_STEREOSCOPIC)
+	const float frustumRadius = boundRadius + 32.0f;
+#else
+	const float frustumRadius = boundRadius;
+#endif
 
 	// 3. World-space 6-plane frustum sphere culling.
 	if ((CullFlags & kCullFlagFrustum) != 0u) {
 		[unroll]
 		for (uint p = 0u; p < 6u; ++p) {
-			if (dot(FrustumPlanes[p].xyz, sphereCenterWorld) - FrustumPlanes[p].w < -boundRadius) {
+			if (dot(FrustumPlanes[p].xyz, sphereCenterWorld) - FrustumPlanes[p].w < -frustumRadius) {
 				return;
 			}
 		}
@@ -145,7 +151,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 	// 5. Conservative Hi-Z depth pyramid occlusion culling (disabled under VR stereo to avoid single-eye pop-in).
 #if !defined(FRAMEBUFFER_STEREOSCOPIC)
 	if (HiZEnabled > 0.5f && HiZWidth > 0.0f && HiZHeight > 0.0f) {
-		const float4 clipCenter = mul(StreamLODCameraViewProj(), float4(dv, 1.0f));
+		const float4 clipCenter = mul(StreamLODCameraViewProj(0u), float4(dv, 1.0f));
 		if (clipCenter.w > 0.0f) {
 			const float2 uv = (clipCenter.xy / clipCenter.w) * float2(0.5f, -0.5f) + 0.5f;
 			const float2 hiZSize = float2(HiZWidth, HiZHeight);
@@ -166,7 +172,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
 				const float nearScale = max(dist - boundRadius, 0.0f) / dist;
 				const float3 dvNear = dv * nearScale;
-				const float4 clipNear = mul(StreamLODCameraViewProj(), float4(dvNear, 1.0f));
+				const float4 clipNear = mul(StreamLODCameraViewProj(0u), float4(dvNear, 1.0f));
 				const float nearZ = clipNear.z / max(clipNear.w, 1e-4f);
 
 				const bool reverseZ = (CullFlags & kCullFlagReverseZ) != 0u;

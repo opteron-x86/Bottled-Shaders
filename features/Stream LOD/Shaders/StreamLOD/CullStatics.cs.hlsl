@@ -167,18 +167,23 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 		sphereCenterWorld = inst.posAndScale.xyz + StreamLODRotateQuat(bucket.boundCenterAndRadius.xyz * scale, inst.rotQuat);
 		boundRadius = max(bucket.boundCenterAndRadius.w * scale, 1.0f);
 
-		dv = sphereCenterWorld - StreamLODCameraPosAdjust().xyz;
+		dv = sphereCenterWorld - StreamLODStereoMidpointPos();
 		distSq = dot(dv, dv);
 		if (distSq > MaxDistSq || distSq < MinDistSq) {
 			visible = false;
 		}
 	}
 
-	// 3. World-space 6-plane frustum sphere culling.
+	// 3. World-space 6-plane frustum sphere culling (conservative IPD padding under VR stereo).
 	if (visible && (CullFlags & kStaticCullFlagFrustum) != 0u) {
+#if defined(FRAMEBUFFER_STEREOSCOPIC)
+		const float frustumRadius = boundRadius + 32.0f;
+#else
+		const float frustumRadius = boundRadius;
+#endif
 		[unroll]
 		for (uint p = 0u; p < 6u; ++p) {
-			if (dot(FrustumPlanes[p].xyz, sphereCenterWorld) - FrustumPlanes[p].w < -boundRadius) {
+			if (dot(FrustumPlanes[p].xyz, sphereCenterWorld) - FrustumPlanes[p].w < -frustumRadius) {
 				visible = false;
 			}
 		}
@@ -200,7 +205,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 	// (e.g., giant nearby mountains) so near-plane clamping never falsely occludes it.
 #if !defined(FRAMEBUFFER_STEREOSCOPIC)
 	if (visible && HiZEnabled > 0.5f && HiZWidth > 0.0f && HiZHeight > 0.0f && dist > boundRadius * 1.05f) {
-		const float4 clipCenter = mul(StreamLODCameraViewProj(), float4(dv, 1.0f));
+		const float4 clipCenter = mul(StreamLODCameraViewProj(0u), float4(dv, 1.0f));
 		if (clipCenter.w > 0.0f) {
 			const float2 uv = (clipCenter.xy / clipCenter.w) * float2(0.5f, -0.5f) + 0.5f;
 			const float2 hiZSize = float2(HiZWidth, HiZHeight);
@@ -221,7 +226,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 
 				const float nearScale = max(dist - boundRadius, 0.0f) / dist;
 				const float3 dvNear = dv * nearScale;
-				const float4 clipNear = mul(StreamLODCameraViewProj(), float4(dvNear, 1.0f));
+				const float4 clipNear = mul(StreamLODCameraViewProj(0u), float4(dvNear, 1.0f));
 				if (clipNear.w > 1e-4f) {
 					const float nearZ = clipNear.z / clipNear.w;
 

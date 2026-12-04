@@ -138,6 +138,7 @@ public:
 	void SetupResources(const Tree3DConfig& config = {});
 	void ClearShaderCache();
 	void Release();
+	void PauseForCacheClear();
 
 	// Starts async DDC lookup / QEM simplification / GPU upload for the top N unique tree
 	// models in the active worldspace (expected sorted by descending placement count).

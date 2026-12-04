@@ -340,6 +340,17 @@ void GpuImpostorBaker::StopWorker()
 	}
 }
 
+void GpuImpostorBaker::PauseForCacheClear()
+{
+	StopWorker();
+	++generation_;
+	std::scoped_lock lk(queueMutex_);
+	prepareQueue_.clear();
+	gpuBakeQueue_.clear();
+	compressQueue_.clear();
+	uploadQueue_.clear();
+}
+
 void GpuImpostorBaker::Release()
 {
 	StopWorker();

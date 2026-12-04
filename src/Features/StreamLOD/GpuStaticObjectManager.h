@@ -369,6 +369,7 @@ public:
 	void SetupResources(const StaticObjectConfig& config = {});
 	void ClearShaderCache();
 	void Release();
+	void PauseForCacheClear();
 
 	// Activates static object streaming for `worldspaceId` from `worldIndex`, applying optional BOS
 	// rules, uploading all 64-byte GpuStaticInstanceData records, prioritizing landmarks first,

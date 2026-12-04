@@ -257,6 +257,7 @@ public:
 	void SetupResources(const TerrainConfig& config = {});
 	void ClearShaderCache();
 	void Release();
+	void PauseForCacheClear();
 
 	// Starts async DDC lookup or WorldTerrainAtlas stitching for `worldspaceId` (zero main-thread hitch).
 	// `worldIndex` is captured by shared_ptr so background building stays lifetime-safe across reloads.

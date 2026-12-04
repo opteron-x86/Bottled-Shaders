@@ -197,10 +197,23 @@ void StreamLODSampleHemiOctahedralGrid(
 // ----------------------------------------------------------------------------
 // Isolates 2-eye FrameBuffer array indexing on Skyrim VR / Open Shaders VR
 // forks while compiling to zero-cost direct aliases on monoscopic SE/AE hosts.
+// Eye index is passed explicitly via RenderFlags bit 2 (0 = left, 1 = right)
+// so callers never silently default to eye 0 in stereo builds.
 // ============================================================================
+static const uint STREAMLOD_RENDER_FLAG_EYE_RIGHT = 1u << 2;
+
+uint StreamLODGetEyeIndex(uint renderFlags)
+{
+#if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return (renderFlags & STREAMLOD_RENDER_FLAG_EYE_RIGHT) != 0u ? 1u : 0u;
+#else
+	return 0u;
+#endif
+}
+
 #if defined(__FRAMEBUFFER_DEPENDENCY_HLSL__)
 
-float4x4 StreamLODCameraViewProj(uint eyeIndex = 0u)
+float4x4 StreamLODCameraViewProj(uint eyeIndex)
 {
 #	if defined(FRAMEBUFFER_STEREOSCOPIC)
 	return FrameBuffer::CameraViewProj[eyeIndex];
@@ -209,7 +222,7 @@ float4x4 StreamLODCameraViewProj(uint eyeIndex = 0u)
 #	endif
 }
 
-float4 StreamLODCameraPosAdjust(uint eyeIndex = 0u)
+float4 StreamLODCameraPosAdjust(uint eyeIndex)
 {
 #	if defined(FRAMEBUFFER_STEREOSCOPIC)
 	return FrameBuffer::CameraPosAdjust[eyeIndex];
@@ -218,7 +231,7 @@ float4 StreamLODCameraPosAdjust(uint eyeIndex = 0u)
 #	endif
 }
 
-float4 StreamLODCameraPreviousPosAdjust(uint eyeIndex = 0u)
+float4 StreamLODCameraPreviousPosAdjust(uint eyeIndex)
 {
 #	if defined(FRAMEBUFFER_STEREOSCOPIC)
 	return FrameBuffer::CameraPreviousPosAdjust[eyeIndex];
@@ -227,12 +240,22 @@ float4 StreamLODCameraPreviousPosAdjust(uint eyeIndex = 0u)
 #	endif
 }
 
-float3 StreamLODWorldToView(float3 vec, bool isPosition, uint eyeIndex = 0u)
+float3 StreamLODWorldToView(float3 vec, bool isPosition, uint eyeIndex)
 {
 #	if defined(FRAMEBUFFER_STEREOSCOPIC)
 	return mul(FrameBuffer::CameraView[eyeIndex], float4(vec, (float)isPosition)).xyz;
 #	else
 	return FrameBuffer::WorldToView(vec, isPosition);
+#	endif
+}
+
+// Conservative stereo midpoint camera position for single-dispatch compute culling.
+float3 StreamLODStereoMidpointPos()
+{
+#	if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return (FrameBuffer::CameraPosAdjust[0].xyz + FrameBuffer::CameraPosAdjust[1].xyz) * 0.5f;
+#	else
+	return FrameBuffer::CameraPosAdjust.xyz;
 #	endif
 }
 

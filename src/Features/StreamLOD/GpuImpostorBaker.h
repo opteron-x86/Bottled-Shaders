@@ -79,6 +79,7 @@ public:
 	void SetupResources(const ImpostorBakeConfig& config = {});
 	void ClearShaderCache();
 	void Release();
+	void PauseForCacheClear();
 
 	// Begins streaming/baking impostors for all unique tree NIFs referenced by the active worldspace.
 	// Deduplicates slices by canonical NIF path so multiple TREE FormIDs sharing one NIF share one slice.

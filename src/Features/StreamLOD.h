@@ -118,19 +118,19 @@ public:
 		bool EnableTerrainRvt = true;
 		bool EnableNearTerrainRvt = true;
 		bool EnableDistantWater = false; // Keep false while native BSWaterShader distant water is active
-		uint32_t TerrainClipmapGridSize = 512u; // 128 (Compact), 256 (Balanced), 512 (High — 4x sharper mountains!)
+		uint32_t TerrainClipmapGridSize = 256u; // 128 (Compact), 256 (Balanced), 512 (High)
 		uint32_t TerrainMacroAtlasMode = 0u;    // 0 = Auto (4096 large / 2048 small), 1 = 2048, 2 = 4096, 3 = Off
 		uint32_t TerrainRvtBakesPerFrame = 6u;
 		uint32_t TerrainRvtPageCount = 256u;
-		uint32_t TerrainNearRvtResolution = 512u; // 256 (Balanced) or 512 (High, 8u/texel)
-		uint32_t TerrainNearRvtPageCount = 128u;
+		uint32_t TerrainNearRvtResolution = 256u; // 256 (Balanced) or 512 (High, 8u/texel)
+		uint32_t TerrainNearRvtPageCount = 96u;
 		float TerrainMicroDetailStrength = 0.55f;
 
 		// Milestone 3/4 — GPU-Instanced Static Object LOD (Mountains, Rocks, Architecture)
 		bool EnableStaticObjectLOD = true;
 		bool SuppressVanillaObjectLOD = true;
 		uint32_t MaxStaticModels = 1024u;          // 0 = Unlimited (up to 4096 unique static variants in LRU pool)
-		float StaticTriangleRatio = 1.0f;          // 100% full Near LOD0 geometry by default
+		float StaticTriangleRatio = 0.85f;         // Balanced Near LOD0 triangle budget default
 		float StaticFarLodDistance = 22000.0f;     // Distance beyond which static meshes use Mid LOD1 (0 = Off)
 		float StaticFarLodRatio = 0.30f;           // Triangle budget for Mid LOD1 index buffer (0.10..1.0)
 		float StaticUltraFarLodDistance = 65000.0f;// Distance beyond which static meshes use Ultra-Far LOD2 (0 = Off)
@@ -279,7 +279,7 @@ private:
 		int32_t activeGridOriginX = 0;
 		int32_t activeGridOriginY = 0;
 		uint32_t activeGridLength = 0u;
-		uint32_t flags = 0u;        // bit 0 = reverseZ, bit 1 = inReflection
+		uint32_t flags = 0u;        // bit 0 = reverseZ, bit 1 = inReflection, bit 2 = eyeRight (VR stereo)
 		float impostorTuning[4]{};  // x = alphaCutoff, y = parallaxStrength, z = fadeInSeconds, w = sheetResolution
 		float crossFadeParams[4]{}; // x = fadeStart, y = invFadeWidth (0=off), z = fadeEnd, w = unused
 		float currentTimer = 0.0f;
@@ -633,9 +633,13 @@ private:
 	bool autoPresetApplied_ = false;
 	std::mutex cacheInventoryMutex_;
 	streamlod::StreamLodCacheInventory cacheInventory_{};
-	bool cacheInventoryValid_ = false;
+	std::atomic<bool> cacheInventoryValid_{ false };
 	std::atomic<bool> cacheScanInProgress_{ false };
+	std::atomic<bool> cacheRescanQueued_{ false };
+	std::atomic<bool> cacheClearInProgress_{ false };
+	std::atomic<uint32_t> pendingPostClearRebuildMask_{ 0u };
 	std::jthread cacheScanThread_;
+	std::jthread cacheClearThread_;
 	std::string cacheActionStatus_;
 	bool confirmClearAllCache_ = false;
 

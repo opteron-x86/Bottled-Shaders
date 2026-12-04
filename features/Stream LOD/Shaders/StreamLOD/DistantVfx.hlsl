@@ -141,7 +141,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	}
 
 	// 3. Distance range & smooth far fade
-	const float3 instCamRel = inst.posAndScale.xyz - StreamLODCameraPosAdjust().xyz;
+	const float3 instCamRel = inst.posAndScale.xyz - StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz;
 	const float distSq = dot(instCamRel, instCamRel);
 	const float maxDist = RangeAndFade.x;
 	const float minDist = RangeAndFade.y;
@@ -162,7 +162,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float3 localPos = StreamLODVfxRotateQuat(v.position * scale, inst.rotQuat);
 	const float3 camRelPos = instCamRel + localPos;
 
-	vsout.Position = mul(StreamLODCameraViewProj(), float4(camRelPos, 1.0f));
+	vsout.Position = mul(StreamLODCameraViewProj(StreamLODGetEyeIndex(RenderFlags)), float4(camRelPos, 1.0f));
 	vsout.TexCoord = v.uv + ScrollAndParams.xy * CurrentTimer;
 
 	const float4 vc = ((MaterialFlags & kVfxFlagVertexColors) != 0u)
@@ -261,7 +261,7 @@ float4 main(VS_OUTPUT input) : SV_TARGET0
 			1.0f);
 		const float4 ehf = ExponentialHeightFog::GetExponentialHeightFog(
 			input.WorldAndFade.xyz,
-			StreamLODCameraPosAdjust().xyz,
+			StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz,
 			fogColor,
 			screenPos);
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {

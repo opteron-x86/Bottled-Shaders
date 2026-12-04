@@ -202,6 +202,15 @@ void GpuTree3DManager::StopWorker()
 	}
 }
 
+void GpuTree3DManager::PauseForCacheClear()
+{
+	generation_.fetch_add(1u, std::memory_order_acq_rel);
+	StopWorker();
+	std::scoped_lock lk(queueMutex_);
+	prepareQueue_.clear();
+	uploadQueue_.clear();
+}
+
 void GpuTree3DManager::Release()
 {
 	StopWorker();
