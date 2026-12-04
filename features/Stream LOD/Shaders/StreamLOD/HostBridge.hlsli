@@ -15,6 +15,7 @@
 #endif
 
 #if defined(STREAMLOD_HOST_HAS_PRE_EXPOSURE)
+#	include "Common/Permutation.hlsli"
 #	include "Common/PreExposure.hlsli"
 #endif
 
@@ -31,12 +32,18 @@ namespace StreamLODHost
 	}
 
 	// Converts an sRGB TruePBR diffuse texture into the host's working lighting space
-	// (matches hardware _SRGB decode + Color::EnbColorPow in Lighting.hlsl without applying
-	// the non-PBR Linear Lighting DiffuseToWorking curve).
+	// (matches hardware _SRGB decode + Effects11 ColorPow in Lighting.hlsl across both
+	// Bottled-Shaders and upstream skyrim-community-shaders without Linear Lighting curve).
 	float3 PbrAlbedoToWorking(float3 srgbColor)
 	{
 #if defined(STREAMLOD_HOST_CS_COLOR_MANAGEMENT)
-		return Color::EnbColorPow(ColorManagement::SRGBToWorking(srgbColor));
+		float3 c = ColorManagement::SRGBToWorking(srgbColor);
+#	if defined(EFFECTS11)
+		if (SharedData::enbSettings.Enable) {
+			c = pow(abs(c), SharedData::enbSettings.ColorPow);
+		}
+#	endif
+		return c;
 #else
 		return Color::Diffuse(srgbColor);
 #endif
@@ -471,7 +478,7 @@ namespace StreamLODHost
 #if defined(PSHADER) && defined(SNOW_COVER) && defined(STREAMLOD_USE_SNOW_COVER)
 		[branch]
 		if (SharedData::snowCoverSettings.EnableSnowCover != 0u && !SharedData::InInterior) {
-			const float3 absWorldPos = worldPosCamRel + FrameBuffer::CameraPosAdjust.xyz;
+			const float3 absWorldPos = worldPosCamRel + StreamLODCameraPosAdjust().xyz;
 			// Match DistantTree.hlsl & Lighting.hlsl TREE_ANIM upward bias for foliage canopies.
 			const float3 snowNormal = normalize(normalWS + float3(0.0f, 0.0f, 0.5f));
 			float snowEnvMult = 0.0f;

@@ -104,9 +104,32 @@ public:
 
     [[nodiscard]] DiskCacheStats ComputeStats(std::string_view category = {}) const;
 
+    // Removes all cached files under `<root>/<category>` (or the entire DDC root when empty)
+    // and prunes now-empty shard subdirectories. Rejects path-traversal category names.
+    // Returns the number of regular files deleted.
+    std::uint64_t ClearCategory(std::string_view category = {}) const;
+
 private:
     std::filesystem::path rootDir_;
     std::uint32_t formatVersion_ = 1u;
 };
+
+// Complete disk-footprint breakdown for Stream LOD's persistent cache directory (`world_index.bin` + `DDC/*`).
+struct StreamLodCacheInventory
+{
+    DiskCacheStats worldIndex{};
+    DiskCacheStats treeImpostors{};
+    DiskCacheStats trees3d{};
+    DiskCacheStats terrain{};
+    DiskCacheStats statics{};
+    DiskCacheStats other{};
+    DiskCacheStats total{};
+};
+
+// Scans `cacheRoot` (`world_index.bin` + `DDC/{trees,trees3d,terrain,statics}`) without throwing.
+[[nodiscard]] StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::path& cacheRoot);
+
+// Formats a byte size into a concise human-readable string (e.g., "0 B", "412 KB", "84.2 MB", "1.35 GB").
+[[nodiscard]] std::string FormatByteSize(std::uint64_t bytes);
 
 } // namespace streamlod

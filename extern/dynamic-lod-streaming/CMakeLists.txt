@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     streamlod
-    VERSION 0.1.0
+    VERSION 1.0.0
     DESCRIPTION "Runtime GPU-driven streaming LOD core library and Community Shaders adapter"
     LANGUAGES CXX
 )
@@ -40,6 +40,7 @@ add_library(streamlod_core STATIC
     core/src/OctahedralMath.cpp
     core/src/PbrCatalog.cpp
     core/src/PluginScanner.cpp
+    core/src/QualityPreset.cpp
     core/src/RuleCatalog.cpp
     core/src/SeasonSwapCatalog.cpp
     core/src/StaticObjectTypes.cpp
@@ -108,6 +109,7 @@ if(STREAMLOD_BUILD_TESTS)
         tests/ImpostorCacheFormatTests.cpp
         tests/MeshSimplifierTests.cpp
         tests/Milestone6And7CoreTests.cpp
+        tests/Milestone8CoreTests.cpp
         tests/OctahedralMathTests.cpp
         tests/PluginScannerTests.cpp
         tests/StaticScannerTests.cpp

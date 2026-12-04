@@ -127,7 +127,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	}
 
 	// 4. Camera distance culling & smooth near/far fades
-	const float3 camRelCenter = light.posAndRadius.xyz - FrameBuffer::CameraPosAdjust.xyz;
+	const float3 camRelCenter = light.posAndRadius.xyz - StreamLODCameraPosAdjust().xyz;
 	const float distSq = dot(camRelCenter, camRelCenter);
 	if (distSq > MaxDistance * MaxDistance || distSq < MinDistance * MinDistance) {
 		return vsout;
@@ -155,7 +155,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 
 	const float2 corner = kQuadCorners[vertexID % 6u];
 	const float3 vertexCamRel = biasedCenter + (rightWS * corner.x + upWS * corner.y) * halfSize;
-	const float4 clipPos = mul(FrameBuffer::CameraViewProj, float4(vertexCamRel, 1.0f));
+	const float4 clipPos = mul(StreamLODCameraViewProj(), float4(vertexCamRel, 1.0f));
 	if (clipPos.w <= 0.0f) {
 		return vsout;
 	}
@@ -233,7 +233,7 @@ float4 main(VS_OUTPUT input) : SV_TARGET0
 		const float3 fogCol = StreamLODHost::FogColorToWorking(FogFarColorAndDebug.rgb);
 		const float4 ehf = ExponentialHeightFog::GetExponentialHeightFog(
 			input.WorldAndFog.xyz,
-			FrameBuffer::CameraPosAdjust.xyz,
+			StreamLODCameraPosAdjust().xyz,
 			fogCol,
 			screenPos);
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {

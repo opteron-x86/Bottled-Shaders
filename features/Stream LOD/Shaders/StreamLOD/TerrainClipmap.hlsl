@@ -204,7 +204,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID)
 	// - Inner hole vertices strictly satisfy distCam < MorphStart -> morphFactor == 0
 	// - Outer edge vertices strictly satisfy distCam > MorphEnd   -> morphFactor == 1
 	//   collapsing every odd boundary vertex onto an even neighbor on Ring L+1's lattice!
-	const float2 camXY = FrameBuffer::CameraPosAdjust.xy;
+	const float2 camXY = StreamLODCameraPosAdjust().xy;
 	const float distCam = max(abs(baseXY.x - camXY.x), abs(baseXY.y - camXY.y));
 	const float morphFactor = saturate((distCam - MorphStart) * InvMorphRange) * EnableMorph;
 
@@ -239,10 +239,10 @@ VS_OUTPUT main(uint vertexID : SV_VertexID)
 	}
 
 	const float3 absWorldPos = float3(worldXY.x, worldXY.y, finalZ);
-	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
-	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
+	const float4 worldPos = float4(absWorldPos - StreamLODCameraPosAdjust().xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPos - StreamLODCameraPreviousPosAdjust().xyz, 1.0f);
 
-	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	vsout.Position = mul(StreamLODCameraViewProj(), worldPos);
 
 	// Match Bethesda's native BSLLODLandscape (Lighting.hlsl) and BSWaterShader (Water.hlsl)
 	// distant clip-Z depth bias beyond 70,000u (ramping 0 -> 0.5 across 70k..80k): prevents
@@ -510,14 +510,14 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		input.WorldPosition.xyz,
-		FrameBuffer::CameraPosAdjust.xyz);
+		StreamLODCameraPosAdjust().xyz);
 	float3 dirLightColor = StreamLODHost::EvaluateDirectionalLightColor() * worldShadow;
 
 #		if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
 		dirLightColor *= ExponentialHeightFog::GetSunlightFogAttenuation(
 			input.WorldPosition.xyz,
-			FrameBuffer::CameraPosAdjust.xyz);
+			StreamLODCameraPosAdjust().xyz);
 	}
 #		endif
 
@@ -890,9 +890,9 @@ PS_OUTPUT main(VS_OUTPUT input)
 			1.0f);
 		const float4 expFog = inReflection
 			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
-				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos)
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos)
 			: ExponentialHeightFog::GetExponentialHeightFog(
-				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos);
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos);
 
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
 			litColor = lerp(litColor, fogColor, fogFactor);
@@ -913,7 +913,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		input.WorldPosition,
 		input.PreviousWorldPosition);
 
-	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
+	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false));
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);
 	psout.Specular = float4(StreamLODHost::EncodeScene(directSpecular), 1.0f);

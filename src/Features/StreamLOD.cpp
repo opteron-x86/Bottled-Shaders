@@ -7,7 +7,9 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -21,6 +23,7 @@ inline void to_json(nlohmann::json& j, const StreamLOD::Settings& s)
 {
 	j = nlohmann::json{
 		{ "Enabled", s.Enabled },
+		{ "QualityPreset", s.QualityPreset },
 		{ "EnableTreeImpostors", s.EnableTreeImpostors },
 		{ "SuppressVanillaTreeLOD", s.SuppressVanillaTreeLOD },
 		{ "EnableBosSwaps", s.EnableBosSwaps },
@@ -117,6 +120,16 @@ inline void from_json(const nlohmann::json& j, StreamLOD::Settings& s)
 		dst = fallback;
 	};
 	read("Enabled", s.Enabled, def.Enabled);
+	const bool hasExplicitPreset = j.is_object() && j.contains("QualityPreset") && !j["QualityPreset"].is_null();
+	const bool hasLegacyTuning = j.is_object() &&
+		(j.contains("TerrainClipmapGridSize") || j.contains("MaxStaticModels") || j.contains("Tree3DMaxDistance"));
+	if (hasExplicitPreset) {
+		read("QualityPreset", s.QualityPreset, def.QualityPreset);
+	} else {
+		s.QualityPreset = hasLegacyTuning
+			? static_cast<uint32_t>(streamlod::QualityPreset::Custom)
+			: def.QualityPreset;
+	}
 	read("EnableTreeImpostors", s.EnableTreeImpostors, def.EnableTreeImpostors);
 	read("SuppressVanillaTreeLOD", s.SuppressVanillaTreeLOD, def.SuppressVanillaTreeLOD);
 	read("EnableBosSwaps", s.EnableBosSwaps, def.EnableBosSwaps);
@@ -207,6 +220,7 @@ constexpr uint32_t kAutotestPollIntervalFrames = 15u;
 
 void ClampStreamLODSettings(StreamLOD::Settings& s)
 {
+	s.QualityPreset = std::min(s.QualityPreset, static_cast<uint32_t>(streamlod::QualityPreset::Custom));
 	s.TestInstanceCount = std::clamp(s.TestInstanceCount, 100u, 250000u);
 	// 0 = Unlimited on MaxImpostorSlices, Tree3DMaxDistance, MaxTree3DModels, MaxStaticModels, and StaticMaxDistance.
 	if (s.MaxImpostorSlices != 0u) {
@@ -627,10 +641,14 @@ void StreamLOD::LoadSettings(json& o_json)
 			settings.DepthPrepassMode = std::min(settings.DepthPrepassMode, 3u);
 			settings.EnableDepthPrepass = (settings.DepthPrepassMode > 0u);
 		} else if (o_json.contains("EnableDepthPrepass")) {
-			settings.DepthPrepassMode = settings.EnableDepthPrepass ? 1u : 0u;
+			settings.DepthPrepassMode = settings.EnableDepthPrepass ? 2u : 0u;
 		}
 	}
 	ClampStreamLODSettings(settings);
+	autoPresetApplied_ = false;
+	if (settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto) && gpuVramInfo_.valid) {
+		ApplyQualityPreset(streamlod::QualityPreset::Auto);
+	}
 	testSceneDirty_ = true;
 	worldspaceDirty_ = true;
 	bakerConfigDirty_ = true;
@@ -648,12 +666,193 @@ void StreamLOD::RestoreDefaultSettings()
 {
 	settings = {};
 	useCustomAnchor_ = false;
+	autoPresetApplied_ = false;
+	if (gpuVramInfo_.valid &&
+		settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto)) {
+		ApplyQualityPreset(streamlod::QualityPreset::Auto);
+	}
 	testSceneDirty_ = true;
 	worldspaceDirty_ = true;
 	bakerConfigDirty_ = true;
 	tree3DConfigDirty_ = true;
 	terrainConfigDirty_ = true;
 	staticConfigDirty_ = true;
+}
+
+streamlod::QualityPresetValues StreamLOD::ExtractCurrentPresetValues() const noexcept
+{
+	streamlod::QualityPresetValues v{};
+	v.depthPrepassMode = GetEffectiveDepthPrepassMode();
+	v.impostorQualityPreset = settings.ImpostorQualityPreset;
+	v.maxImpostorSlices = settings.MaxImpostorSlices;
+	v.enableTree3DMeshes = settings.EnableTree3DMeshes;
+	v.tree3DMaxDistance = settings.Tree3DMaxDistance;
+	v.tree3DTriangleRatio = settings.Tree3DTriangleRatio;
+	v.maxTree3DModels = settings.MaxTree3DModels;
+	v.terrainClipmapGridSize = settings.TerrainClipmapGridSize;
+	v.terrainMacroAtlasMode = settings.TerrainMacroAtlasMode;
+	v.enableNearTerrainRvt = settings.EnableNearTerrainRvt;
+	v.terrainNearRvtResolution = settings.TerrainNearRvtResolution;
+	v.terrainNearRvtPageCount = settings.TerrainNearRvtPageCount;
+	v.terrainRvtPageCount = settings.TerrainRvtPageCount;
+	v.maxStaticModels = settings.MaxStaticModels;
+	v.staticTriangleRatio = settings.StaticTriangleRatio;
+	v.staticFarLodDistance = settings.StaticFarLodDistance;
+	v.staticFarLodRatio = settings.StaticFarLodRatio;
+	v.staticUltraFarLodDistance = settings.StaticUltraFarLodDistance;
+	v.staticUltraFarLodRatio = settings.StaticUltraFarLodRatio;
+	v.staticMinPixelSize = settings.StaticMinPixelSize;
+	v.maxRenderDistance = settings.MaxRenderDistance;
+	return v;
+}
+
+void StreamLOD::ApplyQualityPreset(streamlod::QualityPreset preset)
+{
+	settings.QualityPreset = static_cast<uint32_t>(preset);
+	if (preset == streamlod::QualityPreset::Custom) {
+		return;
+	}
+
+	const uint64_t vramBytes = gpuVramInfo_.valid ? gpuVramInfo_.dedicatedVramBytes : 0u;
+	const streamlod::QualityPreset resolved = streamlod::ResolveConcretePreset(preset, vramBytes);
+	const streamlod::QualityPresetValues pv = streamlod::GetQualityPresetValues(preset, vramBytes);
+
+	settings.DepthPrepassMode = pv.depthPrepassMode;
+	settings.EnableDepthPrepass = (pv.depthPrepassMode > 0u);
+	settings.ImpostorQualityPreset = pv.impostorQualityPreset;
+	settings.MaxImpostorSlices = pv.maxImpostorSlices;
+	settings.EnableTree3DMeshes = pv.enableTree3DMeshes;
+	settings.Tree3DMaxDistance = pv.tree3DMaxDistance;
+	settings.Tree3DTriangleRatio = pv.tree3DTriangleRatio;
+	settings.MaxTree3DModels = pv.maxTree3DModels;
+	settings.TerrainClipmapGridSize = pv.terrainClipmapGridSize;
+	settings.TerrainMacroAtlasMode = pv.terrainMacroAtlasMode;
+	settings.EnableNearTerrainRvt = pv.enableNearTerrainRvt;
+	settings.TerrainNearRvtResolution = pv.terrainNearRvtResolution;
+	settings.TerrainNearRvtPageCount = pv.terrainNearRvtPageCount;
+	settings.TerrainRvtPageCount = pv.terrainRvtPageCount;
+	settings.MaxStaticModels = pv.maxStaticModels;
+	settings.StaticTriangleRatio = pv.staticTriangleRatio;
+	settings.StaticFarLodDistance = pv.staticFarLodDistance;
+	settings.StaticFarLodRatio = pv.staticFarLodRatio;
+	settings.StaticUltraFarLodDistance = pv.staticUltraFarLodDistance;
+	settings.StaticUltraFarLodRatio = pv.staticUltraFarLodRatio;
+	settings.StaticMinPixelSize = pv.staticMinPixelSize;
+	settings.MaxRenderDistance = pv.maxRenderDistance;
+
+	ClampStreamLODSettings(settings);
+	bakerConfigDirty_ = true;
+	tree3DConfigDirty_ = true;
+	terrainConfigDirty_ = true;
+	staticConfigDirty_ = true;
+	if (preset == streamlod::QualityPreset::Auto) {
+		autoPresetApplied_ = true;
+	}
+
+	logger::info(
+		"[StreamLOD] Applied quality preset '{}' (resolved='{}', VRAM={})",
+		streamlod::QualityPresetDisplayName(preset),
+		streamlod::QualityPresetDisplayName(resolved),
+		gpuVramInfo_.valid ? streamlod::FormatByteSize(gpuVramInfo_.dedicatedVramBytes) : "unknown");
+}
+
+void StreamLOD::MarkPresetCustomIfDiverged() noexcept
+{
+	const auto curPreset = static_cast<streamlod::QualityPreset>(
+		std::min(settings.QualityPreset, static_cast<uint32_t>(streamlod::QualityPreset::Custom)));
+	if (curPreset == streamlod::QualityPreset::Custom) {
+		return;
+	}
+	const uint64_t vramBytes = gpuVramInfo_.valid ? gpuVramInfo_.dedicatedVramBytes : 0u;
+	const auto expected = streamlod::GetQualityPresetValues(curPreset, vramBytes);
+	if (!streamlod::MatchesQualityPresetValues(ExtractCurrentPresetValues(), expected)) {
+		settings.QualityPreset = static_cast<uint32_t>(streamlod::QualityPreset::Custom);
+	}
+}
+
+void StreamLOD::RefreshGpuVramInfo(bool force)
+{
+	auto* device = globals::d3d::device;
+	if (!device) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (!force && gpuVramInfo_.valid &&
+		std::chrono::duration_cast<std::chrono::milliseconds>(now - lastVramPollTime_).count() < 500) {
+		return;
+	}
+	lastVramPollTime_ = now;
+	gpuVramInfo_ = streamlod::host::QueryGpuVramInfo(device);
+}
+
+void StreamLOD::StartAsyncCacheInventoryScan()
+{
+	bool expected = false;
+	if (!cacheScanInProgress_.compare_exchange_strong(expected, true)) {
+		return;
+	}
+	if (cacheScanThread_.joinable()) {
+		cacheScanThread_.join();
+	}
+	const std::filesystem::path cacheDir = streamlod::host::GetStreamLODCacheDir();
+	cacheScanThread_ = std::jthread([this, cacheDir](std::stop_token) {
+		const auto inv = streamlod::ComputeStreamLodCacheInventory(cacheDir);
+		{
+			std::scoped_lock lk(cacheInventoryMutex_);
+			cacheInventory_ = inv;
+			cacheInventoryValid_ = true;
+		}
+		cacheScanInProgress_.store(false, std::memory_order_release);
+	});
+}
+
+void StreamLOD::ClearCacheBucket(std::string_view bucket)
+{
+	const std::filesystem::path cacheDir = streamlod::host::GetStreamLODCacheDir();
+	const streamlod::DiskCache ddc(cacheDir / "DDC", 0u);
+	std::uint64_t removed = 0u;
+	std::error_code ec;
+
+	if (bucket == "world_index") {
+		if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
+			removed = 1u;
+		}
+		StartAsyncWorldDiscovery(true);
+		cacheActionStatus_ = "Rebuilding World Index from active load order...";
+	} else if (bucket == "trees") {
+		removed = ddc.ClearCategory("trees");
+		bakerConfigDirty_ = true;
+		cacheActionStatus_ = std::format("Cleared {} tree impostor cache files; rebaking on demand.", removed);
+	} else if (bucket == "trees3d") {
+		removed = ddc.ClearCategory("trees3d");
+		tree3DConfigDirty_ = true;
+		cacheActionStatus_ = std::format("Cleared {} 3D tree cache files; rebuilding on demand.", removed);
+	} else if (bucket == "terrain") {
+		removed = ddc.ClearCategory("terrain");
+		terrainConfigDirty_ = true;
+		terrainShadowsFedAtlasGen_ = 0u;
+		cacheActionStatus_ = std::format("Cleared {} terrain cache files; rebuilding atlas.", removed);
+	} else if (bucket == "statics") {
+		removed = ddc.ClearCategory("statics");
+		staticConfigDirty_ = true;
+		cacheActionStatus_ = std::format("Cleared {} static object cache files; rebuilding on demand.", removed);
+	} else if (bucket == "all") {
+		if (std::filesystem::remove(cacheDir / "world_index.bin", ec) && !ec) {
+			++removed;
+		}
+		removed += ddc.ClearCategory();
+		bakerConfigDirty_ = true;
+		tree3DConfigDirty_ = true;
+		terrainConfigDirty_ = true;
+		staticConfigDirty_ = true;
+		terrainShadowsFedAtlasGen_ = 0u;
+		StartAsyncWorldDiscovery(true);
+		cacheActionStatus_ = std::format("Cleared {} cached files and started fresh load-order scan.", removed);
+	}
+
+	logger::info("[StreamLOD] Cache action '{}' removed {} files", bucket, removed);
+	confirmClearAllCache_ = false;
+	StartAsyncCacheInventoryScan();
 }
 
 streamlod::adapter::ImpostorBakeConfig StreamLOD::BuildBakerConfig() const
@@ -734,310 +933,560 @@ streamlod::adapter::StaticObjectConfig StreamLOD::BuildStaticObjectConfig() cons
 
 void StreamLOD::DrawSettings()
 {
+	RefreshGpuVramInfo(false);
+
 	ImGui::Checkbox(T(TKEY("enabled"), "Enable Stream LOD"), &settings.Enabled);
 
+	// Compact active-preset status badge beside the master toggle.
+	{
+		const auto preset = static_cast<streamlod::QualityPreset>(
+			std::min(settings.QualityPreset, static_cast<uint32_t>(streamlod::QualityPreset::Custom)));
+		const uint64_t vramBytes = gpuVramInfo_.valid ? gpuVramInfo_.dedicatedVramBytes : 0u;
+		const auto resolved = streamlod::ResolveConcretePreset(preset, vramBytes);
+		ImGui::SameLine();
+		if (preset == streamlod::QualityPreset::Auto) {
+			ImGui::TextDisabled("|  Preset: %.*s (Auto)",
+				static_cast<int>(streamlod::QualityPresetDisplayName(resolved).size()),
+				streamlod::QualityPresetDisplayName(resolved).data());
+		} else {
+			ImGui::TextDisabled("|  Preset: %.*s",
+				static_cast<int>(streamlod::QualityPresetDisplayName(preset).size()),
+				streamlod::QualityPresetDisplayName(preset).data());
+		}
+	}
+
+	ImGui::Spacing();
 	ImGui::BeginDisabled(!settings.Enabled);
 
-	ImGui::SeparatorText(T(TKEY("m1a_trees"), "Milestone 1a — Octahedral Tree Impostor LOD"));
+	if (ImGui::BeginTabBar("##StreamLODTabs", ImGuiTabBarFlags_None)) {
+		if (ImGui::BeginTabItem(T(TKEY("tab_general"), "General"))) {
+			DrawGeneralTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T(TKEY("tab_trees"), "Trees"))) {
+			DrawTreesTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T(TKEY("tab_terrain"), "Terrain"))) {
+			DrawTerrainTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T(TKEY("tab_objects"), "Objects"))) {
+			DrawObjectsTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T(TKEY("tab_world_effects"), "World & Effects"))) {
+			DrawWorldAndEffectsTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(T(TKEY("tab_cache_stats"), "Cache & Stats"))) {
+			DrawCacheAndStatsTab();
+			ImGui::EndTabItem();
+		}
+		ImGui::EndTabBar();
+	}
 
-	ImGui::Checkbox(T(TKEY("enable_tree_impostors"), "Enable Octahedral Tree LOD"), &settings.EnableTreeImpostors);
-	ImGui::Checkbox(T(TKEY("suppress_btt"), "Suppress Native Tree LOD (.btt)"), &settings.SuppressVanillaTreeLOD);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("suppress_btt_tooltip"),
-							  "Hides Skyrim's native .btt distant tree billboards while StreamLOD impostors are active. Toggle live for instant A/B visual comparison."));
-	}
-	if (ImGui::Checkbox(T(TKEY("enable_bos"), "Honor Base Object Swapper (*_SWAP.ini)"), &settings.EnableBosSwaps)) {
-		worldspaceDirty_ = true;
-	}
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("enable_bos_tooltip"),
-							  "Applies BOS [References], [Forms], and [Transforms] rules (including BOS-removed driftwood/trees) directly to StreamLOD placements."));
-	}
-	static constexpr const char* kDepthPrepassLabels[] = {
-		"Off (Fastest)",
-		"Terrain & Trees Only (~0.2 ms)",
-		"Terrain + Trees + Large Occluders (Recommended)",
-		"Full (Terrain + Trees + All Statics)"
+	ImGui::EndDisabled();
+}
+
+void StreamLOD::DrawGeneralTab()
+{
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("quality_preset_section"), "Quality & VRAM Budget"));
+
+	static constexpr const char* kPresetLabels[] = {
+		"Auto (Detect GPU VRAM)",
+		"Performance (8 GB VRAM)",
+		"Balanced (12 GB VRAM)",
+		"High (16 GB VRAM)",
+		"Ultra (24 GB+ VRAM)",
+		"Custom"
 	};
-	int depthPrepassIdx = static_cast<int>(GetEffectiveDepthPrepassMode());
-	if (ImGui::Combo(T(TKEY("depth_prepass_mode"), "Depth Prepass Mode"), &depthPrepassIdx, kDepthPrepassLabels, 4)) {
-		settings.DepthPrepassMode = static_cast<uint32_t>(std::clamp(depthPrepassIdx, 0, 3));
-		settings.EnableDepthPrepass = (settings.DepthPrepassMode > 0u);
+	int presetIdx = static_cast<int>(
+		std::min(settings.QualityPreset, static_cast<uint32_t>(streamlod::QualityPreset::Custom)));
+	if (ImGui::Combo(T(TKEY("quality_preset"), "Quality Preset"), &presetIdx, kPresetLabels, 6)) {
+		const auto chosen = static_cast<streamlod::QualityPreset>(std::clamp(presetIdx, 0, 5));
+		ApplyQualityPreset(chosen);
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("depth_prepass_mode_tooltip"),
-							  "Controls what StreamLOD writes during Skyrim's Main_RenderDepth prepass before volumetric mist, godrays, clouds, and SSGI.\n"
-							  "Off: skips prepass (StreamLOD still writes full hardware depth in PostDeferred).\n"
-							  "Terrain & Trees Only: occludes volumetric effects behind distant terrain and forests for ~0.2 ms.\n"
-							  "Large Occluders (Recommended): also writes large solid mountains/castles/forts with NullPS for full mist/SSGI occlusion and Early-Z.\n"
-							  "Full: writes every static object including small clutter and alpha-tested foliage."));
+		ImGui::Text("%s", T(TKEY("quality_preset_tooltip"),
+							  "One-click tuning across trees, terrain, static objects, and render distance.\n"
+							  "Auto detects your GPU's dedicated VRAM via DXGI and selects the best tier automatically.\n"
+							  "Adjusting any preset-controlled option switches cleanly to Custom."));
+	}
+
+	if (gpuVramInfo_.valid) {
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+		const auto rec = streamlod::RecommendPresetForVramBytes(gpuVramInfo_.dedicatedVramBytes);
+		const double usedGiB = static_cast<double>(gpuVramInfo_.currentUsageBytes) / (1024.0 * 1024.0 * 1024.0);
+		const double budgetGiB = static_cast<double>(std::max<uint64_t>(gpuVramInfo_.budgetBytes, 1u)) / (1024.0 * 1024.0 * 1024.0);
+		const double totalGiB = static_cast<double>(gpuVramInfo_.dedicatedVramBytes) / (1024.0 * 1024.0 * 1024.0);
+		const float frac = std::clamp(static_cast<float>(usedGiB / std::max(budgetGiB, 0.01)), 0.0f, 1.0f);
+
+		if (!gpuVramInfo_.adapterName.empty()) {
+			ImGui::TextDisabled("%s (%.1f GB VRAM | Recommended: %.*s)",
+				gpuVramInfo_.adapterName.c_str(),
+				totalGiB,
+				static_cast<int>(streamlod::QualityPresetDisplayName(rec).size()),
+				streamlod::QualityPresetDisplayName(rec).data());
+		}
+
+		const ImVec4 barColor = (frac < 0.75f)
+			? theme.StatusPalette.SuccessColor
+			: ((frac < 0.90f) ? theme.StatusPalette.Warning : theme.StatusPalette.Error);
+		ImGui::PushStyleColor(ImGuiCol_PlotHistogram, barColor);
+		char overlay[96]{};
+		std::snprintf(overlay, sizeof(overlay), "VRAM: %.2f / %.2f GB (%.0f%%)", usedGiB, budgetGiB, frac * 100.0f);
+		ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), overlay);
+		ImGui::PopStyleColor();
+	}
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("active_systems"), "Active LOD Systems"));
+
+	if (ImGui::BeginTable("##StreamLODQuickToggles", 2, ImGuiTableFlags_SizingStretchSame)) {
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox(T(TKEY("quick_trees"), "Distant Trees"), &settings.EnableTreeImpostors);
+		ImGui::TableNextColumn();
+		if (ImGui::Checkbox(T(TKEY("quick_trees_3d"), "Near 3D Trees"), &settings.EnableTree3DMeshes)) {
+			MarkPresetCustomIfDiverged();
+		}
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox(T(TKEY("quick_terrain"), "Distant Terrain"), &settings.EnableTerrainLOD);
+		ImGui::TableNextColumn();
+		ImGui::Checkbox(T(TKEY("quick_objects"), "Static Objects"), &settings.EnableStaticObjectLOD);
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox(T(TKEY("quick_lights"), "Distant Night Lights"), &settings.EnableDistantLights);
+		ImGui::TableNextColumn();
+		ImGui::Checkbox(T(TKEY("quick_vfx"), "Distant Effects (Waterfalls & Fire)"), &settings.EnableDistantVfx);
+		ImGui::EndTable();
+	}
+
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("advanced"), "Advanced"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		static constexpr const char* kDepthPrepassLabels[] = {
+			"Off (Fastest)",
+			"Terrain & Trees Only",
+			"Terrain, Trees & Large Occluders (Recommended)",
+			"Full (All Objects)"
+		};
+		int depthPrepassIdx = static_cast<int>(GetEffectiveDepthPrepassMode());
+		if (ImGui::Combo(T(TKEY("depth_prepass_mode"), "Depth Prepass Mode"), &depthPrepassIdx, kDepthPrepassLabels, 4)) {
+			settings.DepthPrepassMode = static_cast<uint32_t>(std::clamp(depthPrepassIdx, 0, 3));
+			settings.EnableDepthPrepass = (settings.DepthPrepassMode > 0u);
+			MarkPresetCustomIfDiverged();
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("depth_prepass_mode_tooltip"),
+								  "Controls what Stream LOD writes during Skyrim's depth prepass before volumetric mist, godrays, clouds, and SSGI.\n"
+								  "Large Occluders (Recommended) occludes volumetric effects behind distant mountains, forts, terrain, and forests with minimal GPU cost."));
+		}
+
+		if (ImGui::SliderFloat(T(TKEY("max_distance"), "Max Render Distance"), &settings.MaxRenderDistance, 8192.0f, 524288.0f, "%.0f units")) {
+			MarkPresetCustomIfDiverged();
+		}
+		ImGui::SliderFloat(T(TKEY("min_pixel_size"), "Min Projected Size"), &settings.MinPixelSize, 0.0f, 16.0f, "%.1f px");
+
+		ImGui::Checkbox(T(TKEY("frustum_cull"), "Frustum Culling"), &settings.EnableFrustumCulling);
+		ImGui::Checkbox(T(TKEY("active_cell_cull"), "Active Cell Handoff Culling"), &settings.EnableActiveCellCulling);
+		ImGui::Checkbox(T(TKEY("hiz_cull"), "Hi-Z Occlusion Culling"), &settings.EnableHiZCulling);
+		ImGui::BeginDisabled(!settings.EnableHiZCulling);
+		ImGui::SliderFloat(T(TKEY("occlusion_bias"), "Hi-Z Occlusion Bias"), &settings.OcclusionBias, 0.0f, 0.02f, "%.4f");
+		ImGui::EndDisabled();
+
+		ImGui::Checkbox(T(TKEY("reflections"), "Render in Water Reflections"), &settings.EnableReflectionsPass);
+		if (ImGui::Checkbox(T(TKEY("enable_bos"), "Honor Base Object Swapper (*_SWAP.ini)"), &settings.EnableBosSwaps)) {
+			worldspaceDirty_ = true;
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("enable_bos_tooltip"),
+								  "Applies Base Object Swapper [References], [Forms], and [Transforms] rules directly to Stream LOD placements."));
+		}
+		if (ImGui::Checkbox(T(TKEY("enable_rules"), "Enable External JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
+			staticConfigDirty_ = true;
+		}
+		ImGui::TreePop();
+	}
+}
+
+void StreamLOD::DrawTreesTab()
+{
+	ImGui::Spacing();
+	ImGui::Checkbox(T(TKEY("enable_tree_impostors"), "Enable Distant Tree LOD"), &settings.EnableTreeImpostors);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_tree_impostors_tooltip"),
+							  "Renders distant forests via 360-degree octahedral tree impostors baked directly from your installed tree mods."));
 	}
 
 	static constexpr const char* kQualityLabels[] = {
-		"Performance (256x256, 6x6 grid)",
-		"Balanced (512x512, 8x8 grid)",
-		"High (1024x1024, 12x12 grid)"
+		"Performance (256px, 6x6 views)",
+		"Balanced (512px, 8x8 views)",
+		"High (1024px, 12x12 views)"
 	};
+	ImGui::BeginDisabled(!settings.EnableTreeImpostors);
 	int qualityIdx = static_cast<int>(std::min(settings.ImpostorQualityPreset, 2u));
 	if (ImGui::Combo(T(TKEY("impostor_quality"), "Impostor Quality"), &qualityIdx, kQualityLabels, 3)) {
 		settings.ImpostorQualityPreset = static_cast<uint32_t>(qualityIdx);
 		bakerConfigDirty_ = true;
+		MarkPresetCustomIfDiverged();
 	}
+	ImGui::EndDisabled();
 
-	int maxSlicesInt = static_cast<int>(settings.MaxImpostorSlices);
-	const char* slicesFmt = (maxSlicesInt == 0) ? "Unlimited (up to 2048)" : "%d";
-	if (ImGui::SliderInt(T(TKEY("max_slices"), "Max Unique Tree Slices (0 = Unlimited)"), &maxSlicesInt, 0, 1024, slicesFmt)) {
-		if (maxSlicesInt > 0 && maxSlicesInt < 64) {
-			maxSlicesInt = (settings.MaxImpostorSlices == 0u) ? 64 : 0;
-		}
-		settings.MaxImpostorSlices = static_cast<uint32_t>(maxSlicesInt);
+	ImGui::Spacing();
+	if (ImGui::Checkbox(T(TKEY("enable_tree_3d"), "Enable Near 3D Tree Meshes"), &settings.EnableTree3DMeshes)) {
+		MarkPresetCustomIfDiverged();
 	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		bakerConfigDirty_ = true;
-	}
-
-	int bakesPerFrame = static_cast<int>(settings.MaxBakesPerFrame);
-	if (ImGui::SliderInt(T(TKEY("bakes_per_frame"), "Max GPU Bakes / Frame"), &bakesPerFrame, 1, 8)) {
-		settings.MaxBakesPerFrame = static_cast<uint32_t>(bakesPerFrame);
-	}
-
-	ImGui::Checkbox(T(TKEY("prewarm_worldspace"), "Pre-warm Current Worldspace Faster"), &settings.PrewarmCurrentWorldspace);
-	ImGui::SliderFloat(T(TKEY("min_tree_span"), "Min Tree Extent (units)"), &settings.MinTreeSpan, 0.0f, 500.0f, "%.0f");
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		bakerConfigDirty_ = true;
-		tree3DConfigDirty_ = true;
-	}
-	ImGui::SliderFloat(T(TKEY("alpha_cutoff"), "Impostor Alpha Cutoff"), &settings.ImpostorAlphaCutoff, 0.1f, 0.85f, "%.2f");
-	ImGui::SliderFloat(T(TKEY("parallax_strength"), "Depth Parallax Strength"), &settings.ImpostorParallaxStrength, 0.0f, 1.5f, "%.2f");
-	ImGui::SliderFloat(T(TKEY("fade_in_sec"), "Slice Fade-In Duration"), &settings.ImpostorFadeInSeconds, 0.05f, 1.5f, "%.2f s");
-	const char* cellFadeFmt = (settings.ActiveCellFadeSeconds <= 0.005f) ? "Off (Instant Cut)" : "%.2f s";
-	ImGui::SliderFloat(T(TKEY("active_cell_fade"), "Active Cell Handoff Fade"), &settings.ActiveCellFadeSeconds, 0.0f, 1.0f, cellFadeFmt);
-
-	ImGui::SeparatorText(T(TKEY("m1b_3d_trees"), "Milestone 1b — Tier-0 Near-Ring 3D Tree Mesh LOD"));
-	ImGui::Checkbox(T(TKEY("enable_tree_3d"), "Enable Near-Ring 3D Tree LOD"), &settings.EnableTree3DMeshes);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_tree_3d_tooltip"),
-							  "Renders QEM-simplified 3D tree meshes for the near ring outside loaded cells and cross-fades smoothly into octahedral impostors. Set distance or model budget to 0 for Unlimited."));
+							  "Renders simplified 3D tree meshes just outside loaded cells and cross-fades smoothly into distant tree impostors."));
 	}
+
 	ImGui::BeginDisabled(!settings.EnableTree3DMeshes);
 	const char* distFmt = (settings.Tree3DMaxDistance <= 0.0f) ? "Unlimited (Full Distance)" : "%.0f units";
 	float dist3D = settings.Tree3DMaxDistance;
-	if (ImGui::SliderFloat(T(TKEY("tree_3d_dist"), "3D Tree LOD Distance (0 = Unlimited)"), &dist3D, 0.0f, 64000.0f, distFmt)) {
+	if (ImGui::SliderFloat(T(TKEY("tree_3d_dist"), "3D Tree Distance (0 = Unlimited)"), &dist3D, 0.0f, 64000.0f, distFmt)) {
 		if (dist3D > 0.0f && dist3D < 8192.0f) {
 			dist3D = (settings.Tree3DMaxDistance <= 0.0f) ? 8192.0f : 0.0f;
 		}
 		settings.Tree3DMaxDistance = dist3D;
+		MarkPresetCustomIfDiverged();
 	}
-	ImGui::SliderFloat(T(TKEY("tree_3d_fade"), "3D / Impostor Cross-Fade Width"), &settings.Tree3DFadeWidth, 512.0f, 12288.0f, "%.0f units");
-	float triPct = settings.Tree3DTriangleRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("tree_3d_ratio"), "3D Tree Triangle Budget"), &triPct, 15.0f, 100.0f, "%.0f%%")) {
-		settings.Tree3DTriangleRatio = std::clamp(triPct / 100.0f, 0.15f, 1.0f);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		tree3DConfigDirty_ = true;
-	}
-	int max3DModels = static_cast<int>(settings.MaxTree3DModels);
-	const char* modelsFmt = (max3DModels == 0) ? "Unlimited (All Species)" : "%d";
-	if (ImGui::SliderInt(T(TKEY("tree_3d_max_models"), "Max Resident 3D Tree Models (0 = Unlimited)"), &max3DModels, 0, 512, modelsFmt)) {
-		if (max3DModels > 0 && max3DModels < 16) {
-			max3DModels = (settings.MaxTree3DModels == 0u) ? 16 : 0;
-		}
-		settings.MaxTree3DModels = static_cast<uint32_t>(max3DModels);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		tree3DConfigDirty_ = true;
-	}
-	ImGui::Checkbox(T(TKEY("tree_3d_reflections"), "Render 3D Trees in Water Reflections"), &settings.RenderTree3DInReflections);
 	ImGui::EndDisabled();
 
-	ImGui::SeparatorText(T(TKEY("m2_terrain"), "Milestone 2 — GPU Terrain Clipmap (CDLOD) + RVT"));
-	ImGui::Checkbox(T(TKEY("enable_terrain_lod"), "Enable GPU Terrain Clipmap LOD"), &settings.EnableTerrainLOD);
-	ImGui::BeginDisabled(!settings.EnableTerrainLOD);
-	ImGui::Checkbox(T(TKEY("suppress_btr"), "Suppress Native Terrain LOD (.btr)"), &settings.SuppressVanillaTerrainLOD);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("suppress_btr_tooltip"),
-							  "Hides Skyrim's offline .btr distant terrain once the runtime heightmap atlas is ready (preserves World Map and distant water)."));
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("advanced"), "Advanced"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::Checkbox(T(TKEY("suppress_btt"), "Suppress Native Tree LOD (.btt)"), &settings.SuppressVanillaTreeLOD);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("suppress_btt_tooltip"),
+								  "Hides Skyrim's offline .btt distant tree billboards while Stream LOD trees are active."));
+		}
+
+		ImGui::BeginDisabled(!settings.EnableTree3DMeshes);
+		ImGui::SliderFloat(T(TKEY("tree_3d_fade"), "3D / Impostor Cross-Fade Width"), &settings.Tree3DFadeWidth, 512.0f, 12288.0f, "%.0f units");
+		float triPct = settings.Tree3DTriangleRatio * 100.0f;
+		if (ImGui::SliderFloat(T(TKEY("tree_3d_ratio"), "3D Tree Triangle Budget"), &triPct, 15.0f, 100.0f, "%.0f%%")) {
+			settings.Tree3DTriangleRatio = std::clamp(triPct / 100.0f, 0.15f, 1.0f);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			tree3DConfigDirty_ = true;
+		}
+		int max3DModels = static_cast<int>(settings.MaxTree3DModels);
+		const char* modelsFmt = (max3DModels == 0) ? "Unlimited (All Species)" : "%d";
+		if (ImGui::SliderInt(T(TKEY("tree_3d_max_models"), "Max Resident 3D Tree Models (0 = Unlimited)"), &max3DModels, 0, 512, modelsFmt)) {
+			if (max3DModels > 0 && max3DModels < 16) {
+				max3DModels = (settings.MaxTree3DModels == 0u) ? 16 : 0;
+			}
+			settings.MaxTree3DModels = static_cast<uint32_t>(max3DModels);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			tree3DConfigDirty_ = true;
+		}
+		ImGui::Checkbox(T(TKEY("tree_3d_reflections"), "Render 3D Trees in Water Reflections"), &settings.RenderTree3DInReflections);
+		ImGui::EndDisabled();
+
+		ImGui::Separator();
+
+		int maxSlicesInt = static_cast<int>(settings.MaxImpostorSlices);
+		const char* slicesFmt = (maxSlicesInt == 0) ? "Unlimited (up to 2048)" : "%d";
+		if (ImGui::SliderInt(T(TKEY("max_slices"), "Max Unique Tree Impostors (0 = Unlimited)"), &maxSlicesInt, 0, 1024, slicesFmt)) {
+			if (maxSlicesInt > 0 && maxSlicesInt < 64) {
+				maxSlicesInt = (settings.MaxImpostorSlices == 0u) ? 64 : 0;
+			}
+			settings.MaxImpostorSlices = static_cast<uint32_t>(maxSlicesInt);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			bakerConfigDirty_ = true;
+		}
+
+		int bakesPerFrame = static_cast<int>(settings.MaxBakesPerFrame);
+		if (ImGui::SliderInt(T(TKEY("bakes_per_frame"), "Max GPU Bakes / Frame"), &bakesPerFrame, 1, 8)) {
+			settings.MaxBakesPerFrame = static_cast<uint32_t>(bakesPerFrame);
+		}
+		ImGui::SliderFloat(T(TKEY("min_tree_span"), "Min Tree Extent"), &settings.MinTreeSpan, 0.0f, 500.0f, "%.0f units");
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			bakerConfigDirty_ = true;
+			tree3DConfigDirty_ = true;
+		}
+		ImGui::SliderFloat(T(TKEY("alpha_cutoff"), "Impostor Alpha Cutoff"), &settings.ImpostorAlphaCutoff, 0.1f, 0.85f, "%.2f");
+		ImGui::SliderFloat(T(TKEY("parallax_strength"), "Depth Parallax Strength"), &settings.ImpostorParallaxStrength, 0.0f, 1.5f, "%.2f");
+		ImGui::SliderFloat(T(TKEY("fade_in_sec"), "Slice Fade-In Duration"), &settings.ImpostorFadeInSeconds, 0.05f, 1.5f, "%.2f s");
+		const char* cellFadeFmt = (settings.ActiveCellFadeSeconds <= 0.005f) ? "Off (Instant Cut)" : "%.2f s";
+		ImGui::SliderFloat(T(TKEY("active_cell_fade"), "Active Cell Handoff Fade"), &settings.ActiveCellFadeSeconds, 0.0f, 1.0f, cellFadeFmt);
+
+		ImGui::TreePop();
 	}
-	ImGui::Checkbox(T(TKEY("enable_terrain_rvt"), "Enable Runtime Virtual Texturing (RVT)"), &settings.EnableTerrainRvt);
+}
+
+void StreamLOD::DrawTerrainTab()
+{
+	ImGui::Spacing();
+	ImGui::Checkbox(T(TKEY("enable_terrain_lod"), "Enable Distant Terrain LOD"), &settings.EnableTerrainLOD);
+
+	ImGui::BeginDisabled(!settings.EnableTerrainLOD);
+
 	static constexpr const char* kClipmapGridLabels[] = {
 		"Compact (128x128)",
-		"Balanced (256x256, 2x sharper)",
-		"High (512x512, 4x sharper)"
+		"Balanced (256x256)",
+		"High (512x512)"
 	};
 	int clipmapIdx = (settings.TerrainClipmapGridSize >= 384u) ? 2 : ((settings.TerrainClipmapGridSize >= 192u) ? 1 : 0);
 	if (ImGui::Combo(T(TKEY("terrain_clipmap_quality"), "Terrain Mesh Quality"), &clipmapIdx, kClipmapGridLabels, 3)) {
 		settings.TerrainClipmapGridSize = (clipmapIdx == 2) ? 512u : ((clipmapIdx == 1) ? 256u : 128u);
 		terrainConfigDirty_ = true;
+		MarkPresetCustomIfDiverged();
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("terrain_clipmap_quality_tooltip"),
-							  "Frustum-culled CDLOD ring density. High (512x512) gives 16x more triangles on distant mountain peaks and eliminates mesh poking through mountain rock meshes."));
+							  "Controls distant terrain mesh density. High (512x512) preserves sharp mountain peaks and ridges across the horizon."));
 	}
+
 	static constexpr const char* kMacroAtlasLabels[] = {
-		"Auto (4K large / 2K small)",
+		"Auto (4K Large / 2K Small)",
 		"Balanced (2048x2048)",
 		"High (4096x4096)",
 		"Off"
 	};
 	int macroIdx = static_cast<int>(std::min(settings.TerrainMacroAtlasMode, 3u));
-	if (ImGui::Combo(T(TKEY("terrain_macro_atlas"), "Global Horizon Macro Atlas"), &macroIdx, kMacroAtlasLabels, 4)) {
+	if (ImGui::Combo(T(TKEY("terrain_macro_atlas"), "Horizon Texture Atlas"), &macroIdx, kMacroAtlasLabels, 4)) {
 		settings.TerrainMacroAtlasMode = static_cast<uint32_t>(std::clamp(macroIdx, 0, 3));
 		terrainConfigDirty_ = true;
+		MarkPresetCustomIfDiverged();
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("terrain_macro_atlas_tooltip"),
-							  "Tier-2 whole-worldspace baked LTEX/PBR atlas covering 100% of the continent out to the farthest horizon with zero fade-out and zero evictions."));
+							  "Whole-worldspace baked landscape atlas covering distant terrain all the way to the horizon."));
 	}
-	if (ImGui::Checkbox(T(TKEY("enable_near_terrain_rvt"), "Enable Near-Ring High-Res RVT (1x1 Cell)"), &settings.EnableNearTerrainRvt)) {
-		terrainConfigDirty_ = true;
-	}
-	static constexpr const char* kNearRvtResLabels[] = { "Balanced (256x256, 16u/texel)", "High (512x512, 8u/texel)" };
-	int nearResIdx = (settings.TerrainNearRvtResolution >= 384u) ? 1 : 0;
-	if (ImGui::Combo(T(TKEY("terrain_near_rvt_res"), "Near RVT Page Resolution"), &nearResIdx, kNearRvtResLabels, 2)) {
-		settings.TerrainNearRvtResolution = (nearResIdx == 1) ? 512u : 256u;
-		terrainConfigDirty_ = true;
-	}
-	ImGui::SliderFloat(T(TKEY("terrain_micro_detail"), "Steep-Slope & Snow Micro-Detail"), &settings.TerrainMicroDetailStrength, 0.0f, 1.25f, "%.2f");
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		terrainConfigDirty_ = true;
-	}
-	ImGui::Checkbox(T(TKEY("enable_distant_water"), "Render StreamLOD Distant Ocean Plane"), &settings.EnableDistantWater);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("enable_distant_water_tooltip"),
-							  "Optional distant ocean plane below default water height. Leave off while vanilla BSWaterShader distant water is active."));
-	}
-	int rvtBakes = static_cast<int>(settings.TerrainRvtBakesPerFrame);
-	if (ImGui::SliderInt(T(TKEY("terrain_rvt_bakes"), "RVT Page Bakes / Frame"), &rvtBakes, 1, 16)) {
-		settings.TerrainRvtBakesPerFrame = static_cast<uint32_t>(rvtBakes);
-	}
-	int rvtPages = static_cast<int>(settings.TerrainRvtPageCount);
-	if (ImGui::SliderInt(T(TKEY("terrain_rvt_pages"), "RVT Physical Page Pool"), &rvtPages, 64, 512)) {
-		settings.TerrainRvtPageCount = static_cast<uint32_t>(rvtPages);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		terrainConfigDirty_ = true;
-	}
-	ImGui::EndDisabled();
 
-	ImGui::SeparatorText(T(TKEY("m3_statics"), "Milestone 3 — GPU-Instanced Static Object LOD"));
-	ImGui::Checkbox(T(TKEY("enable_static_lod"), "Enable GPU Static Object LOD"), &settings.EnableStaticObjectLOD);
-	ImGui::BeginDisabled(!settings.EnableStaticObjectLOD);
-	ImGui::Checkbox(T(TKEY("suppress_bto"), "Suppress Native Object LOD (.bto)"), &settings.SuppressVanillaObjectLOD);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("suppress_bto_tooltip"),
-							  "Hides Skyrim's offline .bto mountains, cliffs, and architecture once StreamLOD static models are resident (preserves Skylighting occlusion)."));
+	if (ImGui::Checkbox(T(TKEY("enable_near_terrain_rvt"), "High-Res Near Terrain Textures"), &settings.EnableNearTerrainRvt)) {
+		terrainConfigDirty_ = true;
+		MarkPresetCustomIfDiverged();
 	}
-	int maxStaticModels = static_cast<int>(settings.MaxStaticModels);
-	const char* staticModelsFmt = (maxStaticModels == 0) ? "Unlimited (up to 4096)" : "%d";
-	if (ImGui::SliderInt(T(TKEY("static_max_models"), "Max Static Models (0 = Unlimited)"), &maxStaticModels, 0, 4096, staticModelsFmt)) {
-		if (maxStaticModels > 0 && maxStaticModels < 32) {
-			maxStaticModels = (settings.MaxStaticModels == 0u) ? 32 : 0;
-		}
-		settings.MaxStaticModels = static_cast<uint32_t>(maxStaticModels);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		staticConfigDirty_ = true;
-	}
-	float staticTriPct = settings.StaticTriangleRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("static_tri_ratio"), "Static Near Triangle Budget"), &staticTriPct, 10.0f, 100.0f, "%.0f%%")) {
-		settings.StaticTriangleRatio = std::clamp(staticTriPct / 100.0f, 0.10f, 1.0f);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		staticConfigDirty_ = true;
-	}
-	const char* farLodDistFmt = (settings.StaticFarLodDistance <= 0.0f) ? "Off (Near LOD0)" : "%.0f units";
-	float farLodDist = settings.StaticFarLodDistance;
-	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Static Mid LOD1 Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
-		if (farLodDist > 0.0f && farLodDist < 8192.0f) {
-			farLodDist = (settings.StaticFarLodDistance <= 0.0f) ? 8192.0f : 0.0f;
-		}
-		settings.StaticFarLodDistance = farLodDist;
-	}
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("static_far_lod_dist_tooltip"),
-							  "Static meshes closer than this render at full Near LOD0 detail; mid-distance instances seamlessly use the border-locked Mid LOD1 index buffer."));
-	}
-	float staticFarTriPct = settings.StaticFarLodRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Static Mid LOD1 Triangle Budget"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
-		settings.StaticFarLodRatio = std::clamp(staticFarTriPct / 100.0f, 0.10f, 1.0f);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		staticConfigDirty_ = true;
-	}
-	const char* ultraFarDistFmt = (settings.StaticUltraFarLodDistance <= 0.0f) ? "Off" : "%.0f units";
-	float ultraFarDist = settings.StaticUltraFarLodDistance;
-	if (ImGui::SliderFloat(T(TKEY("static_ultrafar_lod_dist"), "Static Ultra-Far LOD2 Distance (0 = Off)"), &ultraFarDist, 0.0f, 262144.0f, ultraFarDistFmt)) {
-		if (ultraFarDist > 0.0f && ultraFarDist < 16384.0f) {
-			ultraFarDist = (settings.StaticUltraFarLodDistance <= 0.0f) ? 16384.0f : 0.0f;
-		}
-		settings.StaticUltraFarLodDistance = ultraFarDist;
-	}
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("static_ultrafar_lod_dist_tooltip"),
-							  "Horizon-distance static meshes (distant skyline mountains & castles beyond this range) switch to Ultra-Far LOD2 indices, sharing the same 24-byte packed vertex buffer."));
-	}
-	float staticUltraFarTriPct = settings.StaticUltraFarLodRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("static_ultrafar_tri_ratio"), "Static Ultra-Far LOD2 Triangle Budget"), &staticUltraFarTriPct, 5.0f, 60.0f, "%.0f%%")) {
-		settings.StaticUltraFarLodRatio = std::clamp(staticUltraFarTriPct / 100.0f, 0.05f, 0.60f);
-	}
-	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		staticConfigDirty_ = true;
-	}
-	ImGui::SliderFloat(T(TKEY("static_occluder_min_rad"), "Depth Occluder Min Radius"), &settings.StaticOccluderMinRadius, 64.0f, 2048.0f, "%.0f units");
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("static_occluder_min_rad_tooltip"),
-							  "Minimum world-space bounding radius for static meshes included in Occluder-Only Depth Prepass (Mode 2). Larger values keep only mountains, cliffs, and castles."));
-	}
-	const char* staticDistFmt = (settings.StaticMaxDistance <= 0.0f) ? "Unlimited (Full Distance)" : "%.0f units";
-	float staticDist = settings.StaticMaxDistance;
-	if (ImGui::SliderFloat(T(TKEY("static_max_dist"), "Static LOD Max Distance (0 = Unlimited)"), &staticDist, 0.0f, 524288.0f, staticDistFmt)) {
-		if (staticDist > 0.0f && staticDist < 8192.0f) {
-			staticDist = (settings.StaticMaxDistance <= 0.0f) ? 8192.0f : 0.0f;
-		}
-		settings.StaticMaxDistance = staticDist;
-	}
-	ImGui::SliderFloat(T(TKEY("static_min_px"), "Static Min Projected Size"), &settings.StaticMinPixelSize, 0.0f, 16.0f, "%.1f px");
-	if (ImGui::Checkbox(T(TKEY("static_prefer_authored"), "Prefer Authored _lod_0.nif (MNAM)"), &settings.PreferAuthoredStaticLod)) {
-		staticConfigDirty_ = true;
-	}
-	ImGui::Checkbox(T(TKEY("static_reflections"), "Render Static Objects in Water Reflections"), &settings.RenderStaticsInReflections);
-	ImGui::EndDisabled();
-
-	ImGui::SeparatorText(T(TKEY("m5_dynamic"), "Milestone 5 — Dynamic LOD (Lights, VFX & Rules)"));
-	if (ImGui::Checkbox(T(TKEY("enable_rules"), "Enable External JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
-		staticConfigDirty_ = true;
-	}
-	ImGui::Checkbox(T(TKEY("enable_distant_lights"), "Enable Distant Point Lights (Night Glow)"), &settings.EnableDistantLights);
-	ImGui::BeginDisabled(!settings.EnableDistantLights);
-	ImGui::SliderFloat(T(TKEY("distant_lights_dist"), "Distant Lights Max Distance"), &settings.DistantLightsMaxDistance, 16384.0f, 320000.0f, "%.0f units");
-	ImGui::SliderFloat(T(TKEY("distant_lights_int"), "Distant Lights Intensity"), &settings.DistantLightsIntensity, 0.0f, 3.0f, "%.2f");
-	ImGui::SliderFloat(T(TKEY("distant_lights_size"), "Distant Lights Glow Size"), &settings.DistantLightsSize, 0.4f, 2.5f, "%.2f");
-	ImGui::EndDisabled();
-
-	ImGui::Checkbox(T(TKEY("enable_distant_vfx"), "Enable Distant VFX (Waterfalls, Fire & Smoke)"), &settings.EnableDistantVfx);
-	ImGui::BeginDisabled(!settings.EnableDistantVfx);
-	ImGui::SliderFloat(T(TKEY("distant_vfx_dist"), "Distant VFX Max Distance"), &settings.DistantVfxMaxDistance, 16384.0f, 320000.0f, "%.0f units");
-	ImGui::SliderFloat(T(TKEY("distant_vfx_alpha"), "Distant VFX Opacity Scale"), &settings.DistantVfxAlpha, 0.0f, 1.5f, "%.2f");
-	ImGui::EndDisabled();
-
-	ImGui::SeparatorText(T(TKEY("m6_ecosystem"), "Milestone 6 — Cities, Borderlands, Ecosystem & World Map"));
-	if (ImGui::Checkbox(T(TKEY("child_parent_lod"), "Composite Parent Worldspace LOD Inside Walled Cities"), &settings.EnableChildWorldspaceParentLOD)) {
-		worldspaceDirty_ = true;
-	}
-	ImGui::Checkbox(T(TKEY("coverage_aware_suppression"), "Preserve Borderland .btr/.bto Outside LAND (e.g. Beyond Skyrim: Bruma)"), &settings.EnableCoverageAwareVanillaSuppression);
-	if (ImGui::Checkbox(T(TKEY("live_terrain_shadows"), "Feed M2 Heightmap to Terrain Shadows (Zero Offline Heightmaps)"), &settings.EnableLiveTerrainShadowsFeed)) {
+	if (ImGui::Checkbox(T(TKEY("live_terrain_shadows"), "Feed Live Heightmap to Terrain Shadows"), &settings.EnableLiveTerrainShadowsFeed)) {
 		terrainShadowsFedAtlasGen_ = 0u;
 		if (!settings.EnableLiveTerrainShadowsFeed) {
 			streamlod::host::ClearTerrainShadowsLiveHeightmap();
 			terrainShadowsLiveActive_ = false;
 		}
 	}
-	if (settings.EnableLiveTerrainShadowsFeed) {
-		if (ImGui::Checkbox(T(TKEY("prefer_live_ts"), "Prefer Live StreamLOD Heightmap Over Disk .dds"), &settings.PreferLiveTerrainShadowsOverDisk)) {
-			terrainShadowsFedAtlasGen_ = 0u;
-		}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("live_terrain_shadows_tooltip"),
+							  "Supplies Stream LOD's 16-bit world heightmap directly to Terrain Shadows on every worldspace with zero offline heightmap files."));
 	}
-	if (ImGui::Checkbox(T(TKEY("enable_seasons"), "Enable Seasons of Skyrim Runtime Swaps"), &settings.EnableSeasonsOfSkyrim)) {
+
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("advanced"), "Advanced"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::Checkbox(T(TKEY("suppress_btr"), "Suppress Native Terrain LOD (.btr)"), &settings.SuppressVanillaTerrainLOD);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("suppress_btr_tooltip"),
+								  "Hides Skyrim's offline .btr distant terrain once the live heightmap atlas is ready."));
+		}
+
+		ImGui::Checkbox(T(TKEY("enable_terrain_rvt"), "Enable Virtual Texturing (RVT)"), &settings.EnableTerrainRvt);
+
+		ImGui::BeginDisabled(!settings.EnableNearTerrainRvt);
+		static constexpr const char* kNearRvtResLabels[] = { "Balanced (256x256)", "High (512x512)" };
+		int nearResIdx = (settings.TerrainNearRvtResolution >= 384u) ? 1 : 0;
+		if (ImGui::Combo(T(TKEY("terrain_near_rvt_res"), "Near RVT Page Resolution"), &nearResIdx, kNearRvtResLabels, 2)) {
+			settings.TerrainNearRvtResolution = (nearResIdx == 1) ? 512u : 256u;
+			terrainConfigDirty_ = true;
+			MarkPresetCustomIfDiverged();
+		}
+		ImGui::EndDisabled();
+
+		ImGui::SliderFloat(T(TKEY("terrain_micro_detail"), "Steep-Slope & Snow Micro-Detail"), &settings.TerrainMicroDetailStrength, 0.0f, 1.25f, "%.2f");
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			terrainConfigDirty_ = true;
+		}
+
+		int rvtPages = static_cast<int>(settings.TerrainRvtPageCount);
+		if (ImGui::SliderInt(T(TKEY("terrain_rvt_pages"), "RVT Physical Page Pool"), &rvtPages, 64, 512)) {
+			settings.TerrainRvtPageCount = static_cast<uint32_t>(rvtPages);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			terrainConfigDirty_ = true;
+		}
+
+		int rvtBakes = static_cast<int>(settings.TerrainRvtBakesPerFrame);
+		if (ImGui::SliderInt(T(TKEY("terrain_rvt_bakes"), "RVT Page Bakes / Frame"), &rvtBakes, 1, 16)) {
+			settings.TerrainRvtBakesPerFrame = static_cast<uint32_t>(rvtBakes);
+		}
+
+		if (settings.EnableLiveTerrainShadowsFeed) {
+			if (ImGui::Checkbox(T(TKEY("prefer_live_ts"), "Prefer Live Heightmap Over Disk .dds"), &settings.PreferLiveTerrainShadowsOverDisk)) {
+				terrainShadowsFedAtlasGen_ = 0u;
+			}
+		}
+
+		ImGui::Checkbox(T(TKEY("enable_distant_water"), "Render Distant Ocean Plane"), &settings.EnableDistantWater);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("enable_distant_water_tooltip"),
+								  "Optional distant ocean plane below water height. Leave off while vanilla distant water is active."));
+		}
+
+		ImGui::Checkbox(T(TKEY("world_map_lod"), "Render Terrain in 3D World Map (Opt-In)"), &settings.EnableWorldMapLOD);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("world_map_lod_tooltip"),
+								  "Replaces 3D World Map terrain with Stream LOD's terrain atlas. Off by default to preserve authored world map mods; useful for new-land mods without map LOD."));
+		}
+
+		ImGui::TreePop();
+	}
+
+	ImGui::EndDisabled();
+}
+
+void StreamLOD::DrawObjectsTab()
+{
+	ImGui::Spacing();
+	ImGui::Checkbox(T(TKEY("enable_static_lod"), "Enable Static Object LOD"), &settings.EnableStaticObjectLOD);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_static_lod_tooltip"),
+							  "Renders distant mountains, cliffs, castles, towns, and architecture using GPU-instanced 3-tier LOD meshes."));
+	}
+
+	ImGui::BeginDisabled(!settings.EnableStaticObjectLOD);
+
+	const char* staticDistFmt = (settings.StaticMaxDistance <= 0.0f) ? "Unlimited (Full Distance)" : "%.0f units";
+	float staticDist = settings.StaticMaxDistance;
+	if (ImGui::SliderFloat(T(TKEY("static_max_dist"), "Max Object Distance (0 = Unlimited)"), &staticDist, 0.0f, 524288.0f, staticDistFmt)) {
+		if (staticDist > 0.0f && staticDist < 8192.0f) {
+			staticDist = (settings.StaticMaxDistance <= 0.0f) ? 8192.0f : 0.0f;
+		}
+		settings.StaticMaxDistance = staticDist;
+	}
+
+	float staticTriPct = settings.StaticTriangleRatio * 100.0f;
+	if (ImGui::SliderFloat(T(TKEY("static_tri_ratio"), "Near Detail Triangle Budget"), &staticTriPct, 10.0f, 100.0f, "%.0f%%")) {
+		settings.StaticTriangleRatio = std::clamp(staticTriPct / 100.0f, 0.10f, 1.0f);
+		MarkPresetCustomIfDiverged();
+	}
+	if (ImGui::IsItemDeactivatedAfterEdit()) {
+		staticConfigDirty_ = true;
+	}
+
+	const char* farLodDistFmt = (settings.StaticFarLodDistance <= 0.0f) ? "Off (Full Near Detail)" : "%.0f units";
+	float farLodDist = settings.StaticFarLodDistance;
+	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Mid-Range LOD Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
+		if (farLodDist > 0.0f && farLodDist < 8192.0f) {
+			farLodDist = (settings.StaticFarLodDistance <= 0.0f) ? 8192.0f : 0.0f;
+		}
+		settings.StaticFarLodDistance = farLodDist;
+		MarkPresetCustomIfDiverged();
+	}
+
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("advanced"), "Advanced"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::Checkbox(T(TKEY("suppress_bto"), "Suppress Native Object LOD (.bto)"), &settings.SuppressVanillaObjectLOD);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("suppress_bto_tooltip"),
+								  "Hides Skyrim's offline .bto object LOD once Stream LOD static models are resident (preserves Skylighting occlusion)."));
+		}
+
+		int maxStaticModels = static_cast<int>(settings.MaxStaticModels);
+		const char* staticModelsFmt = (maxStaticModels == 0) ? "Unlimited (up to 4096)" : "%d";
+		if (ImGui::SliderInt(T(TKEY("static_max_models"), "Max Static Models (0 = Unlimited)"), &maxStaticModels, 0, 4096, staticModelsFmt)) {
+			if (maxStaticModels > 0 && maxStaticModels < 32) {
+				maxStaticModels = (settings.MaxStaticModels == 0u) ? 32 : 0;
+			}
+			settings.MaxStaticModels = static_cast<uint32_t>(maxStaticModels);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			staticConfigDirty_ = true;
+		}
+
+		float staticFarTriPct = settings.StaticFarLodRatio * 100.0f;
+		if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Mid-Range Triangle Budget"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
+			settings.StaticFarLodRatio = std::clamp(staticFarTriPct / 100.0f, 0.10f, 1.0f);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			staticConfigDirty_ = true;
+		}
+
+		const char* ultraFarDistFmt = (settings.StaticUltraFarLodDistance <= 0.0f) ? "Off" : "%.0f units";
+		float ultraFarDist = settings.StaticUltraFarLodDistance;
+		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_lod_dist"), "Far-Horizon LOD Distance (0 = Off)"), &ultraFarDist, 0.0f, 262144.0f, ultraFarDistFmt)) {
+			if (ultraFarDist > 0.0f && ultraFarDist < 16384.0f) {
+				ultraFarDist = (settings.StaticUltraFarLodDistance <= 0.0f) ? 16384.0f : 0.0f;
+			}
+			settings.StaticUltraFarLodDistance = ultraFarDist;
+			MarkPresetCustomIfDiverged();
+		}
+
+		float staticUltraFarTriPct = settings.StaticUltraFarLodRatio * 100.0f;
+		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_tri_ratio"), "Far-Horizon Triangle Budget"), &staticUltraFarTriPct, 5.0f, 60.0f, "%.0f%%")) {
+			settings.StaticUltraFarLodRatio = std::clamp(staticUltraFarTriPct / 100.0f, 0.05f, 0.60f);
+			MarkPresetCustomIfDiverged();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit()) {
+			staticConfigDirty_ = true;
+		}
+
+		if (ImGui::SliderFloat(T(TKEY("static_min_px"), "Min Projected Size"), &settings.StaticMinPixelSize, 0.0f, 16.0f, "%.1f px")) {
+			MarkPresetCustomIfDiverged();
+		}
+		ImGui::SliderFloat(T(TKEY("static_occluder_min_rad"), "Depth Occluder Min Radius"), &settings.StaticOccluderMinRadius, 64.0f, 2048.0f, "%.0f units");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_occluder_min_rad_tooltip"),
+								  "Minimum bounding radius for large static occluders written during the depth prepass (mountains, cliffs, and castles)."));
+		}
+
+		if (ImGui::Checkbox(T(TKEY("static_prefer_authored"), "Prefer Authored _lod_0.nif Meshes"), &settings.PreferAuthoredStaticLod)) {
+			staticConfigDirty_ = true;
+		}
+		ImGui::Checkbox(T(TKEY("static_reflections"), "Render Static Objects in Water Reflections"), &settings.RenderStaticsInReflections);
+
+		ImGui::TreePop();
+	}
+
+	ImGui::EndDisabled();
+}
+
+void StreamLOD::DrawWorldAndEffectsTab()
+{
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("distant_lights_vfx"), "Distant Lights & Effects"));
+
+	ImGui::Checkbox(T(TKEY("enable_distant_lights"), "Enable Distant Night Lights"), &settings.EnableDistantLights);
+	ImGui::BeginDisabled(!settings.EnableDistantLights);
+	ImGui::SliderFloat(T(TKEY("distant_lights_int"), "Light Intensity"), &settings.DistantLightsIntensity, 0.0f, 3.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("distant_lights_size"), "Light Glow Size"), &settings.DistantLightsSize, 0.4f, 2.5f, "%.2f");
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	ImGui::Checkbox(T(TKEY("enable_distant_vfx"), "Enable Distant Effects (Waterfalls, Fire & Smoke)"), &settings.EnableDistantVfx);
+	ImGui::BeginDisabled(!settings.EnableDistantVfx);
+	ImGui::SliderFloat(T(TKEY("distant_vfx_alpha"), "Effects Opacity"), &settings.DistantVfxAlpha, 0.0f, 1.5f, "%.2f");
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("worldspaces_seasons"), "Worldspaces & Seasons"));
+
+	if (ImGui::Checkbox(T(TKEY("child_parent_lod"), "Exterior LOD Inside Walled Cities"), &settings.EnableChildWorldspaceParentLOD)) {
+		worldspaceDirty_ = true;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("child_parent_lod_tooltip"),
+							  "Composites the surrounding parent worldspace LOD when standing inside walled cities such as Solitude or Whiterun."));
+	}
+
+	ImGui::Checkbox(T(TKEY("coverage_aware_suppression"), "Preserve Borderland LOD Outside Playable Area"), &settings.EnableCoverageAwareVanillaSuppression);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("coverage_aware_suppression_tooltip"),
+							  "Keeps authored borderland terrain and objects intact outside playable LAND cells (for example, Cyrodiil borderlands in Beyond Skyrim: Bruma)."));
+	}
+
+	if (ImGui::Checkbox(T(TKEY("enable_seasons"), "Seasons of Skyrim Support"), &settings.EnableSeasonsOfSkyrim)) {
 		worldspaceDirty_ = true;
 	}
 	if (settings.EnableSeasonsOfSkyrim) {
@@ -1048,350 +1497,483 @@ void StreamLOD::DrawSettings()
 			worldspaceDirty_ = true;
 		}
 	}
-	ImGui::Checkbox(T(TKEY("world_map_lod"), "Render M2 Terrain in 3D World Map (Opt-In for Unmapped Mods)"), &settings.EnableWorldMapLOD);
 
-	ImGui::SeparatorText(T(TKEY("m7_grass"), "Milestone 7 — Hybrid Distant Grass LOD"));
-	if (ImGui::Checkbox(T(TKEY("enable_distant_grass"), "Enable Distant Grass LOD (GPU Procedural + .cgid)"), &settings.EnableDistantGrassLOD)) {
-		if (settings.EnableDistantGrassLOD) {
-			grassInitializedAtlasGen_ = 0u;
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("advanced"), "Advanced"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::BeginDisabled(!settings.EnableDistantLights);
+		ImGui::SliderFloat(T(TKEY("distant_lights_dist"), "Distant Lights Max Distance"), &settings.DistantLightsMaxDistance, 16384.0f, 320000.0f, "%.0f units");
+		ImGui::EndDisabled();
+
+		ImGui::BeginDisabled(!settings.EnableDistantVfx);
+		ImGui::SliderFloat(T(TKEY("distant_vfx_dist"), "Distant Effects Max Distance"), &settings.DistantVfxMaxDistance, 16384.0f, 320000.0f, "%.0f units");
+		ImGui::EndDisabled();
+
+		if (ImGui::Checkbox(T(TKEY("enable_rules_world"), "Enable External JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
+			staticConfigDirty_ = true;
 		}
-	}
-	ImGui::BeginDisabled(!settings.EnableDistantGrassLOD);
-	ImGui::Checkbox(T(TKEY("prefer_cgid"), "Use NGIO .cgid Grass Cache When Installed"), &settings.PreferGrassCacheCgid);
-	ImGui::SliderFloat(T(TKEY("grass_max_dist"), "Distant Grass Max Distance"), &settings.DistantGrassMaxDistance, 8192.0f, 56000.0f, "%.0f units");
-	ImGui::SliderFloat(T(TKEY("grass_min_dist"), "Distant Grass Start Distance (0 = Auto)"), &settings.DistantGrassMinDistanceOverride, 0.0f, 20000.0f,
-		settings.DistantGrassMinDistanceOverride <= 0.0f ? "Auto (Active Grass Edge)" : "%.0f units");
-	ImGui::SliderFloat(T(TKEY("grass_density"), "Distant Grass Density"), &settings.DistantGrassDensity, 0.25f, 2.0f, "%.2fx");
-	ImGui::SliderFloat(T(TKEY("grass_height"), "Distant Grass Height Scale"), &settings.DistantGrassHeightScale, 0.5f, 2.0f, "%.2fx");
-	ImGui::SliderFloat(T(TKEY("grass_wind"), "Distant Grass Wind Strength"), &settings.DistantGrassWindStrength, 0.0f, 2.0f, "%.2fx");
-	ImGui::EndDisabled();
-
-	ImGui::SeparatorText(T(TKEY("culling"), "GPU Culling & Passes"));
-	ImGui::Checkbox(T(TKEY("frustum_cull"), "Frustum Culling"), &settings.EnableFrustumCulling);
-	ImGui::Checkbox(T(TKEY("active_cell_cull"), "Active 5x5 Cell Handoff Culling"), &settings.EnableActiveCellCulling);
-	ImGui::Checkbox(T(TKEY("hiz_cull"), "Hi-Z Occlusion Culling"), &settings.EnableHiZCulling);
-	ImGui::SliderFloat(T(TKEY("max_distance"), "Max Render Distance"), &settings.MaxRenderDistance, 8192.0f, 524288.0f, "%.0f");
-	ImGui::SliderFloat(T(TKEY("min_pixel_size"), "Min Projected Size"), &settings.MinPixelSize, 0.0f, 16.0f, "%.1f px");
-	ImGui::SliderFloat(T(TKEY("occlusion_bias"), "Hi-Z Occlusion Bias"), &settings.OcclusionBias, 0.0f, 0.02f, "%.4f");
-	ImGui::Checkbox(T(TKEY("reflections"), "Render in Water Reflections"), &settings.EnableReflectionsPass);
-
-	if (ImGui::CollapsingHeader(T(TKEY("diagnostics"), "Diagnostics & Performance"))) {
-		if (globals::profiler) {
-			globals::profiler->KeepActive();
-		}
-
-		// Gather per-subsystem GPU timings from the live profiler ring.
-		float terrainGpuMs = 0.0f;
-		float staticGpuMs = 0.0f;
-		float tree3DGpuMs = 0.0f;
-		float impostorGpuMs = 0.0f;
-		float dynamicGpuMs = 0.0f;
-		float grassGpuMs = 0.0f;
-		float totalGpuMs = 0.0f;
-		bool anyGpuSample = false;
-		if (globals::profiler) {
-			for (const auto& r : globals::profiler->GetResults()) {
-				if (!r.valid || !IsProfilerPassActive(r.name)) {
-					continue;
-				}
-				anyGpuSample = true;
-				totalGpuMs += r.gpuTimeMs;
-				if (r.name == "StreamLOD::TerrainDepth" || r.name == "StreamLOD::TerrainDraw") {
-					terrainGpuMs += r.gpuTimeMs;
-				} else if (r.name == "StreamLOD::StaticCull" || r.name == "StreamLOD::StaticDepth" || r.name == "StreamLOD::StaticDraw") {
-					staticGpuMs += r.gpuTimeMs;
-				} else if (r.name == "StreamLOD::Tree3DDepth" || r.name == "StreamLOD::Tree3DDraw") {
-					tree3DGpuMs += r.gpuTimeMs;
-				} else if (r.name == "StreamLOD::DistantVfx" || r.name == "StreamLOD::DistantLights") {
-					dynamicGpuMs += r.gpuTimeMs;
-				} else if (r.name == "StreamLOD::DistantGrass") {
-					grassGpuMs += r.gpuTimeMs;
-				} else if (r.name == "StreamLOD::TreeCull" || r.name == "StreamLOD::TreeDepth" || r.name == "StreamLOD::TreeDraw") {
-					impostorGpuMs += r.gpuTimeMs;
-				}
-			}
-		}
-
-		const auto tStats = terrainManager_.GetStats();
-		const auto sStats = staticObjectManager_.GetStats();
-		const auto m3Stats = tree3DManager_.GetStats();
-		const auto bStats = impostorBaker_.GetStats();
-
-		const auto drawTimeCell = [anyGpuSample](float ms) {
-			if (!anyGpuSample) {
-				ImGui::TextDisabled("-");
-				return;
-			}
-			const auto& theme = Menu::GetSingleton()->GetTheme();
-			const ImVec4 col = (ms <= 2.0f)
-				? theme.StatusPalette.SuccessColor
-				: ((ms <= 5.0f) ? theme.StatusPalette.Warning : theme.StatusPalette.Error);
-			ImGui::TextColored(col, "%.2f ms", ms);
-		};
-
-		if (ImGui::BeginTable("##StreamLODPerfTable", 4,
-				ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-			ImGui::TableSetupColumn(T(TKEY("diag_col_subsystem"), "Subsystem"), ImGuiTableColumnFlags_WidthFixed, 130.0f);
-			ImGui::TableSetupColumn(T(TKEY("diag_col_draws"), "Draws"), ImGuiTableColumnFlags_WidthFixed, 55.0f);
-			ImGui::TableSetupColumn(T(TKEY("diag_col_gpu"), "GPU Time"), ImGuiTableColumnFlags_WidthFixed, 75.0f);
-			ImGui::TableSetupColumn(T(TKEY("diag_col_details"), "Resident / Visible"), ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableHeadersRow();
-
-			// Terrain (M2)
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted("Terrain (M2)");
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", lastTerrainDraws_);
-			ImGui::TableNextColumn();
-			drawTimeCell(terrainGpuMs);
-			ImGui::TableNextColumn();
-			if (tStats.atlasReady) {
-				ImGui::Text("%u^2 mesh (%u/%u sec) | Near %u/%u | Far %u/%u | Macro %u/%u (%upx) | %u/%u LTEX",
-					tStats.clipmapGridSize,
-					tStats.lastSectorsDrawn,
-					tStats.lastSectorsDrawn + tStats.lastSectorsCulled,
-					tStats.nearRvtPagesBaked, tStats.nearRvtPageCapacity,
-					tStats.rvtPagesBaked, tStats.rvtPageCapacity,
-					tStats.macroChunksBaked, tStats.macroChunksTotal,
-					tStats.macroAtlasResolution,
-					tStats.residentMaterials, tStats.materialCount);
-			} else if (tStats.atlasBuilding) {
-				ImGui::TextDisabled("Building heightmap atlas...");
-			} else {
-				ImGui::TextDisabled("Inactive");
-			}
-
-			// Static Objects (M3)
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted("Static Objects (M3)");
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", lastStaticDraws_);
-			ImGui::TableNextColumn();
-			drawTimeCell(staticGpuMs);
-			ImGui::TableNextColumn();
-			const float staticMeshMb = static_cast<float>(sStats.megaVertBytesUsed + sStats.megaIdxBytesUsed) / (1024.0f * 1024.0f);
-			ImGui::Text("%u/%u models (%u subs, -%u empty) | %u vis | %uk tris | %.1f MB (%u VB/%u IB)",
-				sStats.residentModels,
-				sStats.totalWorldspaceVariants,
-				sStats.activeSubmeshes,
-				sStats.lastEmptyDrawsSkipped,
-				sStats.visibleReadbackValid ? sStats.lastVisibleInstances : 0u,
-				sStats.totalTriangles / 1000u,
-				staticMeshMb,
-				sStats.megaVertSlabs,
-				sStats.megaIdxSlabs);
-
-			// 3D Trees (M1b)
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted("3D Trees (M1b)");
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", lastTree3DDraws_);
-			ImGui::TableNextColumn();
-			drawTimeCell(tree3DGpuMs);
-			ImGui::TableNextColumn();
-			ImGui::Text("%u/%u models (%u subs, %u tex) | %u vis | %uk tris",
-				m3Stats.residentModels,
-				m3Stats.totalModelsQueued,
-				m3Stats.residentSubmeshes,
-				m3Stats.uniqueTexturesResident,
-				lastVisReadbackValid_ ? lastVisible3D_ : 0u,
-				m3Stats.totalTriangles / 1000u);
-
-			// Tree Impostors (M1a)
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted("Tree Impostors (M1a)");
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", lastImpostorDraws_);
-			ImGui::TableNextColumn();
-			drawTimeCell(impostorGpuMs);
-			ImGui::TableNextColumn();
-			ImGui::Text("%u/%u slices (%ux%u %ux%u, %u DDC) | %u vis",
-				bStats.residentSlices,
-				bStats.totalModelsQueued,
-				bStats.sheetResolution, bStats.sheetResolution,
-				bStats.gridDim, bStats.gridDim,
-				bStats.cacheHits,
-				lastVisReadbackValid_ ? lastVisibleImpostors_ : 0u);
-
-			// Dynamic LOD (M5: Distant Lights + VFX)
-			{
-				const auto lStats = distantLightManager_.GetStats();
-				const auto vStats = distantVfxManager_.GetStats();
-				ImGui::TableNextRow();
-				ImGui::TableNextColumn();
-				ImGui::TextUnformatted("Dynamic Lights & VFX (M5)");
-				ImGui::TableNextColumn();
-				ImGui::Text("%u", lastVfxDraws_ + lastLightDraws_);
-				ImGui::TableNextColumn();
-				drawTimeCell(dynamicGpuMs);
-				ImGui::TableNextColumn();
-				ImGui::Text("%u lights | %u/%u VFX models (%u inst)",
-					lStats.totalLights,
-					vStats.residentModels,
-					vStats.totalModels,
-					vStats.totalInstances);
-			}
-
-			// Distant Grass LOD (M7)
-			{
-				const auto gStats = distantGrassManager_.GetStats();
-				ImGui::TableNextRow();
-				ImGui::TableNextColumn();
-				ImGui::TextUnformatted("Distant Grass (M7)");
-				ImGui::TableNextColumn();
-				ImGui::Text("%u", lastGrassDraws_);
-				ImGui::TableNextColumn();
-				drawTimeCell(grassGpuMs);
-				ImGui::TableNextColumn();
-				ImGui::Text("%u blades | %u/%u sp | %s (%u cells, %u cgid) | %u bldgs",
-					gStats.lastEmittedBlades,
-					gStats.speciesResident,
-					gStats.speciesTotal,
-					gStats.usedCachedMode ? "Hybrid .cgid" : "GPU Procedural",
-					gStats.cachedCellsResident,
-					gStats.cachedBladesResident,
-					gStats.buildingFootprintsRasterized);
-			}
-
-			// Total
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted("Total StreamLOD");
-			ImGui::TableNextColumn();
-			ImGui::Text("%u", lastFrameDrawCalls_);
-			ImGui::TableNextColumn();
-			drawTimeCell(totalGpuMs);
-			ImGui::TableNextColumn();
-			if (anyGpuSample && lastFrameDrawCalls_ > 0u) {
-				const float usPerCall = (totalGpuMs / static_cast<float>(lastFrameDrawCalls_)) * 1000.0f;
-				ImGui::Text("%.1f us/draw", usPerCall);
-			} else {
-				ImGui::TextDisabled("-");
-			}
-
-			ImGui::EndTable();
-		}
-
-		ImGui::Spacing();
-
-		if (ImGui::BeginTable("##StreamLODStatusTable", 2,
-				ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-			ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 130.0f);
-			ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
-
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextDisabled("World Index");
-			ImGui::TableNextColumn();
-			{
-				std::scoped_lock lk(worldDataMutex_);
-				if (worldData_) {
-					ImGui::Text("%s — %u plugins, %u BSAs, %u PBR, %u BOS (%.0f ms, %s)",
-						scanStatus_.c_str(),
-						worldData_->pluginsScanned,
-						worldData_->bsasMounted,
-						worldData_->pbrRulesLoaded,
-						worldData_->bosRulesLoaded,
-						worldData_->loadMilliseconds,
-						worldData_->loadedFromCache ? "warm cache" : "fresh scan");
-				} else {
-					ImGui::TextUnformatted(scanStatus_.c_str());
-				}
-			}
-
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextDisabled("Active Worldspace");
-			ImGui::TableNextColumn();
-			if (activeWorldspaceId_ != streamlod::kInvalidFormId) {
-				const auto lodVis = streamlod::host::QueryEngineLodVisibility();
-				if (lastActiveGrid_.valid) {
-					ImGui::Text("%s (0x%08X) | Grid (%d,%d) %ux%u (%u attached) | %u trees%s",
-						activeWorldspaceName_.empty() ? "<unnamed>" : activeWorldspaceName_.c_str(),
-						activeWorldspaceId_,
-						lastActiveGrid_.originCellX, lastActiveGrid_.originCellY,
-						lastActiveGrid_.gridLength, lastActiveGrid_.gridLength,
-						lastActiveGrid_.AttachedCount(),
-						treeCullPipeline_.GetInstanceCount(),
-						lodVis.AllHidden() ? " | HIDDEN (tll)" : "");
-				} else {
-					ImGui::Text("%s (0x%08X) | %u trees%s",
-						activeWorldspaceName_.empty() ? "<unnamed>" : activeWorldspaceName_.c_str(),
-						activeWorldspaceId_,
-						treeCullPipeline_.GetInstanceCount(),
-						lodVis.AllHidden() ? " | HIDDEN (tll)" : "");
-				}
-			} else {
-				ImGui::TextDisabled("None (interior or menu)");
-			}
-
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextDisabled("Pipeline State");
-			ImGui::TableNextColumn();
-			const uint32_t prepassMode = GetEffectiveDepthPrepassMode();
-			const char* prepassModeStr = (prepassMode == 0u)
-				? "Off"
-				: (prepassMode == 1u ? "Terrain+Trees" : (prepassMode == 2u ? "Terrain+Trees+Occluders" : "Full"));
-			const char* prepassStateStr = lastDepthPrepassActive_
-				? (lastPrepassUsedFallbackPerFrame_ ? "Active (fallback)" : "Active")
-				: "Idle";
-			ImGui::Text("%s | Prepass: %s (%s) | Hi-Z: %s",
-				lastReverseZ_ ? "Reverse-Z" : "Standard-Z",
-				prepassModeStr,
-				prepassStateStr,
-				lastHiZValid_ ? "Active" : "Inactive");
-
-			const uint32_t treeBosOps = activeBosStats_.removedCount + activeBosStats_.swappedModelCount + activeBosStats_.transformedCount;
-			const uint32_t staticBosOps = activeStaticBosStats_.removedCount + activeStaticBosStats_.swappedModelCount + activeStaticBosStats_.transformedCount;
-			if (settings.EnableBosSwaps && (treeBosOps + staticBosOps) > 0u) {
-				ImGui::TableNextRow();
-				ImGui::TableNextColumn();
-				ImGui::TextDisabled("BOS Overrides");
-				ImGui::TableNextColumn();
-				ImGui::Text("Trees: %u rem / %u swap / %u xform | Statics: %u rem / %u swap / %u xform",
-					activeBosStats_.removedCount, activeBosStats_.swappedModelCount, activeBosStats_.transformedCount,
-					activeStaticBosStats_.removedCount, activeStaticBosStats_.swappedModelCount, activeStaticBosStats_.transformedCount);
-			}
-
-			const uint32_t pendingImp = bStats.pendingPrepare + bStats.pendingGpuBake + bStats.pendingCompress + bStats.pendingUpload;
-			const uint32_t pending3D = m3Stats.pendingPrepare + m3Stats.pendingUpload;
-			const uint32_t pendingStat = sStats.pendingPrepare + sStats.pendingUpload;
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextDisabled("Streaming Queues");
-			ImGui::TableNextColumn();
-			if (pendingImp + pending3D + pendingStat > 0u) {
-				ImGui::Text("Impostors: %u | 3D Trees: %u | Statics: %u (evicted: %u)",
-					pendingImp, pending3D, pendingStat, sStats.evictedModels);
-			} else {
-				ImGui::TextDisabled("Idle (evicted statics: %u)", sStats.evictedModels);
-			}
-
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextDisabled("Cache Dir");
-			ImGui::TableNextColumn();
-			ImGui::TextWrapped("%s", streamlod::PathToUtf8(streamlod::host::GetStreamLODCacheDir()).c_str());
-
-			ImGui::EndTable();
-		}
-
-		ImGui::Spacing();
-		ImGui::Checkbox(T(TKEY("debug_cell_color"), "Debug Color by Cell Coordinate"), &settings.DebugColorByCell);
-		ImGui::SameLine();
-		if (ImGui::Button(T(TKEY("rescan_plugins"), "Rescan Load Order Now"))) {
-			StartAsyncWorldDiscovery(true);
-		}
+		ImGui::TreePop();
 	}
 
-	ImGui::EndDisabled();
+	if (ImGui::TreeNodeEx(T(TKEY("experimental"), "Experimental"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::TextDisabled("%s", T(TKEY("experimental_hint"), "Work-in-progress features disabled by default."));
+		if (ImGui::Checkbox(T(TKEY("enable_distant_grass"), "Enable Distant Grass LOD (Experimental)"), &settings.EnableDistantGrassLOD)) {
+			if (settings.EnableDistantGrassLOD) {
+				grassInitializedAtlasGen_ = 0u;
+			}
+		}
+		ImGui::BeginDisabled(!settings.EnableDistantGrassLOD);
+		ImGui::Checkbox(T(TKEY("prefer_cgid"), "Use NGIO .cgid Grass Cache When Installed"), &settings.PreferGrassCacheCgid);
+		ImGui::SliderFloat(T(TKEY("grass_max_dist"), "Grass Max Distance"), &settings.DistantGrassMaxDistance, 8192.0f, 56000.0f, "%.0f units");
+		ImGui::SliderFloat(T(TKEY("grass_min_dist"), "Grass Start Distance (0 = Auto)"), &settings.DistantGrassMinDistanceOverride, 0.0f, 20000.0f,
+			settings.DistantGrassMinDistanceOverride <= 0.0f ? "Auto (Active Grass Edge)" : "%.0f units");
+		ImGui::SliderFloat(T(TKEY("grass_density"), "Grass Density"), &settings.DistantGrassDensity, 0.25f, 2.0f, "%.2fx");
+		ImGui::SliderFloat(T(TKEY("grass_height"), "Grass Height Scale"), &settings.DistantGrassHeightScale, 0.5f, 2.0f, "%.2fx");
+		ImGui::SliderFloat(T(TKEY("grass_wind"), "Grass Wind Strength"), &settings.DistantGrassWindStrength, 0.0f, 2.0f, "%.2fx");
+		ImGui::EndDisabled();
+		ImGui::TreePop();
+	}
 }
 
+void StreamLOD::DrawCacheAndStatsTab()
+{
+	if (!cacheInventoryValid_ && !cacheScanInProgress_.load(std::memory_order_acquire)) {
+		StartAsyncCacheInventoryScan();
+	}
+	if (globals::profiler) {
+		globals::profiler->KeepActive();
+	}
+
+	const auto tStats = terrainManager_.GetStats();
+	const auto sStats = staticObjectManager_.GetStats();
+	const auto m3Stats = tree3DManager_.GetStats();
+	const auto bStats = impostorBaker_.GetStats();
+	const auto lStats = distantLightManager_.GetStats();
+	const auto vStats = distantVfxManager_.GetStats();
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("prewarm_section"), "Worldspace Streaming & Pre-Warm"));
+
+	ImGui::Checkbox(T(TKEY("prewarm_worldspace"), "Pre-warm Current Worldspace Faster"), &settings.PrewarmCurrentWorldspace);
+	ImGui::SameLine();
+	if (ImGui::Button(T(TKEY("rescan_plugins"), "Rescan Load Order"))) {
+		StartAsyncWorldDiscovery(true);
+	}
+
+	// Aggregate streaming / pre-warm progress across Horizon Atlas, Tree Impostors, 3D Trees, and Statics.
+	const uint32_t totalUnits =
+		(tStats.macroChunksTotal > 0u ? tStats.macroChunksTotal : 0u) +
+		bStats.totalModelsQueued +
+		m3Stats.totalModelsQueued +
+		sStats.totalModelsQueued;
+	const uint32_t readyUnits =
+		std::min(tStats.macroChunksBaked, tStats.macroChunksTotal) +
+		std::min(bStats.residentSlices, bStats.totalModelsQueued) +
+		std::min(m3Stats.residentModels, m3Stats.totalModelsQueued) +
+		std::min(sStats.residentModels, sStats.totalModelsQueued);
+	if (totalUnits > 0u) {
+		const float pct = std::clamp(static_cast<float>(readyUnits) / static_cast<float>(totalUnits), 0.0f, 1.0f);
+		char progBuf[96]{};
+		std::snprintf(progBuf, sizeof(progBuf), "Worldspace Resident: %u / %u (%.0f%%)", readyUnits, totalUnits, pct * 100.0f);
+		ImGui::ProgressBar(pct, ImVec2(-1.0f, 0.0f), progBuf);
+	} else {
+		ImGui::TextDisabled("Enter an exterior worldspace to stream and pre-warm LOD assets.");
+	}
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("cache_manager"), "Disk Cache Manager"));
+
+	ImGui::TextDisabled("Location: %s", streamlod::PathToUtf8(streamlod::host::GetStreamLODCacheDir()).c_str());
+	const bool scanning = cacheScanInProgress_.load(std::memory_order_acquire);
+	ImGui::BeginDisabled(scanning);
+	if (ImGui::Button(scanning ? "Scanning..." : "Refresh Cache Sizes")) {
+		StartAsyncCacheInventoryScan();
+	}
+	ImGui::EndDisabled();
+
+	streamlod::StreamLodCacheInventory inv{};
+	bool invReady = false;
+	{
+		std::scoped_lock lk(cacheInventoryMutex_);
+		inv = cacheInventory_;
+		invReady = cacheInventoryValid_;
+	}
+
+	if (ImGui::BeginTable("##StreamLODCacheTable", 4,
+			ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+		ImGui::TableSetupColumn("Cache Bucket", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Files", ImGuiTableColumnFlags_WidthFixed, 65.0f);
+		ImGui::TableSetupColumn("Disk Size", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+		ImGui::TableHeadersRow();
+
+		auto drawBucketRow = [&](const char* label, const streamlod::DiskCacheStats& st, const char* btnLabel, std::string_view key) {
+			ImGui::PushID(label);
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(label);
+			ImGui::TableNextColumn();
+			if (invReady) {
+				ImGui::Text("%llu", static_cast<unsigned long long>(st.entryCount));
+			} else {
+				ImGui::TextDisabled("...");
+			}
+			ImGui::TableNextColumn();
+			if (invReady) {
+				ImGui::TextUnformatted(streamlod::FormatByteSize(st.totalBytes).c_str());
+			} else {
+				ImGui::TextDisabled("...");
+			}
+			ImGui::TableNextColumn();
+			if (ImGui::SmallButton(btnLabel)) {
+				ClearCacheBucket(key);
+			}
+			ImGui::PopID();
+		};
+
+		drawBucketRow("World Index", inv.worldIndex, "Rebuild", "world_index");
+		drawBucketRow("Tree Impostors", inv.treeImpostors, "Clear", "trees");
+		drawBucketRow("3D Trees", inv.trees3d, "Clear", "trees3d");
+		drawBucketRow("Terrain Atlases", inv.terrain, "Clear", "terrain");
+		drawBucketRow("Static Objects", inv.statics, "Clear", "statics");
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Total Cache");
+		ImGui::TableNextColumn();
+		if (invReady) {
+			ImGui::Text("%llu", static_cast<unsigned long long>(inv.total.entryCount));
+		} else {
+			ImGui::TextDisabled("...");
+		}
+		ImGui::TableNextColumn();
+		if (invReady) {
+			ImGui::TextUnformatted(streamlod::FormatByteSize(inv.total.totalBytes).c_str());
+		} else {
+			ImGui::TextDisabled("...");
+		}
+		ImGui::TableNextColumn();
+		if (!confirmClearAllCache_) {
+			if (ImGui::SmallButton("Clear All")) {
+				confirmClearAllCache_ = true;
+			}
+		} else {
+			if (ImGui::SmallButton("Confirm")) {
+				ClearCacheBucket("all");
+			}
+			ImGui::SameLine();
+			if (ImGui::SmallButton("No")) {
+				confirmClearAllCache_ = false;
+			}
+		}
+
+		ImGui::EndTable();
+	}
+
+	if (!cacheActionStatus_.empty()) {
+		ImGui::TextDisabled("%s", cacheActionStatus_.c_str());
+	}
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("performance_status"), "Live Performance & Status"));
+
+	float terrainGpuMs = 0.0f;
+	float staticGpuMs = 0.0f;
+	float tree3DGpuMs = 0.0f;
+	float impostorGpuMs = 0.0f;
+	float dynamicGpuMs = 0.0f;
+	float grassGpuMs = 0.0f;
+	float totalGpuMs = 0.0f;
+	bool anyGpuSample = false;
+	if (globals::profiler) {
+		for (const auto& r : globals::profiler->GetResults()) {
+			if (!r.valid || !IsProfilerPassActive(r.name)) {
+				continue;
+			}
+			anyGpuSample = true;
+			totalGpuMs += r.gpuTimeMs;
+			if (r.name == "StreamLOD::TerrainDepth" || r.name == "StreamLOD::TerrainDraw") {
+				terrainGpuMs += r.gpuTimeMs;
+			} else if (r.name == "StreamLOD::StaticCull" || r.name == "StreamLOD::StaticDepth" || r.name == "StreamLOD::StaticDraw") {
+				staticGpuMs += r.gpuTimeMs;
+			} else if (r.name == "StreamLOD::Tree3DDepth" || r.name == "StreamLOD::Tree3DDraw") {
+				tree3DGpuMs += r.gpuTimeMs;
+			} else if (r.name == "StreamLOD::DistantVfx" || r.name == "StreamLOD::DistantLights") {
+				dynamicGpuMs += r.gpuTimeMs;
+			} else if (r.name == "StreamLOD::DistantGrass") {
+				grassGpuMs += r.gpuTimeMs;
+			} else if (r.name == "StreamLOD::TreeCull" || r.name == "StreamLOD::TreeDepth" || r.name == "StreamLOD::TreeDraw") {
+				impostorGpuMs += r.gpuTimeMs;
+			}
+		}
+	}
+
+	const auto drawTimeCell = [anyGpuSample](float ms) {
+		if (!anyGpuSample) {
+			ImGui::TextDisabled("-");
+			return;
+		}
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+		const ImVec4 col = (ms <= 2.0f)
+			? theme.StatusPalette.SuccessColor
+			: ((ms <= 5.0f) ? theme.StatusPalette.Warning : theme.StatusPalette.Error);
+		ImGui::TextColored(col, "%.2f ms", ms);
+	};
+
+	if (ImGui::BeginTable("##StreamLODPerfTable", 4,
+			ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+		ImGui::TableSetupColumn(T(TKEY("diag_col_subsystem"), "Subsystem"), ImGuiTableColumnFlags_WidthFixed, 125.0f);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_draws"), "Draws"), ImGuiTableColumnFlags_WidthFixed, 55.0f);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_gpu"), "GPU Time"), ImGuiTableColumnFlags_WidthFixed, 75.0f);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_details"), "Resident / Visible"), ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableHeadersRow();
+
+		// Terrain
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Terrain");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastTerrainDraws_);
+		ImGui::TableNextColumn();
+		drawTimeCell(terrainGpuMs);
+		ImGui::TableNextColumn();
+		if (tStats.atlasReady) {
+			ImGui::Text("%u^2 (%u/%u sec) | Near %u/%u | Far %u/%u | Macro %u/%u (%upx)",
+				tStats.clipmapGridSize,
+				tStats.lastSectorsDrawn,
+				tStats.lastSectorsDrawn + tStats.lastSectorsCulled,
+				tStats.nearRvtPagesBaked, tStats.nearRvtPageCapacity,
+				tStats.rvtPagesBaked, tStats.rvtPageCapacity,
+				tStats.macroChunksBaked, tStats.macroChunksTotal,
+				tStats.macroAtlasResolution);
+		} else if (tStats.atlasBuilding) {
+			ImGui::TextDisabled("Building heightmap atlas...");
+		} else {
+			ImGui::TextDisabled("Inactive");
+		}
+
+		// Static Objects
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Static Objects");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastStaticDraws_);
+		ImGui::TableNextColumn();
+		drawTimeCell(staticGpuMs);
+		ImGui::TableNextColumn();
+		const float staticMeshMb = static_cast<float>(sStats.megaVertBytesUsed + sStats.megaIdxBytesUsed) / (1024.0f * 1024.0f);
+		ImGui::Text("%u/%u models (%u subs) | %u vis | %uk tris | %.1f MB",
+			sStats.residentModels,
+			sStats.totalWorldspaceVariants,
+			sStats.activeSubmeshes,
+			sStats.visibleReadbackValid ? sStats.lastVisibleInstances : 0u,
+			sStats.totalTriangles / 1000u,
+			staticMeshMb);
+
+		// 3D Trees
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("3D Trees");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastTree3DDraws_);
+		ImGui::TableNextColumn();
+		drawTimeCell(tree3DGpuMs);
+		ImGui::TableNextColumn();
+		ImGui::Text("%u/%u models (%u tex) | %u vis | %uk tris",
+			m3Stats.residentModels,
+			m3Stats.totalModelsQueued,
+			m3Stats.uniqueTexturesResident,
+			lastVisReadbackValid_ ? lastVisible3D_ : 0u,
+			m3Stats.totalTriangles / 1000u);
+
+		// Tree Impostors
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Tree Impostors");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastImpostorDraws_);
+		ImGui::TableNextColumn();
+		drawTimeCell(impostorGpuMs);
+		ImGui::TableNextColumn();
+		ImGui::Text("%u/%u slices (%ux%u, %u cached) | %u vis",
+			bStats.residentSlices,
+			bStats.totalModelsQueued,
+			bStats.sheetResolution, bStats.sheetResolution,
+			bStats.cacheHits,
+			lastVisReadbackValid_ ? lastVisibleImpostors_ : 0u);
+
+		// Lights & Effects
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Lights & Effects");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastVfxDraws_ + lastLightDraws_);
+		ImGui::TableNextColumn();
+		drawTimeCell(dynamicGpuMs);
+		ImGui::TableNextColumn();
+		ImGui::Text("%u lights | %u/%u effect models (%u inst)",
+			lStats.totalLights,
+			vStats.residentModels,
+			vStats.totalModels,
+			vStats.totalInstances);
+
+		// Experimental Distant Grass (only shown when enabled)
+		if (settings.EnableDistantGrassLOD) {
+			const auto gStats = distantGrassManager_.GetStats();
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted("Grass (Exp.)");
+			ImGui::TableNextColumn();
+			ImGui::Text("%u", lastGrassDraws_);
+			ImGui::TableNextColumn();
+			drawTimeCell(grassGpuMs);
+			ImGui::TableNextColumn();
+			ImGui::Text("%u blades | %u/%u species | %s",
+				gStats.lastEmittedBlades,
+				gStats.speciesResident,
+				gStats.speciesTotal,
+				gStats.usedCachedMode ? "Hybrid .cgid" : "Procedural");
+		}
+
+		// Total
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextUnformatted("Total Stream LOD");
+		ImGui::TableNextColumn();
+		ImGui::Text("%u", lastFrameDrawCalls_);
+		ImGui::TableNextColumn();
+		drawTimeCell(totalGpuMs);
+		ImGui::TableNextColumn();
+		if (anyGpuSample && lastFrameDrawCalls_ > 0u) {
+			const float usPerCall = (totalGpuMs / static_cast<float>(lastFrameDrawCalls_)) * 1000.0f;
+			ImGui::Text("%.1f us/draw", usPerCall);
+		} else {
+			ImGui::TextDisabled("-");
+		}
+
+		ImGui::EndTable();
+	}
+
+	ImGui::Spacing();
+
+	if (ImGui::BeginTable("##StreamLODStatusTable", 2,
+			ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+		ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+		ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("World Index");
+		ImGui::TableNextColumn();
+		{
+			std::scoped_lock lk(worldDataMutex_);
+			if (worldData_) {
+				ImGui::Text("%s — %u plugins, %u BSAs, %u PBR, %u BOS (%.0f ms, %s)",
+					scanStatus_.c_str(),
+					worldData_->pluginsScanned,
+					worldData_->bsasMounted,
+					worldData_->pbrRulesLoaded,
+					worldData_->bosRulesLoaded,
+					worldData_->loadMilliseconds,
+					worldData_->loadedFromCache ? "warm cache" : "fresh scan");
+			} else {
+				ImGui::TextUnformatted(scanStatus_.c_str());
+			}
+		}
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("Active Worldspace");
+		ImGui::TableNextColumn();
+		if (activeWorldspaceId_ != streamlod::kInvalidFormId) {
+			const auto lodVis = streamlod::host::QueryEngineLodVisibility();
+			if (lastActiveGrid_.valid) {
+				ImGui::Text("%s (0x%08X) | Grid (%d,%d) %ux%u (%u attached) | %u trees%s",
+					activeWorldspaceName_.empty() ? "<unnamed>" : activeWorldspaceName_.c_str(),
+					activeWorldspaceId_,
+					lastActiveGrid_.originCellX, lastActiveGrid_.originCellY,
+					lastActiveGrid_.gridLength, lastActiveGrid_.gridLength,
+					lastActiveGrid_.AttachedCount(),
+					treeCullPipeline_.GetInstanceCount(),
+					lodVis.AllHidden() ? " | HIDDEN (tll)" : "");
+			} else {
+				ImGui::Text("%s (0x%08X) | %u trees%s",
+					activeWorldspaceName_.empty() ? "<unnamed>" : activeWorldspaceName_.c_str(),
+					activeWorldspaceId_,
+					treeCullPipeline_.GetInstanceCount(),
+					lodVis.AllHidden() ? " | HIDDEN (tll)" : "");
+			}
+		} else {
+			ImGui::TextDisabled("None (interior or menu)");
+		}
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("Pipeline State");
+		ImGui::TableNextColumn();
+		const uint32_t prepassMode = GetEffectiveDepthPrepassMode();
+		const char* prepassModeStr = (prepassMode == 0u)
+			? "Off"
+			: (prepassMode == 1u ? "Terrain+Trees" : (prepassMode == 2u ? "Large Occluders" : "Full"));
+		const char* prepassStateStr = lastDepthPrepassActive_
+			? (lastPrepassUsedFallbackPerFrame_ ? "Active (fallback)" : "Active")
+			: "Idle";
+		ImGui::Text("%s | Prepass: %s (%s) | Hi-Z: %s",
+			lastReverseZ_ ? "Reverse-Z" : "Standard-Z",
+			prepassModeStr,
+			prepassStateStr,
+			lastHiZValid_ ? "Active" : "Inactive");
+
+		const uint32_t treeBosOps = activeBosStats_.removedCount + activeBosStats_.swappedModelCount + activeBosStats_.transformedCount;
+		const uint32_t staticBosOps = activeStaticBosStats_.removedCount + activeStaticBosStats_.swappedModelCount + activeStaticBosStats_.transformedCount;
+		if (settings.EnableBosSwaps && (treeBosOps + staticBosOps) > 0u) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextDisabled("BOS Overrides");
+			ImGui::TableNextColumn();
+			ImGui::Text("Trees: %u rem / %u swap / %u xform | Statics: %u rem / %u swap / %u xform",
+				activeBosStats_.removedCount, activeBosStats_.swappedModelCount, activeBosStats_.transformedCount,
+				activeStaticBosStats_.removedCount, activeStaticBosStats_.swappedModelCount, activeStaticBosStats_.transformedCount);
+		}
+
+		const uint32_t pendingImp = bStats.pendingPrepare + bStats.pendingGpuBake + bStats.pendingCompress + bStats.pendingUpload;
+		const uint32_t pending3D = m3Stats.pendingPrepare + m3Stats.pendingUpload;
+		const uint32_t pendingStat = sStats.pendingPrepare + sStats.pendingUpload;
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("Streaming Queues");
+		ImGui::TableNextColumn();
+		if (pendingImp + pending3D + pendingStat > 0u) {
+			ImGui::Text("Impostors: %u | 3D Trees: %u | Statics: %u (evicted: %u)",
+				pendingImp, pending3D, pendingStat, sStats.evictedModels);
+		} else {
+			ImGui::TextDisabled("Idle (evicted statics: %u)", sStats.evictedModels);
+		}
+
+		ImGui::EndTable();
+	}
+
+	ImGui::Spacing();
+	if (ImGui::TreeNodeEx(T(TKEY("debug"), "Debug"), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+		ImGui::Checkbox(T(TKEY("debug_cell_color"), "Debug Color by Cell Coordinate"), &settings.DebugColorByCell);
+		if (ImGui::Checkbox(T(TKEY("enable_test_scene"), "Enable Diagnostic Test Scene"), &settings.EnableTestScene)) {
+			testSceneDirty_ = true;
+		}
+		if (settings.EnableTestScene) {
+			int instCount = static_cast<int>(settings.TestInstanceCount);
+			if (ImGui::SliderInt(T(TKEY("test_inst_count"), "Test Instance Count"), &instCount, 100, 100000)) {
+				settings.TestInstanceCount = static_cast<uint32_t>(instCount);
+				testSceneDirty_ = true;
+			}
+			if (ImGui::Checkbox(T(TKEY("test_whiterun"), "Anchor Test Scene to Whiterun"), &settings.AnchorTestSceneToWhiterun)) {
+				testSceneDirty_ = true;
+			}
+			if (ImGui::Checkbox(T(TKEY("test_beacons"), "Include Cell Beacons"), &settings.IncludeCellBeacons)) {
+				testSceneDirty_ = true;
+			}
+		}
+		ImGui::TreePop();
+	}
+}
 bool StreamLOD::IsProfilerPassActive(std::string_view passName) const noexcept
 {
 	if (!settings.Enabled || !passName.starts_with("StreamLOD::")) {
@@ -1457,6 +2039,11 @@ void StreamLOD::SetupResources()
 	auto* device = globals::d3d::device;
 	if (!device) {
 		return;
+	}
+
+	RefreshGpuVramInfo(true);
+	if (settings.QualityPreset == static_cast<uint32_t>(streamlod::QualityPreset::Auto) && !autoPresetApplied_) {
+		ApplyQualityPreset(streamlod::QualityPreset::Auto);
 	}
 
 	renderParamsCB_ = std::make_unique<ConstantBuffer>(

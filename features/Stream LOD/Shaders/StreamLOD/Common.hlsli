@@ -192,4 +192,50 @@ void StreamLODSampleHemiOctahedralGrid(
 	}
 }
 
+// ============================================================================
+// Stereoscopic VR (FRAMEBUFFER_STEREOSCOPIC) & Monoscopic FrameBuffer Helpers
+// ----------------------------------------------------------------------------
+// Isolates 2-eye FrameBuffer array indexing on Skyrim VR / Open Shaders VR
+// forks while compiling to zero-cost direct aliases on monoscopic SE/AE hosts.
+// ============================================================================
+#if defined(__FRAMEBUFFER_DEPENDENCY_HLSL__)
+
+float4x4 StreamLODCameraViewProj(uint eyeIndex = 0u)
+{
+#	if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return FrameBuffer::CameraViewProj[eyeIndex];
+#	else
+	return FrameBuffer::CameraViewProj;
+#	endif
+}
+
+float4 StreamLODCameraPosAdjust(uint eyeIndex = 0u)
+{
+#	if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return FrameBuffer::CameraPosAdjust[eyeIndex];
+#	else
+	return FrameBuffer::CameraPosAdjust;
+#	endif
+}
+
+float4 StreamLODCameraPreviousPosAdjust(uint eyeIndex = 0u)
+{
+#	if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return FrameBuffer::CameraPreviousPosAdjust[eyeIndex];
+#	else
+	return FrameBuffer::CameraPreviousPosAdjust;
+#	endif
+}
+
+float3 StreamLODWorldToView(float3 vec, bool isPosition, uint eyeIndex = 0u)
+{
+#	if defined(FRAMEBUFFER_STEREOSCOPIC)
+	return mul(FrameBuffer::CameraView[eyeIndex], float4(vec, (float)isPosition)).xyz;
+#	else
+	return FrameBuffer::WorldToView(vec, isPosition);
+#	endif
+}
+
+#endif // __FRAMEBUFFER_DEPENDENCY_HLSL__
+
 #endif // __STREAMLOD_COMMON_HLSLI__

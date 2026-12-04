@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <system_error>
@@ -449,6 +450,163 @@ DiskCacheStats DiskCache::ComputeStats(std::string_view category) const
         }
     }
     return stats;
+}
+
+namespace
+{
+[[nodiscard]] bool IsSafeCategoryName(std::string_view category) noexcept
+{
+    if (category.empty())
+    {
+        return true;
+    }
+    if (category == "." || category == "..")
+    {
+        return false;
+    }
+    for (char c : category)
+    {
+        if (c == '/' || c == '\\' || c == ':' || c == '\0')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+std::uint64_t DiskCache::ClearCategory(std::string_view category) const
+{
+    if (!IsSafeCategoryName(category))
+    {
+        return 0u;
+    }
+
+    const std::filesystem::path base = category.empty() ? rootDir_ : (rootDir_ / PathFromBytes(category));
+    std::error_code ec;
+    if (!std::filesystem::exists(base, ec) || !std::filesystem::is_directory(base, ec))
+    {
+        return 0u;
+    }
+
+    std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> dirs;
+    std::filesystem::recursive_directory_iterator it(
+        base, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec))
+    {
+        std::error_code entryEc;
+        if (it->is_regular_file(entryEc) && !entryEc)
+        {
+            files.push_back(it->path());
+        }
+        else if (it->is_directory(entryEc) && !entryEc)
+        {
+            dirs.push_back(it->path());
+        }
+    }
+
+    std::uint64_t removedCount = 0u;
+    for (const auto& f : files)
+    {
+        std::error_code rmEc;
+        if (std::filesystem::remove(f, rmEc) && !rmEc)
+        {
+            ++removedCount;
+        }
+    }
+
+    // Remove now-empty shard subdirectories deepest-first (leave rootDir_ itself intact).
+    for (auto rit = dirs.rbegin(); rit != dirs.rend(); ++rit)
+    {
+        std::error_code rmEc;
+        if (std::filesystem::is_empty(*rit, rmEc) && !rmEc)
+        {
+            std::filesystem::remove(*rit, rmEc);
+        }
+    }
+    if (!category.empty())
+    {
+        std::error_code rmEc;
+        if (std::filesystem::is_empty(base, rmEc) && !rmEc)
+        {
+            std::filesystem::remove(base, rmEc);
+        }
+    }
+
+    return removedCount;
+}
+
+StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::path& cacheRoot)
+{
+    StreamLodCacheInventory inv{};
+    if (cacheRoot.empty())
+    {
+        return inv;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path indexPath = cacheRoot / "world_index.bin";
+    if (std::filesystem::is_regular_file(indexPath, ec) && !ec)
+    {
+        inv.worldIndex.entryCount = 1u;
+        const auto sz = std::filesystem::file_size(indexPath, ec);
+        if (!ec)
+        {
+            inv.worldIndex.totalBytes = sz;
+        }
+    }
+
+    const std::filesystem::path ddcRoot = cacheRoot / "DDC";
+    const DiskCache ddc(ddcRoot, 0u);
+    inv.treeImpostors = ddc.ComputeStats("trees");
+    inv.trees3d = ddc.ComputeStats("trees3d");
+    inv.terrain = ddc.ComputeStats("terrain");
+    inv.statics = ddc.ComputeStats("statics");
+
+    const DiskCacheStats ddcTotal = ddc.ComputeStats();
+    const std::uint64_t knownEntries =
+        inv.treeImpostors.entryCount + inv.trees3d.entryCount + inv.terrain.entryCount + inv.statics.entryCount;
+    const std::uint64_t knownBytes =
+        inv.treeImpostors.totalBytes + inv.trees3d.totalBytes + inv.terrain.totalBytes + inv.statics.totalBytes;
+    if (ddcTotal.entryCount > knownEntries)
+    {
+        inv.other.entryCount = ddcTotal.entryCount - knownEntries;
+    }
+    if (ddcTotal.totalBytes > knownBytes)
+    {
+        inv.other.totalBytes = ddcTotal.totalBytes - knownBytes;
+    }
+
+    inv.total.entryCount = inv.worldIndex.entryCount + ddcTotal.entryCount;
+    inv.total.totalBytes = inv.worldIndex.totalBytes + ddcTotal.totalBytes;
+    return inv;
+}
+
+std::string FormatByteSize(std::uint64_t bytes)
+{
+    char buf[32]{};
+    constexpr double kKiB = 1024.0;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    if (bytes < 1024u)
+    {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    else if (bytes < 1024ull * 1024ull)
+    {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / kKiB);
+    }
+    else if (bytes < 1024ull * 1024ull * 1024ull)
+    {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / kMiB);
+    }
+    else
+    {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", static_cast<double>(bytes) / kGiB);
+    }
+    return std::string(buf);
 }
 
 } // namespace streamlod

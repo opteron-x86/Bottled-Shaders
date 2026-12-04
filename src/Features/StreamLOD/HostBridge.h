@@ -15,6 +15,7 @@
 #include <ShlObj.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <dxgi1_4.h>
 #include <winrt/base.h>
 
 #include <algorithm>
@@ -1722,6 +1723,61 @@ inline void ClearTerrainShadowsLiveHeightmap()
 		return false;
 	}
 	return !cam->GetRuntimeData2().viewFrustum.bOrtho;
+}
+
+// Live local GPU memory telemetry queried via IDXGIAdapter3::QueryVideoMemoryInfo.
+struct GpuVramInfo
+{
+	std::string adapterName;
+	std::uint64_t dedicatedVramBytes = 0u;
+	std::uint64_t budgetBytes = 0u;
+	std::uint64_t currentUsageBytes = 0u;
+	bool valid = false;
+};
+
+// Queries the active D3D11 adapter's physical VRAM and live OS memory budget/usage via IDXGIAdapter3.
+// Fork-portable: works directly off ID3D11Device without relying on host Menu internals.
+[[nodiscard]] inline GpuVramInfo QueryGpuVramInfo(ID3D11Device* device)
+{
+	GpuVramInfo out{};
+	if (!device) {
+		return out;
+	}
+
+	winrt::com_ptr<IDXGIDevice> dxgiDevice;
+	if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), dxgiDevice.put_void())) || !dxgiDevice) {
+		return out;
+	}
+	winrt::com_ptr<IDXGIAdapter> adapter;
+	if (FAILED(dxgiDevice->GetAdapter(adapter.put())) || !adapter) {
+		return out;
+	}
+
+	DXGI_ADAPTER_DESC desc{};
+	if (SUCCEEDED(adapter->GetDesc(&desc))) {
+		out.dedicatedVramBytes = static_cast<std::uint64_t>(desc.DedicatedVideoMemory);
+		const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+		if (utf8Len > 1) {
+			out.adapterName.resize(static_cast<std::size_t>(utf8Len - 1));
+			WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, out.adapterName.data(), utf8Len, nullptr, nullptr);
+		}
+		out.valid = (out.dedicatedVramBytes > 0u);
+	}
+
+	winrt::com_ptr<IDXGIAdapter3> adapter3;
+	if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), adapter3.put_void())) && adapter3) {
+		DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
+		if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo))) {
+			out.budgetBytes = static_cast<std::uint64_t>(memInfo.Budget);
+			out.currentUsageBytes = static_cast<std::uint64_t>(memInfo.CurrentUsage);
+			out.valid = true;
+		}
+	}
+
+	if (out.budgetBytes == 0u && out.dedicatedVramBytes > 0u) {
+		out.budgetBytes = out.dedicatedVramBytes;
+	}
+	return out;
 }
 
 } // namespace streamlod::host

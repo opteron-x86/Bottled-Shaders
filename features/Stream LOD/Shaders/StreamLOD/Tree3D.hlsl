@@ -117,10 +117,10 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		: float3(0.0f, 0.0f, 1.0f);
 	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
 
-	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
-	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
+	const float4 worldPos = float4(absWorldPos - StreamLODCameraPosAdjust().xyz, 1.0f);
+	const float4 prevWorldPos = float4(absWorldPos - StreamLODCameraPreviousPosAdjust().xyz, 1.0f);
 
-	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	vsout.Position = mul(StreamLODCameraViewProj(), worldPos);
 	vsout.WorldPosition = worldPos;
 	vsout.PreviousWorldPosition = prevWorldPos;
 	vsout.NormalWS = normalWS;
@@ -140,7 +140,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const bool impReady = (meta.flags & STREAMLOD_META_READY) != 0u;
 	const float3 sphereOffset = impReady ? meta.boundCenterAndRadius.xyz : bucket.boundCenterAndRadius.xyz;
 	const float3 centerWorld = inst.posAndScale.xyz + StreamLODRotateZ(sphereOffset * scale, rotZ);
-	const float centerDist = length(centerWorld - FrameBuffer::CameraPosAdjust.xyz);
+	const float centerDist = length(centerWorld - StreamLODCameraPosAdjust().xyz);
 
 	const float fadeDuration = max(ImpostorTuning.z, 0.01f);
 	const float cellFade = StreamLODLookupCellFade(
@@ -312,7 +312,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		: saturate(dot(normalWS, sunDir));
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		input.WorldPosition.xyz,
-		FrameBuffer::CameraPosAdjust.xyz);
+		StreamLODCameraPosAdjust().xyz);
 
 	float3 directLight = StreamLODHost::EvaluateDirectionalLightColor() * ndotl * worldShadow;
 
@@ -320,7 +320,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
 		directLight *= ExponentialHeightFog::GetSunlightFogAttenuation(
 			input.WorldPosition.xyz,
-			FrameBuffer::CameraPosAdjust.xyz);
+			StreamLODCameraPosAdjust().xyz);
 	}
 #		endif
 
@@ -343,9 +343,9 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 			1.0f);
 		const float4 expFog = inReflection
 			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
-				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos)
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos)
 			: ExponentialHeightFog::GetExponentialHeightFog(
-				input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos);
+				input.WorldPosition.xyz, StreamLODCameraPosAdjust().xyz, fogColor, screenPos);
 
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
 			litColor = lerp(litColor, fogColor, fogFactor);
@@ -366,7 +366,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		input.WorldPosition,
 		input.PreviousWorldPosition);
 
-	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
+	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false));
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);

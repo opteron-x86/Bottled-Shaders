@@ -94,8 +94,8 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float3 absCenter =
 		inst.posAndScale.xyz + StreamLODRotateZ(meta.boundCenterAndRadius.xyz * scale, rotZ);
 
-	const float3 centerCamRel = absCenter - FrameBuffer::CameraPosAdjust.xyz;
-	const float3 prevCenterCamRel = absCenter - FrameBuffer::CameraPreviousPosAdjust.xyz;
+	const float3 centerCamRel = absCenter - StreamLODCameraPosAdjust().xyz;
+	const float3 prevCenterCamRel = absCenter - StreamLODCameraPreviousPosAdjust().xyz;
 
 	// Direction pointing from tree framing sphere center toward camera.
 	const float3 viewDirWS = normalize(-centerCamRel);
@@ -108,7 +108,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float3 cardWorldPos = centerCamRel + unitCardOffsetWS * worldRadius;
 	const float3 prevCardWorldPos = prevCenterCamRel + unitCardOffsetWS * worldRadius;
 
-	vsout.Position = mul(FrameBuffer::CameraViewProj, float4(cardWorldPos, 1.0f));
+	vsout.Position = mul(StreamLODCameraViewProj(), float4(cardWorldPos, 1.0f));
 	vsout.CardWorldPos = cardWorldPos;
 	vsout.PrevCardWorldPos = prevCardWorldPos;
 	// Rotating the exact world-space unit card offset by -rotZ keeps CardPosOS 100% consistent
@@ -279,7 +279,7 @@ float main(VS_OUTPUT input) : SV_Depth
 	const float depth01 = saturate(accumDepth01 / max(colorWeightSum, 1e-4f));
 	const float signedOffset = (depth01 * 2.0f - 1.0f) * worldRadius;
 	const float3 pixelWorldPos = input.CardWorldPos + viewDirWS * signedOffset;
-	const float4 pixelClip = mul(FrameBuffer::CameraViewProj, float4(pixelWorldPos, 1.0f));
+	const float4 pixelClip = mul(StreamLODCameraViewProj(), float4(pixelWorldPos, 1.0f));
 	return saturate(pixelClip.z / max(pixelClip.w, 1e-4f));
 }
 
@@ -465,7 +465,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float3 pixelWorldPos = input.CardWorldPos + viewDirWS * signedOffset;
 	const float3 pixelPrevWorldPos = input.PrevCardWorldPos + viewDirWS * signedOffset;
 
-	const float4 pixelClip = mul(FrameBuffer::CameraViewProj, float4(pixelWorldPos, 1.0f));
+	const float4 pixelClip = mul(StreamLODCameraViewProj(), float4(pixelWorldPos, 1.0f));
 	psout.Depth = saturate(pixelClip.z / max(pixelClip.w, 1e-4f));
 
 	const float3 normalWS = normalize(StreamLODRotateZ(normalOS, rotZ));
@@ -487,7 +487,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float ndotl = saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f);
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		pixelWorldPos,
-		FrameBuffer::CameraPosAdjust.xyz);
+		StreamLODCameraPosAdjust().xyz);
 
 	float3 directLight = StreamLODHost::EvaluateDirectionalLightColor() * ndotl * worldShadow;
 
@@ -495,7 +495,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
 		directLight *= ExponentialHeightFog::GetSunlightFogAttenuation(
 			pixelWorldPos,
-			FrameBuffer::CameraPosAdjust.xyz);
+			StreamLODCameraPosAdjust().xyz);
 	}
 #		endif
 
@@ -518,9 +518,9 @@ PS_OUTPUT main(VS_OUTPUT input)
 			1.0f);
 		const float4 expFog = inReflection
 			? ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(
-				pixelWorldPos, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos)
+				pixelWorldPos, StreamLODCameraPosAdjust().xyz, fogColor, screenPos)
 			: ExponentialHeightFog::GetExponentialHeightFog(
-				pixelWorldPos, FrameBuffer::CameraPosAdjust.xyz, fogColor, screenPos);
+				pixelWorldPos, StreamLODCameraPosAdjust().xyz, fogColor, screenPos);
 
 		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
 			litColor = lerp(litColor, fogColor, fogFactor);
@@ -541,7 +541,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		float4(pixelWorldPos, 1.0f),
 		float4(pixelPrevWorldPos, 1.0f));
 
-	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
+	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false));
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);

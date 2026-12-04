@@ -28,10 +28,12 @@
 #include "StreamLOD/HostBridge.h"
 #include "streamlod/BosSwapCatalog.h"
 #include "streamlod/BsaArchive.h"
+#include "streamlod/DiskCache.h"
 #include "streamlod/GrassCacheReader.h"
 #include "streamlod/GrassTypes.h"
 #include "streamlod/PbrCatalog.h"
 #include "streamlod/PluginScanner.h"
+#include "streamlod/QualityPreset.h"
 #include "streamlod/RuleCatalog.h"
 #include "streamlod/SeasonSwapCatalog.h"
 #include "streamlod/TestSceneGenerator.h"
@@ -39,16 +41,15 @@
 #include "streamlod/WorldIndex.h"
 
 /**
- * @brief Runtime GPU-driven streaming LOD engine (Community Shaders / Bottled Shaders / Open Shaders feature).
+ * @brief Runtime GPU-driven streaming LOD engine for Community Shaders / Bottled Shaders / Open Shaders.
  *
- * Milestone 0: 10k instanced test meshes PoC (toggleable in UI for A/B diagnostics).
- * Milestone 1a: Full runtime GPU-instanced tree LOD via 360-degree hemi-octahedral impostors:
- *   - Built-in async TES4 plugin scanner + persistent binary WorldIndex (`StreamLOD/world_index.bin`)
- *   - Layered BSA v104/v105 + loose VFS + SSE/LE NIF loader + TruePBR/PBRNifPatcher catalog
- *   - Budgeted GPU offscreen impostor baker + FoliageAlpha coverage-preserving mips + BC3/BC4 DDC cache
- *   - 1 DrawIndexedInstancedIndirect batch for all distant forests, live EnableParent visibility bitset,
- *     live 5x5 cell handoff, Hi-Z culling, motion vectors, Linear Lighting, Weather Fog, Water Reflections,
- *     and live toggleable native `.btt` tree LOD suppression.
+ * Replaces static offline tree, terrain, and object LOD with runtime GPU-driven streaming:
+ *   - Built-in async plugin scanner + persistent binary WorldIndex (`StreamLOD/world_index.bin`)
+ *   - Layered BSA + loose VFS + NIF loader + TruePBR, Base Object Swapper, Seasons of Skyrim & JSON rules
+ *   - GPU terrain clipmap (CDLOD) + 3-tier Runtime Virtual Texturing + live Terrain Shadows heightmap feed
+ *   - Near-ring 3D tree meshes cross-fading into 360-degree octahedral tree impostors
+ *   - 3-tier GPU-instanced static object LOD, distant night lights, and distant animated VFX
+ *   - Automatic VRAM-aware quality presets and runtime disk cache management
  */
 struct StreamLOD : Feature
 {
@@ -65,12 +66,12 @@ public:
 	{
 		return {
 			T("feature.stream_lod.description",
-				"Runtime GPU-driven streaming LOD engine replacing static offline LOD with on-demand instancing, 360-degree octahedral impostors, and virtual texturing."),
+				"Runtime GPU-driven streaming LOD engine replacing offline tree, terrain, and object LOD with live on-demand instancing, octahedral impostors, and virtual texturing."),
 			{
-				T("feature.stream_lod.key_feature_1", "Zero offline generation: scans active load order in <1s with persistent binary WorldIndex + DDC cache"),
-				T("feature.stream_lod.key_feature_2", "Draws all distant forests in 1 DrawIndexedInstancedIndirect call via 360-degree octahedral impostors"),
-				T("feature.stream_lod.key_feature_3", "GPU compute culling with frustum, live 5x5 active-cell bitmask, EnableParent states, and Hi-Z occlusion"),
-				T("feature.stream_lod.key_feature_4", "Matches host Linear Lighting, Effects11, TruePBR, weather fog, Terrain Shadows, Skylighting, and Water Reflections")
+				T("feature.stream_lod.key_feature_1", "Zero offline LOD generation: automatically adapts to your active load order with persistent disk caching"),
+				T("feature.stream_lod.key_feature_2", "Seamless distant terrain, 3D + octahedral trees, static architecture/mountains, distant night lights, and waterfalls"),
+				T("feature.stream_lod.key_feature_3", "Automatic VRAM-aware quality presets with GPU frustum, active-cell handoff, and Hi-Z occlusion culling"),
+				T("feature.stream_lod.key_feature_4", "Full lighting, weather fog, snow cover, wetness, Terrain Shadows, Seasons of Skyrim, and water reflection integration")
 			}
 		};
 	}
@@ -85,13 +86,14 @@ public:
 	struct Settings
 	{
 		bool Enabled = true;
+		uint32_t QualityPreset = static_cast<uint32_t>(streamlod::QualityPreset::Auto);
 
-		// Milestone 1a — Octahedral Tree Impostor LOD (default active mode)
+		// Trees — Octahedral Impostors & Near-Ring 3D Meshes
 		bool EnableTreeImpostors = true;
 		bool SuppressVanillaTreeLOD = true;
 		bool EnableBosSwaps = true;
 		bool EnableDepthPrepass = true;
-		uint32_t DepthPrepassMode = 1u; // 0 = Off, 1 = Terrain & Trees, 2 = Terrain + Trees + Large Occluders, 3 = Full (All Statics)
+		uint32_t DepthPrepassMode = 2u; // 0 = Off, 1 = Terrain & Trees, 2 = Terrain + Trees + Large Occluders, 3 = Full (All Statics)
 		uint32_t ImpostorQualityPreset = static_cast<uint32_t>(ImpostorQuality::Balanced);
 		uint32_t MaxImpostorSlices = 512u; // 0 = Unlimited (up to 2048)
 		uint32_t MaxBakesPerFrame = 2u;
@@ -158,8 +160,8 @@ public:
 		uint32_t SeasonOverride = 0u;                     // 0=Auto (Calendar), 1=Spring, 2=Summer, 3=Autumn, 4=Winter
 		bool EnableWorldMapLOD = false;                   // Opt-in: render M2 CDLOD + 4K Macro Atlas in 3D World Map (preserves authored map mods by default)
 
-		// Milestone 7 — Hybrid Distant Grass LOD (GPU Procedural + Optional NGIO .cgid)
-		bool EnableDistantGrassLOD = true;
+		// Experimental — Distant Grass LOD (off by default)
+		bool EnableDistantGrassLOD = false;
 		bool PreferGrassCacheCgid = true;                 // Auto-stream Data/Grass/*.cgid cells when installed, procedural fallback otherwise
 		float DistantGrassMaxDistance = 28000.0f;
 		float DistantGrassMinDistanceOverride = 0.0f;     // 0 = Auto-align with GrassOptimizations / INI fGrassStartFadeDistance
@@ -611,6 +613,31 @@ private:
 	void SyncTerrainShadowsAndGrassAfterAtlasReady(ID3D11Device* device);
 	[[nodiscard]] streamlod::Season ComputeDesiredSeason() const noexcept;
 	void RenderWorldMapPass(ID3D11Device* device, ID3D11DeviceContext* ctx, RE::NiCamera* cam, bool reverseZ);
+
+	// Quality Presets, DXGI VRAM Telemetry, Runtime Cache Manager & Tabbed UI Helpers
+	void ApplyQualityPreset(streamlod::QualityPreset preset);
+	[[nodiscard]] streamlod::QualityPresetValues ExtractCurrentPresetValues() const noexcept;
+	void MarkPresetCustomIfDiverged() noexcept;
+	void RefreshGpuVramInfo(bool force = false);
+	void StartAsyncCacheInventoryScan();
+	void ClearCacheBucket(std::string_view bucket);
+	void DrawGeneralTab();
+	void DrawTreesTab();
+	void DrawTerrainTab();
+	void DrawObjectsTab();
+	void DrawWorldAndEffectsTab();
+	void DrawCacheAndStatsTab();
+
+	streamlod::host::GpuVramInfo gpuVramInfo_{};
+	std::chrono::steady_clock::time_point lastVramPollTime_{};
+	bool autoPresetApplied_ = false;
+	std::mutex cacheInventoryMutex_;
+	streamlod::StreamLodCacheInventory cacheInventory_{};
+	bool cacheInventoryValid_ = false;
+	std::atomic<bool> cacheScanInProgress_{ false };
+	std::jthread cacheScanThread_;
+	std::string cacheActionStatus_;
+	bool confirmClearAllCache_ = false;
 
 	// M5 animation previous-frame timer (exact zero-ghosting TAA/DLSS motion vectors)
 	// & primary-frame snapshot for RenderPostDeferred()

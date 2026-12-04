@@ -121,7 +121,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 	}
 
 	// 2. Camera-relative vector & distance culling.
-	const float3 dv = sphereCenterWorld - FrameBuffer::CameraPosAdjust.xyz;
+	const float3 dv = sphereCenterWorld - StreamLODCameraPosAdjust().xyz;
 	const float distSq = dot(dv, dv);
 	if (distSq > MaxDistSq || distSq < MinDistSq)
 		return;
@@ -142,9 +142,10 @@ void main(uint3 tid : SV_DispatchThreadID)
 	if (MinPixelSize > 0.0f && projPx < MinPixelSize)
 		return;
 
-	// 5. Conservative Hi-Z depth pyramid occlusion culling.
+	// 5. Conservative Hi-Z depth pyramid occlusion culling (disabled under VR stereo to avoid single-eye pop-in).
+#if !defined(FRAMEBUFFER_STEREOSCOPIC)
 	if (HiZEnabled > 0.5f && HiZWidth > 0.0f && HiZHeight > 0.0f) {
-		const float4 clipCenter = mul(FrameBuffer::CameraViewProj, float4(dv, 1.0f));
+		const float4 clipCenter = mul(StreamLODCameraViewProj(), float4(dv, 1.0f));
 		if (clipCenter.w > 0.0f) {
 			const float2 uv = (clipCenter.xy / clipCenter.w) * float2(0.5f, -0.5f) + 0.5f;
 			const float2 hiZSize = float2(HiZWidth, HiZHeight);
@@ -165,7 +166,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
 				const float nearScale = max(dist - boundRadius, 0.0f) / dist;
 				const float3 dvNear = dv * nearScale;
-				const float4 clipNear = mul(FrameBuffer::CameraViewProj, float4(dvNear, 1.0f));
+				const float4 clipNear = mul(StreamLODCameraViewProj(), float4(dvNear, 1.0f));
 				const float nearZ = clipNear.z / max(clipNear.w, 1e-4f);
 
 				const bool reverseZ = (CullFlags & kCullFlagReverseZ) != 0u;
@@ -194,6 +195,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 			}
 		}
 	}
+#endif
 
 	// 6. Dual-tier LOD routing:
 	//   - Near ring (dist <= Mesh3DMaxDist) with resident 3D model -> Tier-0 3D mesh bucket.
