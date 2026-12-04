@@ -1270,6 +1270,47 @@ inline bool BindMainDepthOnlyTarget(ID3D11DeviceContext* ctx)
 	return true;
 }
 
+// Binds Skyrim's main HDR color target (`kMAIN`) paired with read-only `kMAIN` depth for
+// post-deferred transparent/additive overlays (`StreamLOD::DistantVfx` & `StreamLOD::DistantLights`).
+inline bool BindMainColorAndReadOnlyDepthTarget(ID3D11DeviceContext* ctx)
+{
+	auto* renderer = globals::game::renderer;
+	if (!renderer || !ctx) {
+		return false;
+	}
+	auto& rts = renderer->GetRuntimeData().renderTargets;
+	ID3D11RenderTargetView* mainRTV = rts[RE::RENDER_TARGETS::kMAIN].RTV;
+	auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+	ID3D11DepthStencilView* mainDSV = mainDepth.readOnlyViews[0] ? mainDepth.readOnlyViews[0] : mainDepth.views[0];
+	if (!mainRTV || !mainDSV) {
+		return false;
+	}
+	ctx->OMSetRenderTargets(1, &mainRTV, mainDSV);
+	return true;
+}
+
+// Smooth night/twilight visibility factor [0..1] from Skyrim's live in-game clock:
+//   20:00..05:30 -> 1.0 (full night), 05:30..07:30 -> dawn fade, 18:00..20:00 -> dusk fade, 07:30..18:00 -> 0.0.
+[[nodiscard]] inline float ComputeSkyrimNightFactor() noexcept
+{
+	if (const auto* cal = RE::Calendar::GetSingleton()) {
+		const float h = cal->GetHour();
+		if (std::isfinite(h) && h >= 0.0f && h <= 24.5f) {
+			if (h >= 20.0f || h <= 5.5f) {
+				return 1.0f;
+			}
+			if (h < 7.5f) {
+				return std::clamp((7.5f - h) * 0.5f, 0.0f, 1.0f);
+			}
+			if (h > 18.0f) {
+				return std::clamp((h - 18.0f) * 0.5f, 0.0f, 1.0f);
+			}
+			return 0.0f;
+		}
+	}
+	return 0.5f;
+}
+
 // Resolves a list of BOS EditorIDs once on the main thread against Skyrim's live form table.
 // Returns a map of lowercase EditorID -> runtime FormID.
 [[nodiscard]] inline std::unordered_map<std::string, FormId> ResolveBosEditorIds(

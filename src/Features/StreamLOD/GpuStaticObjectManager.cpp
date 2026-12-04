@@ -16,7 +16,7 @@ namespace streamlod::adapter
 {
 namespace
 {
-constexpr std::uint32_t kStaticDdcFormatVersion = 5u;
+constexpr std::uint32_t kStaticDdcFormatVersion = 6u;
 constexpr std::uint32_t kCullGroupSize = 64u;
 constexpr std::uint32_t kFinalizeGroupSize = 64u;
 constexpr std::uint32_t kMaxSubmeshesPerStaticModel = 128u;
@@ -138,9 +138,14 @@ struct SerializedStaticSubmeshHeader
 	float roughnessOffset = 0.0f;
 
 	float emissiveMultiple = 0.0f;
-	std::uint32_t reserved[3]{};
+	float animPivot[3]{ 0.0f, 0.0f, 0.0f };
+
+	float animAxis[3]{ 0.0f, 0.0f, 1.0f };
+	float animAngularSpeed = 0.0f;
+
+	std::uint32_t reserved[4]{};
 };
-static_assert(sizeof(SerializedStaticSubmeshHeader) == 112);
+static_assert(sizeof(SerializedStaticSubmeshHeader) == 144);
 
 [[nodiscard]] std::uint32_t EncodeOctNormalSnorm16x2(const Vec3& rawN) noexcept
 {
@@ -273,6 +278,9 @@ struct StaticMaterialMergeKey
 	std::int32_t snowCosThresholdQ = 0;
 	std::array<std::int32_t, 3> emissiveColorQ{};
 	std::int32_t emissiveMultipleQ = 0;
+	std::array<std::int32_t, 3> animPivotQ{};
+	std::array<std::int32_t, 3> animAxisQ{};
+	std::int32_t animSpeedQ = 0;
 
 	[[nodiscard]] bool operator==(const StaticMaterialMergeKey&) const noexcept = default;
 };
@@ -302,6 +310,13 @@ struct StaticMaterialMergeKeyHash
 		mix(static_cast<std::uint32_t>(k.emissiveColorQ[1]));
 		mix(static_cast<std::uint32_t>(k.emissiveColorQ[2]));
 		mix(static_cast<std::uint32_t>(k.emissiveMultipleQ));
+		mix(static_cast<std::uint32_t>(k.animPivotQ[0]));
+		mix(static_cast<std::uint32_t>(k.animPivotQ[1]));
+		mix(static_cast<std::uint32_t>(k.animPivotQ[2]));
+		mix(static_cast<std::uint32_t>(k.animAxisQ[0]));
+		mix(static_cast<std::uint32_t>(k.animAxisQ[1]));
+		mix(static_cast<std::uint32_t>(k.animAxisQ[2]));
+		mix(static_cast<std::uint32_t>(k.animSpeedQ));
 		return h;
 	}
 };
@@ -335,6 +350,14 @@ struct StaticMaterialMergeKeyHash
 	p.uvMinAndRange[3] = rs.uvRange[1];
 	p.baseVertex = rs.baseVertex;
 	p.tierIndex = clampedTier;
+	p.animPivotAndSpeed[0] = rs.animPivot[0];
+	p.animPivotAndSpeed[1] = rs.animPivot[1];
+	p.animPivotAndSpeed[2] = rs.animPivot[2];
+	p.animPivotAndSpeed[3] = rs.animAngularSpeed;
+	p.animAxisAndPad[0] = rs.animAxis[0];
+	p.animAxisAndPad[1] = rs.animAxis[1];
+	p.animAxisAndPad[2] = rs.animAxis[2];
+	p.animAxisAndPad[3] = 0.0f;
 	return slot;
 }
 
@@ -697,6 +720,13 @@ std::vector<std::uint8_t> StaticMeshAssetBlob::Serialize() const
 		sh.emissiveColor[0] = sm.emissiveColor[0];
 		sh.emissiveColor[1] = sm.emissiveColor[1];
 		sh.emissiveColor[2] = sm.emissiveColor[2];
+		sh.animPivot[0] = sm.animPivot[0];
+		sh.animPivot[1] = sm.animPivot[1];
+		sh.animPivot[2] = sm.animPivot[2];
+		sh.animAxis[0] = sm.animAxis[0];
+		sh.animAxis[1] = sm.animAxis[1];
+		sh.animAxis[2] = sm.animAxis[2];
+		sh.animAngularSpeed = sm.animAngularSpeed;
 		AppendPod(out, sh);
 
 		out.insert(out.end(), sm.diffusePath.begin(), sm.diffusePath.end());
@@ -790,6 +820,9 @@ std::optional<StaticMeshAssetBlob> StaticMeshAssetBlob::Deserialize(std::span<co
 		sm.materialFlags = sh.materialFlags;
 		sm.uvMin = { sh.uvMin[0], sh.uvMin[1] };
 		sm.uvRange = { sh.uvRange[0], sh.uvRange[1] };
+		sm.animPivot = { sh.animPivot[0], sh.animPivot[1], sh.animPivot[2] };
+		sm.animAxis = { sh.animAxis[0], sh.animAxis[1], sh.animAxis[2] };
+		sm.animAngularSpeed = sh.animAngularSpeed;
 
 		sm.vertices.resize(sh.vertexCount);
 		if (vBytes > 0u) {
@@ -1653,7 +1686,8 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	WorldspaceId worldspaceId,
 	const StaticObjectConfig& config,
 	const BosWorldspaceEvaluator* bosEval,
-	BosApplyStats* outBosStats)
+	BosApplyStats* outBosStats,
+	std::shared_ptr<const RuleCatalog> ruleCatalog)
 {
 	StopWorkers();
 	instanceCount_ = 0u;
@@ -1708,7 +1742,13 @@ bool GpuStaticObjectManager::BeginWorldspace(
 
 		const bool initDisabled =
 			(pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u;
-		if (initDisabled && pl.enableParentFormId == kInvalidFormId) {
+		const bool isPersistent =
+			(pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
+		const bool isDoor =
+			(pl.flags & static_cast<std::uint16_t>(PlacementFlags::IsDoor)) != 0u ||
+			(pl.modelIndex < worldIndex.models.size() &&
+			 worldIndex.models[pl.modelIndex].kind == BaseFormKind::Door);
+		if (initDisabled && pl.enableParentFormId == kInvalidFormId && !isPersistent) {
 			continue;
 		}
 		if (pl.modelIndex >= worldIndex.models.size()) {
@@ -1734,7 +1774,10 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		}
 
 		const std::uint32_t instIdx = static_cast<std::uint32_t>(instances.size());
-		if (pl.enableParentFormId != kInvalidFormId) {
+		const bool needsLivePoll =
+			pl.enableParentFormId != kInvalidFormId ||
+			(isPersistent && (initDisabled || isDoor));
+		if (needsLivePoll) {
 			instFlags |= InstanceFlags::HasEnableParent;
 			StaticEnableParentLink link{};
 			link.instanceIndex = instIdx;
@@ -1783,7 +1826,9 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		worldIndex.textureSets,
 		instances,
 		std::move(epLinks),
-		config);
+		config,
+		std::move(ruleCatalog),
+		ws->editorId);
 }
 
 bool GpuStaticObjectManager::BeginWorldspaceInstances(
@@ -1805,7 +1850,9 @@ bool GpuStaticObjectManager::BeginWorldspaceInstances(
 		textureSets,
 		instances,
 		{},
-		config);
+		config,
+		nullptr,
+		{});
 }
 
 bool GpuStaticObjectManager::BeginWorldspaceCommon(
@@ -1817,13 +1864,16 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 	const std::unordered_map<FormId, IndexedTextureSet>& textureSets,
 	std::span<const GpuStaticInstanceData> instances,
 	std::vector<StaticEnableParentLink> enableParentLinks,
-	const StaticObjectConfig& config)
+	const StaticObjectConfig& config,
+	std::shared_ptr<const RuleCatalog> ruleCatalog,
+	std::string worldspaceEditorId)
 {
 	if (!device || !vfs || allModels.empty() || instances.empty()) {
 		return false;
 	}
 
 	StopWorkers();
+	ruleCatalog_ = std::move(ruleCatalog);
 
 	config_ = config;
 	// 0 = Unlimited (up to 4096 resident static model variants); default 1024.
@@ -1887,7 +1937,21 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 			continue;
 		}
 		const StaticModelExtra& extra = (mIdx < staticExtras.size()) ? staticExtras[mIdx] : kEmptyExtra;
-		if (!IsQualifyingStaticModel(m, extra, config_.minStaticSpan)) {
+		ResolvedRule resolvedRule{};
+		const ResolvedRule* rulePtr = nullptr;
+		if (ruleCatalog_ && !ruleCatalog_->Empty()) {
+			RuleQuery rq{};
+			rq.modelPath = m.modelPath;
+			rq.editorId = m.editorId;
+			rq.worldspace = worldspaceEditorId;
+			rq.formId = m.baseFormId;
+			rq.kind = m.kind;
+			resolvedRule = ruleCatalog_->Evaluate(rq);
+			if (resolvedRule.matchedRuleCount > 0u) {
+				rulePtr = &resolvedRule;
+			}
+		}
+		if (!IsQualifyingStaticModel(m, extra, config_.minStaticSpan, rulePtr)) {
 			continue;
 		}
 
@@ -1907,6 +1971,15 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 			vr.approxBoundRadius = std::max(rad, 32.0f);
 			vr.placementCount = cnt;
 			vr.hasDistantLod = extra.hasDistantLodFlag || !extra.lodMeshPath.empty();
+			if (rulePtr) {
+				vr.ruleForceInclude = rulePtr->forceInclude.value_or(false);
+				vr.ruleIsOccluder = rulePtr->isOccluder;
+				vr.ruleEmissiveScale = rulePtr->emissiveScale.value_or(1.0f);
+				vr.ruleDisableAnimation = rulePtr->disableAnimation.value_or(false);
+				vr.ruleSpinSpeed = rulePtr->spinSpeedRadPerSec;
+				vr.ruleSpinAxis = rulePtr->spinAxis;
+				vr.ruleSpinPivot = rulePtr->spinPivot;
+			}
 			variants_.push_back(std::move(vr));
 		} else {
 			StaticVariantRecord& existing = variants_[it->second];
@@ -1914,6 +1987,15 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 			existing.approxBoundRadius = std::max(existing.approxBoundRadius, rad);
 			existing.placementCount += cnt;
 			existing.hasDistantLod = existing.hasDistantLod || extra.hasDistantLodFlag || !extra.lodMeshPath.empty();
+			if (rulePtr) {
+				existing.ruleForceInclude = existing.ruleForceInclude || rulePtr->forceInclude.value_or(false);
+				if (rulePtr->isOccluder.has_value()) existing.ruleIsOccluder = rulePtr->isOccluder;
+				if (rulePtr->emissiveScale.has_value()) existing.ruleEmissiveScale = *rulePtr->emissiveScale;
+				if (rulePtr->disableAnimation.has_value()) existing.ruleDisableAnimation = *rulePtr->disableAnimation;
+				if (rulePtr->spinSpeedRadPerSec.has_value()) existing.ruleSpinSpeed = rulePtr->spinSpeedRadPerSec;
+				if (rulePtr->spinAxis.has_value()) existing.ruleSpinAxis = rulePtr->spinAxis;
+				if (rulePtr->spinPivot.has_value()) existing.ruleSpinPivot = rulePtr->spinPivot;
+			}
 		}
 		modelIndexToVariantId[mIdx] = it->second;
 	}
@@ -2853,6 +2935,12 @@ void GpuStaticObjectManager::EnqueueInRangeVariants()
 			pj.priority = v.lastPriority;
 			pj.modelPath = v.modelPath;
 			pj.extra = v.extra;
+			pj.forceInclude = v.ruleForceInclude;
+			pj.emissiveScale = v.ruleEmissiveScale;
+			pj.disableAnimation = v.ruleDisableAnimation;
+			pj.spinSpeedOverride = v.ruleSpinSpeed;
+			pj.spinAxisOverride = v.ruleSpinAxis;
+			pj.spinPivotOverride = v.ruleSpinPivot;
 			v.state = VariantResidency::Queued;
 			prepareQueue_.push_back(std::move(pj));
 			addedAny = true;
@@ -3083,8 +3171,8 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 		}
 	}
 
-	// Guard against tiny clutter unless explicitly flagged HasDistantLOD / authored LOD.
-	if (!usedAuthoredLod && !job.extra.hasDistantLodFlag) {
+	// Guard against tiny clutter unless explicitly flagged HasDistantLOD / authored LOD / rule forceInclude.
+	if (!usedAuthoredLod && !job.extra.hasDistantLodFlag && !job.forceInclude) {
 		const Vec3 size = modelOpt->bounds.max - modelOpt->bounds.min;
 		const float maxSpan = std::max({ size.x, size.y, size.z });
 		if (maxSpan < config_.minStaticSpan) {
@@ -3094,7 +3182,7 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 	}
 
 	// 3. Compute content-addressed DDC key covering mesh bytes, LOD mode, 3-tier QEM settings,
-	//    resolved MODS/PBR/glow textures, emissive parameters, and directional snow parameters.
+	//    resolved MODS/PBR/glow textures, emissive parameters, directional snow, and M5A rule overrides.
 	const std::uint32_t ratioPct = static_cast<std::uint32_t>(std::lround(config_.targetTriangleRatio * 100.0f));
 	const std::uint32_t farRatioPct = static_cast<std::uint32_t>(std::lround(config_.farLodTriangleRatio * 100.0f));
 	const std::uint32_t ultraFarRatioPct = static_cast<std::uint32_t>(std::lround(config_.ultraFarLodTriangleRatio * 100.0f));
@@ -3112,6 +3200,19 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 	hasher.UpdateU32(config_.ultraFarLodMinTriangles);
 	hasher.UpdateU32(job.extra.isDirectionalSnow ? 1u : 0u);
 	hasher.UpdateU32(static_cast<std::uint32_t>(std::lround(snowCosThreshold * 10000.0f)));
+	hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.emissiveScale)));
+	hasher.UpdateU32(job.disableAnimation ? 1u : 0u);
+	hasher.UpdateU32(job.spinSpeedOverride.has_value() ? static_cast<std::uint32_t>(QuantizeFloat1e4(*job.spinSpeedOverride)) : 0x80000000u);
+	if (job.spinAxisOverride.has_value()) {
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinAxisOverride->x)));
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinAxisOverride->y)));
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinAxisOverride->z)));
+	}
+	if (job.spinPivotOverride.has_value()) {
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinPivotOverride->x)));
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinPivotOverride->y)));
+		hasher.UpdateU32(static_cast<std::uint32_t>(QuantizeFloat1e4(job.spinPivotOverride->z)));
+	}
 	hasher.Update(activeMeshPath);
 	hasher.Update(*nifBytes);
 
@@ -3172,8 +3273,11 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				continue;
 			}
 
-			// Never feed translucent alpha-blended submeshes (floating black Dragonsreach window shells,
-			// opaque cyan waterfall ramps, mist/FX cards) or non-alpha-tested decals into the opaque G-Buffer!
+			// Never feed BSEffectShaderProperty shapes (waterwheel spray emitters, fire/smoke/waterfalls),
+			// translucent alpha-blended submeshes, or non-alpha-tested decals into the opaque G-Buffer!
+			if (sm.material.isEffectShader) {
+				continue;
+			}
 			if (sm.material.alphaBlendEnabled && !sm.material.alphaTestEnabled) {
 				continue;
 			}
@@ -3283,6 +3387,37 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				finalEmitMult = emitMult;
 			}
 
+			if (finalEmitMult > 1e-4f && std::isfinite(job.emissiveScale)) {
+				finalEmitMult = std::clamp(finalEmitMult * std::max(job.emissiveScale, 0.0f), 0.0f, 16.0f);
+			}
+
+			// Resolve M5A rigid spin animation (NIF controller + optional RuleCatalog overrides).
+			std::array<float, 3> animPivot{ 0.0f, 0.0f, 0.0f };
+			std::array<float, 3> animAxis{ 0.0f, 0.0f, 1.0f };
+			float animAngularSpeed = 0.0f;
+			if (!job.disableAnimation) {
+				if (sm.spinAnim.active) {
+					animPivot = { sm.spinAnim.pivot.x, sm.spinAnim.pivot.y, sm.spinAnim.pivot.z };
+					animAxis = { sm.spinAnim.axis.x, sm.spinAnim.axis.y, sm.spinAnim.axis.z };
+					animAngularSpeed = sm.spinAnim.angularSpeedRadPerSec;
+				}
+				if (job.spinSpeedOverride.has_value()) {
+					animAngularSpeed = *job.spinSpeedOverride;
+				}
+				if (job.spinAxisOverride.has_value()) {
+					const Vec3 n = Normalize(*job.spinAxisOverride, { 0.0f, 0.0f, 1.0f });
+					animAxis = { n.x, n.y, n.z };
+				}
+				if (job.spinPivotOverride.has_value()) {
+					animPivot = { job.spinPivotOverride->x, job.spinPivotOverride->y, job.spinPivotOverride->z };
+				}
+				if (!std::isfinite(animAngularSpeed) || std::abs(animAngularSpeed) <= 1e-4f) {
+					animAngularSpeed = 0.0f;
+					animPivot = { 0.0f, 0.0f, 0.0f };
+					animAxis = { 0.0f, 0.0f, 1.0f };
+				}
+			}
+
 			std::uint32_t mFlags = StaticMeshMaterialFlags::None;
 			if (sm.material.alphaTestEnabled) mFlags |= StaticMeshMaterialFlags::AlphaTest;
 			if (sm.material.vertexColorsEnabled) mFlags |= StaticMeshMaterialFlags::VertexColors;
@@ -3325,6 +3460,17 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				QuantizeFloat1e4(finalEmitCol[2])
 			};
 			mKey.emissiveMultipleQ = QuantizeFloat1e4(finalEmitMult);
+			mKey.animPivotQ = {
+				QuantizeFloat1e4(animPivot[0]),
+				QuantizeFloat1e4(animPivot[1]),
+				QuantizeFloat1e4(animPivot[2])
+			};
+			mKey.animAxisQ = {
+				QuantizeFloat1e4(animAxis[0]),
+				QuantizeFloat1e4(animAxis[1]),
+				QuantizeFloat1e4(animAxis[2])
+			};
+			mKey.animSpeedQ = QuantizeFloat1e4(animAngularSpeed);
 
 			auto grpIt = mergeGroups.find(mKey);
 			bool canMerge = false;
@@ -3365,6 +3511,9 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				asset.emissiveColor = finalEmitCol;
 				asset.emissiveMultiple = finalEmitMult;
 				asset.materialFlags = mFlags;
+				asset.animPivot = animPivot;
+				asset.animAxis = animAxis;
+				asset.animAngularSpeed = animAngularSpeed;
 				asset.indices = std::move(subIndices);
 
 				const std::size_t newIdx = blob.submeshes.size();
@@ -3600,6 +3749,9 @@ bool GpuStaticObjectManager::UploadReadyModel(
 		rs.emissiveColor = sm.emissiveColor;
 		rs.emissiveMultiple = sm.emissiveMultiple;
 		rs.materialFlags = sm.materialFlags;
+		rs.animPivot = sm.animPivot;
+		rs.animAxis = sm.animAxis;
+		rs.animAngularSpeed = sm.animAngularSpeed;
 
 		if (!AllocateMegaVerts(device, ctx, sm.vertices, rs.vertSlabIdx, rs.baseVertex)) {
 			continue;
@@ -3709,7 +3861,9 @@ bool GpuStaticObjectManager::UploadReadyModel(
 	// Conservatively expand variant world/in-range/cluster AABBs if actual loaded NIF framing sphere exceeds world_index bounds.
 	const float exactLocalRadius = std::max(job.blob.framingSphere.radius, 1.0f);
 	variant.maxBoundRadius = exactLocalRadius * variant.maxInstanceScale;
-	variant.isOccluder = (variant.maxBoundRadius >= config_.occluderMinRadius);
+	variant.isOccluder = variant.ruleIsOccluder.has_value()
+		? *variant.ruleIsOccluder
+		: (variant.maxBoundRadius >= config_.occluderMinRadius);
 	const float exactLocalReach = Length(job.blob.framingSphere.center) + exactLocalRadius;
 	const float exactWorldReach = exactLocalReach * variant.maxInstanceScale;
 	if (exactWorldReach > variant.maxWorldReach) {
@@ -3976,9 +4130,11 @@ void GpuStaticObjectManager::UpdateEnableParentBitset(ID3D11DeviceContext* ctx, 
 		bool visible = !link.initiallyDisabled;
 		if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(link.refFormId)) {
 			visible = !ref->IsDisabled() && !ref->IsDeleted();
-		} else if (auto* parentRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(link.enableParentFormId)) {
-			const bool parentEnabled = !parentRef->IsDisabled() && !parentRef->IsDeleted();
-			visible = link.opposite ? !parentEnabled : parentEnabled;
+		} else if (link.enableParentFormId != kInvalidFormId) {
+			if (auto* parentRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(link.enableParentFormId)) {
+				const bool parentEnabled = !parentRef->IsDisabled() && !parentRef->IsDeleted();
+				visible = link.opposite ? !parentEnabled : parentEnabled;
+			}
 		}
 
 		const std::uint32_t wordIdx = link.instanceIndex >> 5u;

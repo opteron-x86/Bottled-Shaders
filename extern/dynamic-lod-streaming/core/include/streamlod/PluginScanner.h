@@ -13,6 +13,8 @@
 
 namespace streamlod
 {
+class RuleCatalog;
+
 // Four-character TES4 record / subrecord tag (little-endian packed, e.g. MakeFourCC("WRLD")).
 using FourCC = std::uint32_t;
 
@@ -34,6 +36,8 @@ inline constexpr FourCC kTagTREE = MakeFourCC("TREE");
 inline constexpr FourCC kTagSTAT = MakeFourCC("STAT");
 inline constexpr FourCC kTagMSTT = MakeFourCC("MSTT");
 inline constexpr FourCC kTagACTI = MakeFourCC("ACTI");
+inline constexpr FourCC kTagDOOR = MakeFourCC("DOOR");
+inline constexpr FourCC kTagLIGH = MakeFourCC("LIGH");
 inline constexpr FourCC kTagLAND = MakeFourCC("LAND");
 inline constexpr FourCC kTagLTEX = MakeFourCC("LTEX");
 inline constexpr FourCC kTagTXST = MakeFourCC("TXST");
@@ -48,6 +52,7 @@ inline constexpr FourCC kTagOBND = MakeFourCC("OBND");
 inline constexpr FourCC kTagNAME = MakeFourCC("NAME");
 inline constexpr FourCC kTagDATA = MakeFourCC("DATA");
 inline constexpr FourCC kTagDNAM = MakeFourCC("DNAM");
+inline constexpr FourCC kTagFNAM = MakeFourCC("FNAM");
 inline constexpr FourCC kTagHNAM = MakeFourCC("HNAM");
 inline constexpr FourCC kTagSNAM = MakeFourCC("SNAM");
 inline constexpr FourCC kTagTNAM = MakeFourCC("TNAM");
@@ -94,8 +99,14 @@ struct PluginScanOptions
 {
     bool scanTrees = true;
     bool scanStatics = true;          // M3: STAT / MSTT / ACTI + MODS / MNAM / DNAM / OBND
+    bool scanDoors = true;            // M5A: Large exterior DOOR forms (gates, portcullises)
+    bool scanLights = true;           // M5A: Exterior LIGH forms & placements (distant light glow sprites)
+    bool scanVfx = true;              // M5B: Exterior distant VFX (waterfalls, rapids, fire, smoke plumes)
     bool scanLandscape = true;        // M2: TXST / LTEX / WRLD DNAM / CELL XCLW / LAND
     float staticMinSpan = 128.0f;     // Minimum bounding span for non-HasDistantLOD static models
+    float doorMinSpan = 140.0f;       // Minimum bounding span for exterior DOOR models
+    float lightMinRadius = 160.0f;    // Minimum LIGH radius for distant light glow sprites
+    const RuleCatalog* rules = nullptr; // Optional M5 RuleCatalog overrides for forceInclude / exclude
     std::uint32_t workerThreads = 0u; // 0 = auto hardware_concurrency
 };
 
@@ -112,6 +123,11 @@ struct PluginScanStats
     std::uint64_t landCellsResolved = 0u;
     std::uint64_t staticModelsFound = 0u;
     std::uint64_t staticPlacementsResolved = 0u;
+    std::uint64_t doorModelsFound = 0u;
+    std::uint64_t vfxModelsFound = 0u;
+    std::uint64_t vfxPlacementsResolved = 0u;
+    std::uint64_t lightFormsFound = 0u;
+    std::uint64_t lightPlacementsResolved = 0u;
     double elapsedMilliseconds = 0.0;
 };
 

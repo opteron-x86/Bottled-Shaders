@@ -34,7 +34,7 @@ struct PbrMaterialInfo
 // Material extracted from a NIF shape's BSLightingShaderProperty / BSEffectShaderProperty.
 struct NifMaterial
 {
-    // Skyrim BSShaderTextureSet slots (0=Diffuse, 1=Normal, 2=Glow/RMAOS, 6=Backlight/RMAOS, etc.)
+    // Skyrim BSShaderTextureSet slots (0=Diffuse/EffectSource, 1=Normal, 2=Glow/RMAOS, 6=Backlight/RMAOS, etc.)
     std::array<std::string, 9> textureSlots{};
     float uvOffset[2]{ 0.0f, 0.0f };
     float uvScale[2]{ 1.0f, 1.0f };
@@ -53,7 +53,33 @@ struct NifMaterial
     bool externalEmittance = false;
     bool ownEmit = false;
     bool isDecal = false;
+
+    // Milestone 5B: BSEffectShaderProperty + NiAlphaProperty blend & UV scroll metadata
+    bool isEffectShader = false;
+    bool isAdditiveBlend = false;
+    std::uint8_t srcBlendMode = 6u; // NiAlphaProperty::ALPHA_SRC_ALPHA
+    std::uint8_t dstBlendMode = 7u; // NiAlphaProperty::ALPHA_INV_SRC_ALPHA
+    std::string greyscaleTexPath;   // Optional greyscale-to-palette gradient (e.g. GradWhiteWater.dds)
+    std::array<float, 4> baseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    float baseColorScale = 1.0f;
+    float uvScrollSpeed[2]{ 0.0f, 0.0f }; // UV units / sec from BSEffectShaderPropertyFloatController
+    float softFalloffDepth = 0.0f;
+    float lightingInfluence = 0.0f; // 0 = unlit/emissive, 1 = scene-lit
+    bool greyscaleToPaletteColor = false;
+    bool greyscaleToPaletteAlpha = false;
+
     PbrMaterialInfo pbr{};
+};
+
+// Milestone 5A: Constant-rate rigid spin animation extracted from NiControllerManager /
+// NiControllerSequence / NiTransformController -> NiTransformInterpolator -> NiTransformData
+// (e.g. windmill blades, lumbermill waterwheels). Expressed in baked model space.
+struct SpinAnimationInfo
+{
+    bool active = false;
+    Vec3 pivot{};                        // Model-space rotation pivot
+    Vec3 axis{ 0.0f, 0.0f, 1.0f };       // Model-space unit rotation axis
+    float angularSpeedRadPerSec = 0.0f;  // Signed angular velocity (rad/s)
 };
 
 struct NifVertex
@@ -70,6 +96,7 @@ struct NifSubmesh
     std::vector<NifVertex> vertices;
     std::vector<std::uint32_t> indices;
     NifMaterial material;
+    SpinAnimationInfo spinAnim{};
     Aabb bounds{};
 };
 

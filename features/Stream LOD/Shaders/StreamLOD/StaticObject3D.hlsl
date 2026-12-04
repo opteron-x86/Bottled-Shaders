@@ -57,7 +57,7 @@ cbuffer RenderParams : register(b0)
 	float2 TimingReserved;
 };
 
-// Byte-for-byte match with `streamlod::adapter::StaticDrawParamsCB` (96 bytes, 256-byte D3D11.1 slot stride).
+// Byte-for-byte match with `streamlod::adapter::StaticDrawParamsCB` (128 bytes, 256-byte D3D11.1 slot stride).
 // 100% static per (submesh, tier) draw slot for zero-Map D3D11.1 VSSetConstantBuffers1/PSSetConstantBuffers1 binding.
 cbuffer StaticDrawParams : register(b1)
 {
@@ -73,6 +73,8 @@ cbuffer StaticDrawParams : register(b1)
 	uint BaseVertex;             // Vertex base offset inside Mega-VB slab
 	uint TierIndex;              // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
 	uint2 DrawParamsPad;
+	float4 AnimPivotAndSpeed;    // xyz = baked model-space spin pivot, w = angularSpeedRadPerSec (0 = static)
+	float4 AnimAxisAndPad;       // xyz = unit model-space spin axis, w = unused
 };
 
 // Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
@@ -107,6 +109,12 @@ float3 StreamLODRotateQuat(float3 v, float4 q)
 {
 	const float3 t = 2.0f * cross(q.xyz, v);
 	return v + q.w * t + cross(q.xyz, t);
+}
+
+// Rodrigues rotation around a unit axis (used for M5A animated windmills & waterwheels).
+float3 StreamLODSpinOffset(float3 r, float3 axis, float s, float c)
+{
+	return r * c + cross(axis, r) * s + axis * (dot(axis, r) * (1.0f - c));
 }
 
 #if defined(DEPTH_NULL_VS)
@@ -155,7 +163,14 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const PackedStaticVertex v = MeshVertices[BaseVertex + vertexID];
 
 	const float scale = max(inst.posAndScale.w, 0.01f);
-	const float3 localPos = StreamLODRotateQuat(v.position * scale, inst.rotQuat);
+	float3 meshPos = v.position;
+	[branch]
+	if (abs(AnimPivotAndSpeed.w) > 1e-4f) {
+		float s, c;
+		sincos(CurrentTimer * AnimPivotAndSpeed.w, s, c);
+		meshPos = AnimPivotAndSpeed.xyz + StreamLODSpinOffset(meshPos - AnimPivotAndSpeed.xyz, AnimAxisAndPad.xyz, s, c);
+	}
+	const float3 localPos = StreamLODRotateQuat(meshPos * scale, inst.rotQuat);
 	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
 	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
 	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
@@ -173,7 +188,14 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const PackedStaticVertex v = MeshVertices[BaseVertex + vertexID];
 
 	const float scale = max(inst.posAndScale.w, 0.01f);
-	const float3 localPos = StreamLODRotateQuat(v.position * scale, inst.rotQuat);
+	float3 meshPos = v.position;
+	[branch]
+	if (abs(AnimPivotAndSpeed.w) > 1e-4f) {
+		float s, c;
+		sincos(CurrentTimer * AnimPivotAndSpeed.w, s, c);
+		meshPos = AnimPivotAndSpeed.xyz + StreamLODSpinOffset(meshPos - AnimPivotAndSpeed.xyz, AnimAxisAndPad.xyz, s, c);
+	}
+	const float3 localPos = StreamLODRotateQuat(meshPos * scale, inst.rotQuat);
 	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
 	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
 
@@ -236,16 +258,36 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float scale = max(inst.posAndScale.w, 0.01f);
 	const float4 q = inst.rotQuat;
 
-	const float3 localPos = StreamLODRotateQuat(v.position * scale, q);
-	const float3 localNormal = DecodeOctNormal(v.packedNormal);
+	float3 meshPosNow = v.position;
+	float3 meshPosPrev = v.position;
+	float3 localNormal = DecodeOctNormal(v.packedNormal);
+	[branch]
+	if (abs(AnimPivotAndSpeed.w) > 1e-4f) {
+		const float3 pivot = AnimPivotAndSpeed.xyz;
+		const float3 axis = AnimAxisAndPad.xyz;
+		const float3 rel = v.position - pivot;
+		float sNow, cNow;
+		sincos(CurrentTimer * AnimPivotAndSpeed.w, sNow, cNow);
+		meshPosNow = pivot + StreamLODSpinOffset(rel, axis, sNow, cNow);
+		localNormal = StreamLODSpinOffset(localNormal, axis, sNow, cNow);
+
+		// Exact previous-frame rotation via PreviousTimer (TimingReserved.x) -> zero-ghosting TAA/DLSS motion vectors!
+		float sPrev, cPrev;
+		sincos(TimingReserved.x * AnimPivotAndSpeed.w, sPrev, cPrev);
+		meshPosPrev = pivot + StreamLODSpinOffset(rel, axis, sPrev, cPrev);
+	}
+
+	const float3 localPos = StreamLODRotateQuat(meshPosNow * scale, q);
+	const float3 prevLocalPos = StreamLODRotateQuat(meshPosPrev * scale, q);
 	const float3 rawNormalWS = StreamLODRotateQuat(localNormal, q);
 	const float3 normalWS = (dot(rawNormalWS, rawNormalWS) > 1e-6f)
 		? normalize(rawNormalWS)
 		: float3(0.0f, 0.0f, 1.0f);
 	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
+	const float3 prevAbsWorldPos = inst.posAndScale.xyz + prevLocalPos;
 
 	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
-	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
+	const float4 prevWorldPos = float4(prevAbsWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
 
 	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
 	vsout.WorldPosition = worldPos;

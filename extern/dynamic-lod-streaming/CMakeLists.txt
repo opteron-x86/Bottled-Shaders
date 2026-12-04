@@ -39,6 +39,7 @@ add_library(streamlod_core STATIC
     core/src/OctahedralMath.cpp
     core/src/PbrCatalog.cpp
     core/src/PluginScanner.cpp
+    core/src/RuleCatalog.cpp
     core/src/StaticObjectTypes.cpp
     core/src/TerrainBuilder.cpp
     core/src/TestSceneGenerator.cpp
@@ -100,6 +101,7 @@ if(STREAMLOD_BUILD_TESTS)
         tests/BsaNifTests.cpp
         tests/DecompressTests.cpp
         tests/DiskCacheTests.cpp
+        tests/DynamicLodM5Tests.cpp
         tests/FoliageAlphaTests.cpp
         tests/ImpostorCacheFormatTests.cpp
         tests/MeshSimplifierTests.cpp

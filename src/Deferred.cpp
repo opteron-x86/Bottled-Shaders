@@ -908,6 +908,13 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 	state->inWorld = true;
 	func(a1);
 
+	if (globals::shaderCache->IsEnabled()) {
+		auto& streamLOD = globals::features::streamLOD;
+		if (streamLOD.loaded && streamLOD.settings.Enabled) {
+			streamLOD.RenderPostDeferred();
+		}
+	}
+
 	state->inWorld = false;
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 };

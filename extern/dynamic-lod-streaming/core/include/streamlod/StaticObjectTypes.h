@@ -12,6 +12,7 @@ namespace streamlod
 {
 struct IndexedBaseModel;
 struct NifModel;
+struct ResolvedRule;
 class TruePbrCatalog;
 
 // Single MODS alternate texture override entry on a STAT / MSTT / ACTI base model.
@@ -61,13 +62,21 @@ std::uint32_t ApplyTextureSetOverrides(
     const std::unordered_map<FormId, IndexedTextureSet>& txstMap,
     const TruePbrCatalog* pbrCatalog = nullptr);
 
-// Determines whether a STAT / MSTT / ACTI base model qualifies for distant M3 static object LOD.
+// Determines whether a STAT / MSTT / ACTI / DOOR base model qualifies for distant M3/M5 static object LOD.
 // Keeps mountains, cliffs, rocks, castles, forts, bridges, towers, walls, ruins, farmhouses,
-// and exterior architecture while excluding invisible markers, triggers, collision-only meshes,
-// FX planes, decals, generated LOD blocks, and small interior clutter.
+// large exterior gates/doors, and exterior architecture while excluding invisible markers, triggers,
+// collision-only meshes, FX planes, decals, generated LOD blocks, and small interior clutter.
 [[nodiscard]] bool IsQualifyingStaticModel(
     const IndexedBaseModel& model,
     const StaticModelExtra& extra,
-    float minSpan = 128.0f) noexcept;
+    float minSpan = 128.0f,
+    const ResolvedRule* rule = nullptr) noexcept;
+
+// Determines whether a STAT / MSTT / ACTI base model qualifies for Milestone 5B distant VFX LOD
+// (waterfalls, rapids, campfire/brazier flames, chimney/volcano smoke plumes, steam vents).
+[[nodiscard]] bool IsQualifyingVfxModel(
+    const IndexedBaseModel& model,
+    const StaticModelExtra& extra,
+    const ResolvedRule* rule = nullptr) noexcept;
 
 } // namespace streamlod

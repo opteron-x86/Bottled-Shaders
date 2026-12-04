@@ -25,6 +25,7 @@
 #include "streamlod/MeshSimplifier.h"
 #include "streamlod/NifLoader.h"
 #include "streamlod/PbrCatalog.h"
+#include "streamlod/RuleCatalog.h"
 #include "streamlod/StaticObjectTypes.h"
 #include "streamlod/WorldIndex.h"
 
@@ -132,8 +133,10 @@ struct alignas(16) StaticDrawParamsCB
 	std::uint32_t baseVertex = 0u;                           // Vertex base offset inside Mega-VB slab
 	std::uint32_t tierIndex = 0u;                            // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
 	std::uint32_t pad[2]{};
+	float animPivotAndSpeed[4]{ 0.0f, 0.0f, 0.0f, 0.0f };    // xyz = baked model-space pivot, w = angularSpeed (rad/s)
+	float animAxisAndPad[4]{ 0.0f, 0.0f, 1.0f, 0.0f };       // xyz = unit model-space spin axis, w = unused
 };
-static_assert(sizeof(StaticDrawParamsCB) == 96);
+static_assert(sizeof(StaticDrawParamsCB) == 128);
 STATIC_ASSERT_ALIGNAS_16(StaticDrawParamsCB);
 
 // 256-byte (16 x float4) D3D11.1 constant-buffer slot wrapper for VSSetConstantBuffers1 / PSSetConstantBuffers1.
@@ -300,10 +303,13 @@ struct ResidentStaticSubmesh
 	std::array<float, 3> emissiveColor{ 0.0f, 0.0f, 0.0f };
 	float emissiveMultiple = 0.0f;
 	std::uint32_t materialFlags = StaticMeshMaterialFlags::None;
+	std::array<float, 3> animPivot{ 0.0f, 0.0f, 0.0f };
+	std::array<float, 3> animAxis{ 0.0f, 0.0f, 1.0f };
+	float animAngularSpeed = 0.0f;
 };
 
-// Serialized DDC v4 blob (`StreamLOD/DDC/statics/<hh>/<hash>.s3d`) storing merged 24-byte packed
-// vertices plus 3-tier shared-vertex indices (Near LOD0, Mid LOD1, Ultra-Far LOD2).
+// Serialized DDC v5 blob (`StreamLOD/DDC/statics/<hh>/<hash>.s3d`) storing merged 24-byte packed
+// vertices, 3-tier shared-vertex indices, and M5A rigid spin animation metadata.
 struct SimplifiedStaticSubmeshAsset
 {
 	std::string diffusePath;
@@ -321,6 +327,9 @@ struct SimplifiedStaticSubmeshAsset
 	std::uint32_t materialFlags = StaticMeshMaterialFlags::None;
 	std::array<float, 2> uvMin{ 0.0f, 0.0f };
 	std::array<float, 2> uvRange{ 1.0f, 1.0f };
+	std::array<float, 3> animPivot{ 0.0f, 0.0f, 0.0f };
+	std::array<float, 3> animAxis{ 0.0f, 0.0f, 1.0f };
+	float animAngularSpeed = 0.0f;
 
 	std::vector<PackedStaticVertex> vertices;
 	std::vector<std::uint32_t> indices;
@@ -331,7 +340,7 @@ struct SimplifiedStaticSubmeshAsset
 struct StaticMeshAssetBlob
 {
 	static constexpr std::uint32_t kMagic = 0x44335353u; // "SS3D"
-	static constexpr std::uint32_t kVersion = 4u;
+	static constexpr std::uint32_t kVersion = 5u;
 
 	BoundingSphere framingSphere{};
 	bool isTruePbr = false;
@@ -371,7 +380,8 @@ public:
 		WorldspaceId worldspaceId,
 		const StaticObjectConfig& config,
 		const BosWorldspaceEvaluator* bosEval = nullptr,
-		BosApplyStats* outBosStats = nullptr);
+		BosApplyStats* outBosStats = nullptr,
+		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr);
 
 	// Alternative overload accepting pre-built GpuStaticInstanceData directly (no internal EnableParent polling).
 	bool BeginWorldspaceInstances(
@@ -496,6 +506,14 @@ private:
 		std::uint32_t desiredCapacity = 4u;
 		bool hasDistantLod = false;
 		bool isOccluder = false; // True when maxBoundRadius >= config_.occluderMinRadius
+		// Milestone 5A RuleCatalog overrides
+		bool ruleForceInclude = false;
+		std::optional<bool> ruleIsOccluder;
+		float ruleEmissiveScale = 1.0f;
+		bool ruleDisableAnimation = false;
+		std::optional<float> ruleSpinSpeed;
+		std::optional<Vec3> ruleSpinAxis;
+		std::optional<Vec3> ruleSpinPivot;
 
 		// Render-thread spatial LRU tracking & conservative in-range AABB
 		VariantResidency state = VariantResidency::NotLoaded;
@@ -605,6 +623,12 @@ private:
 		double priority = 0.0;
 		std::string modelPath;
 		StaticModelExtra extra;
+		bool forceInclude = false;
+		float emissiveScale = 1.0f;
+		bool disableAnimation = false;
+		std::optional<float> spinSpeedOverride;
+		std::optional<Vec3> spinAxisOverride;
+		std::optional<Vec3> spinPivotOverride;
 	};
 
 	struct SubmeshTexturePayload
@@ -650,7 +674,9 @@ private:
 		const std::unordered_map<FormId, IndexedTextureSet>& textureSets,
 		std::span<const GpuStaticInstanceData> instances,
 		std::vector<StaticEnableParentLink> enableParentLinks,
-		const StaticObjectConfig& config);
+		const StaticObjectConfig& config,
+		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr,
+		std::string worldspaceEditorId = {});
 
 	bool AllocatePerWorldspaceBuffers(
 		ID3D11Device* device,
@@ -721,6 +747,7 @@ private:
 	std::unique_ptr<DiskCache> diskCache_;
 	std::shared_ptr<const VirtualFileSystem> vfs_;
 	std::shared_ptr<const TruePbrCatalog> pbrCatalog_;
+	std::shared_ptr<const RuleCatalog> ruleCatalog_;
 	std::shared_ptr<const std::unordered_map<FormId, IndexedTextureSet>> textureSets_;
 
 	bool initialized_ = false;

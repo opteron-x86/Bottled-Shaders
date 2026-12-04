@@ -617,6 +617,22 @@ const WorldCellBucket* WorldspaceSection::FindStaticCell(CellCoord coord) const 
     return nullptr;
 }
 
+const WorldCellBucket* WorldspaceSection::FindVfxCell(CellCoord coord) const noexcept
+{
+    const auto it = std::lower_bound(
+        vfxCells.begin(),
+        vfxCells.end(),
+        coord,
+        [](const WorldCellBucket& bucket, const CellCoord& target) {
+            return bucket.cell < target;
+        });
+    if (it != vfxCells.end() && it->cell == coord)
+    {
+        return &(*it);
+    }
+    return nullptr;
+}
+
 const LandCellData* WorldspaceSection::FindLandCell(CellCoord coord) const noexcept
 {
     const auto it = std::lower_bound(
@@ -639,6 +655,22 @@ void WorldIndex::FinalizeSpatialBuckets()
     {
         FinalizePlacementList(ws.placements, ws.cells, ws.minCell, ws.maxCell);
         FinalizePlacementList(ws.staticPlacements, ws.staticCells, ws.staticMinCell, ws.staticMaxCell);
+        FinalizePlacementList(ws.vfxPlacements, ws.vfxCells, ws.vfxMinCell, ws.vfxMaxCell);
+
+        for (WorldLightPlacement& lp : ws.lightPlacements)
+        {
+            lp.cell = WorldToCell(lp.position);
+        }
+        std::sort(
+            ws.lightPlacements.begin(),
+            ws.lightPlacements.end(),
+            [](const WorldLightPlacement& a, const WorldLightPlacement& b) {
+                if (a.cell != b.cell)
+                {
+                    return a.cell < b.cell;
+                }
+                return a.refFormId < b.refFormId;
+            });
 
         std::sort(
             ws.landCells.begin(),
@@ -699,7 +731,8 @@ std::vector<GpuInstanceData> WorldIndex::BuildGpuInstances(WorldspaceId worldspa
             continue;
         }
         if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u &&
-            pl.enableParentFormId == kInvalidFormId)
+            pl.enableParentFormId == kInvalidFormId &&
+            (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) == 0u)
         {
             continue;
         }
@@ -722,7 +755,8 @@ std::vector<GpuInstanceData> WorldIndex::BuildGpuInstances(WorldspaceId worldspa
                 instFlags |= InstanceFlags::IsStaticMesh;
             }
         }
-        if (pl.enableParentFormId != kInvalidFormId)
+        if (pl.enableParentFormId != kInvalidFormId ||
+            (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u)
         {
             instFlags |= InstanceFlags::HasEnableParent;
         }
@@ -780,8 +814,12 @@ std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
         {
             continue;
         }
+        const bool isPersistent = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
+        const bool isDoor = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::IsDoor)) != 0u ||
+            (pl.modelIndex < models.size() && models[pl.modelIndex].kind == BaseFormKind::Door);
         if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u &&
-            pl.enableParentFormId == kInvalidFormId)
+            pl.enableParentFormId == kInvalidFormId &&
+            !isPersistent)
         {
             continue;
         }
@@ -795,7 +833,8 @@ std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
         std::uint32_t instFlags =
             static_cast<std::uint32_t>(InstanceFlags::Active) |
             static_cast<std::uint32_t>(InstanceFlags::IsStaticMesh);
-        if (pl.enableParentFormId != kInvalidFormId)
+        if (pl.enableParentFormId != kInvalidFormId ||
+            (isPersistent && ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u || isDoor)))
         {
             instFlags |= InstanceFlags::HasEnableParent;
         }
@@ -834,6 +873,68 @@ std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
     return out;
 }
 
+std::vector<GpuStaticInstanceData> WorldIndex::BuildVfxGpuInstances(WorldspaceId worldspaceId) const
+{
+    std::vector<GpuStaticInstanceData> out;
+    const WorldspaceSection* ws = FindWorldspace(worldspaceId);
+    if (!ws)
+    {
+        return out;
+    }
+
+    out.reserve(ws->vfxPlacements.size());
+    for (const WorldPlacement& pl : ws->vfxPlacements)
+    {
+        if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u)
+        {
+            continue;
+        }
+        const bool isPersistent = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
+        if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u &&
+            pl.enableParentFormId == kInvalidFormId &&
+            !isPersistent)
+        {
+            continue;
+        }
+
+        float boundRadius = 192.0f;
+        if (pl.modelIndex < models.size() && models[pl.modelIndex].localBounds.IsValid())
+        {
+            boundRadius = std::max(48.0f, Length(models[pl.modelIndex].localBounds.Extents()));
+        }
+
+        std::uint32_t instFlags =
+            static_cast<std::uint32_t>(InstanceFlags::Active) |
+            static_cast<std::uint32_t>(InstanceFlags::IsStaticMesh);
+        if (pl.enableParentFormId != kInvalidFormId ||
+            (isPersistent && (pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u))
+        {
+            instFlags |= InstanceFlags::HasEnableParent;
+        }
+
+        GpuStaticInstanceData gpu{};
+        gpu.posAndScale[0] = pl.position.x;
+        gpu.posAndScale[1] = pl.position.y;
+        gpu.posAndScale[2] = pl.position.z;
+        gpu.posAndScale[3] = pl.scale;
+        gpu.rotXyzAndRadius[0] = pl.rotation.x;
+        gpu.rotXyzAndRadius[1] = pl.rotation.y;
+        gpu.rotXyzAndRadius[2] = pl.rotation.z;
+        gpu.rotXyzAndRadius[3] = boundRadius;
+        gpu.meta[0] = pl.modelIndex;
+        gpu.meta[1] = instFlags;
+        gpu.meta[2] = pl.modelIndex;
+        gpu.meta[3] = 0u;
+        gpu.colorAndFade[0] = 1.0f;
+        gpu.colorAndFade[1] = 1.0f;
+        gpu.colorAndFade[2] = 1.0f;
+        gpu.colorAndFade[3] = 1.0f;
+        out.push_back(gpu);
+    }
+
+    return out;
+}
+
 bool WorldIndex::SaveToFile(const std::filesystem::path& path) const
 {
     ByteWriter writer;
@@ -844,6 +945,7 @@ bool WorldIndex::SaveToFile(const std::filesystem::path& path) const
     {
         writer.WritePod(m.baseFormId);
         writer.WritePod(static_cast<std::uint8_t>(m.kind));
+        writer.WriteString(m.editorId);
         writer.WriteString(m.modelPath);
         writer.WritePod(m.localBounds.min);
         writer.WritePod(m.localBounds.max);
@@ -977,6 +1079,48 @@ bool WorldIndex::SaveToFile(const std::filesystem::path& path) const
             writer.WritePod(p.reserved);
         }
 
+        // Distant VFX (Milestone 5B)
+        writer.WritePod(ws.vfxMinCell);
+        writer.WritePod(ws.vfxMaxCell);
+        writer.WritePod(static_cast<std::uint32_t>(ws.vfxCells.size()));
+        for (const WorldCellBucket& c : ws.vfxCells)
+        {
+            writer.WritePod(c.cell);
+            writer.WritePod(c.firstPlacement);
+            writer.WritePod(c.placementCount);
+            writer.WritePod(c.bounds.min);
+            writer.WritePod(c.bounds.max);
+        }
+        writer.WritePod(static_cast<std::uint32_t>(ws.vfxPlacements.size()));
+        for (const WorldPlacement& p : ws.vfxPlacements)
+        {
+            writer.WritePod(p.refFormId);
+            writer.WritePod(p.enableParentFormId);
+            writer.WritePod(p.modelIndex);
+            writer.WritePod(p.cell);
+            writer.WritePod(p.position);
+            writer.WritePod(p.rotation);
+            writer.WritePod(p.scale);
+            writer.WritePod(p.flags);
+            writer.WritePod(p.reserved);
+        }
+
+        // Distant Point Lights (Milestone 5A)
+        writer.WritePod(static_cast<std::uint32_t>(ws.lightPlacements.size()));
+        for (const WorldLightPlacement& lp : ws.lightPlacements)
+        {
+            writer.WritePod(lp.refFormId);
+            writer.WritePod(lp.baseFormId);
+            writer.WritePod(lp.enableParentFormId);
+            writer.WritePod(lp.cell);
+            writer.WritePod(lp.position);
+            writer.WritePod(lp.radius);
+            writer.WritePod(lp.fade);
+            writer.WritePod(lp.colorRgba8);
+            writer.WritePod(lp.flags);
+            writer.WritePod(lp.lightFlags);
+        }
+
         // Landscape cells (compact + LZ4 compressed)
         WriteLandCellsSection(writer, ws.landCells);
     }
@@ -1083,6 +1227,7 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
         std::uint8_t kindByte = 0u;
         if (!reader.ReadPod(m.baseFormId) ||
             !reader.ReadPod(kindByte) ||
+            !reader.ReadString(m.editorId) ||
             !reader.ReadString(m.modelPath) ||
             !reader.ReadPod(m.localBounds.min) ||
             !reader.ReadPod(m.localBounds.max))
@@ -1217,6 +1362,29 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
         return true;
     };
 
+    auto readLights = [&](std::vector<WorldLightPlacement>& dst) -> bool {
+        std::uint32_t lightCount = 0u;
+        if (!reader.ReadPod(lightCount) || lightCount > 5000000u) return false;
+        dst.resize(lightCount);
+        for (WorldLightPlacement& lp : dst)
+        {
+            if (!reader.ReadPod(lp.refFormId) ||
+                !reader.ReadPod(lp.baseFormId) ||
+                !reader.ReadPod(lp.enableParentFormId) ||
+                !reader.ReadPod(lp.cell) ||
+                !reader.ReadPod(lp.position) ||
+                !reader.ReadPod(lp.radius) ||
+                !reader.ReadPod(lp.fade) ||
+                !reader.ReadPod(lp.colorRgba8) ||
+                !reader.ReadPod(lp.flags) ||
+                !reader.ReadPod(lp.lightFlags))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
     for (WorldspaceSection& ws : idx.worldspaces)
     {
         if (!reader.ReadPod(ws.worldspaceId) ||
@@ -1231,6 +1399,11 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
             !reader.ReadPod(ws.staticMaxCell) ||
             !readCells(ws.staticCells) ||
             !readPlacements(ws.staticPlacements) ||
+            !reader.ReadPod(ws.vfxMinCell) ||
+            !reader.ReadPod(ws.vfxMaxCell) ||
+            !readCells(ws.vfxCells) ||
+            !readPlacements(ws.vfxPlacements) ||
+            !readLights(ws.lightPlacements) ||
             !ReadLandCellsSection(reader, ws.landCells))
         {
             return std::nullopt;

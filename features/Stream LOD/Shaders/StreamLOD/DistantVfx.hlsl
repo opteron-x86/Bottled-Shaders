@@ -1,0 +1,302 @@
+// ============================================================================
+// StreamLOD Milestone 5B — Distant VFX Streaming Pass (Waterfalls, Fire, Smoke)
+// ----------------------------------------------------------------------------
+// Renders qualified distant BSEffectShaderProperty / alpha-blended VFX meshes
+// (fxwaterfall*, fxrapids*, fxfire*, fxsmoke*, fxsteamcrack*, vvardenfellplume*)
+// with:
+//   - GPU UV scrolling from NIF BSEffectShaderPropertyFloatController (+ rules)
+//   - Authentic Skyrim Greyscale-to-Palette color & alpha gradient lookup
+//   - Scene lighting influence (lit waterfalls/smoke darken at night; unlit fire glows!)
+//   - Smooth active 5x5 cell handoff fade + live EnableParent/disabled culling
+//   - Weather distance fog + Exponential Height Fog + Pre-Exposure encoding
+//   - Depth-tested against opaque world + water (no depth write), alpha & additive buckets
+// ============================================================================
+
+#include "Common/FrameBuffer.hlsli"
+#include "Common/SharedData.hlsli"
+#include "StreamLOD/Common.hlsli"
+
+// Byte-for-byte match with `streamlod::adapter::DistantVfxVertex` (24 bytes).
+struct DistantVfxVertex
+{
+	float3 position;
+	float2 uv;
+	uint packedColor; // RGBA8_UNORM
+};
+
+// Byte-for-byte match with `streamlod::GpuStaticInstanceData` (64 bytes, 16-byte aligned).
+struct GpuVfxInstanceData
+{
+	float4 posAndScale;  // xyz = abs world pos, w = uniform scale
+	float4 rotQuat;      // xyzw = unit quaternion matching NiMatrix3::SetEulerAnglesXYZ
+	uint4 meta;          // x = modelIndex, y = flags, z = asuint(cellX), w = asuint(cellY)
+	float4 colorAndFade; // rgb = tint, w = fadeParam
+};
+
+// Byte-for-byte match with `StreamLOD::RenderParamsCB` (112 bytes).
+cbuffer RenderParams : register(b0)
+{
+	float4 FogNearColorAndValid;
+	float4 FogFarColorAndDebug;
+	float4 FogParam;
+	int2 ActiveGridOrigin;
+	uint ActiveGridLength;
+	uint RenderFlags;
+	float4 ImpostorTuning;
+	float4 CrossFadeParams;
+	float CurrentTimer;
+	uint DitherFrameCount;
+	float2 TimingReserved;
+};
+
+// Byte-for-byte match with `streamlod::adapter::DistantVfxDrawCB` (80 bytes).
+cbuffer DistantVfxDrawParams : register(b1)
+{
+	uint FirstInstance;
+	uint MaterialFlags;
+	uint ActiveMaskLo;
+	uint ActiveMaskHi;
+
+	float4 BaseColor;            // rgba = BSEffectShaderProperty baseColor (sRGB)
+	float4 ScrollAndParams;      // xy = uvScrollSpeed (UV/s), z = baseColorScale, w = lightingInfluence [0..1]
+	float4 RangeAndFade;         // x = maxDistance, y = minDistance, z = readyTime, w = globalAlphaScale
+	uint4 CullFlags;             // x = bit0 activeGrid, bit1 checkVis, bit2 reverseZ
+};
+
+// Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
+cbuffer CellFadeParams : register(b2)
+{
+	float4 CellFade[16];
+};
+
+static const uint kVfxFlagVertexColors     = 1u << 0;
+static const uint kVfxFlagDoubleSided      = 1u << 1;
+static const uint kVfxFlagAdditive         = 1u << 2;
+static const uint kVfxFlagGreyscaleColor   = 1u << 3;
+static const uint kVfxFlagGreyscaleAlpha   = 1u << 4;
+static const uint kVfxFlagHasGreyscaleTex  = 1u << 5;
+static const uint kVfxFlagAlphaTest        = 1u << 6;
+
+static const uint kVfxCullActiveGrid = 1u << 0;
+static const uint kVfxCullCheckVis   = 1u << 1;
+
+float3 StreamLODVfxRotateQuat(float3 v, float4 q)
+{
+	const float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
+}
+
+float4 DecodeVfxRgba8(uint packed)
+{
+	return float4(
+		(float)(packed & 0xFFu),
+		(float)((packed >> 8u) & 0xFFu),
+		(float)((packed >> 16u) & 0xFFu),
+		(float)((packed >> 24u) & 0xFFu)) * (1.0f / 255.0f);
+}
+
+struct VS_OUTPUT
+{
+	float4 Position : SV_POSITION0;
+	float2 TexCoord : TEXCOORD0;
+	float4 VertexColor : COLOR0;
+	float4 WorldAndFade : TEXCOORD1; // xyz = cam-relative pos, w = effective fade [0..1]
+	float4 FogData : TEXCOORD2;      // rgb = raw fog color, a = raw fog factor
+};
+
+#ifdef VSHADER
+
+StructuredBuffer<DistantVfxVertex> VfxVertices : register(t0);
+StructuredBuffer<GpuVfxInstanceData> VfxInstances : register(t1);
+StructuredBuffer<uint> VfxVisibilityBits : register(t2);
+
+VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+	vsout.Position = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+	const uint instIdx = FirstInstance + instanceID;
+	const GpuVfxInstanceData inst = VfxInstances[instIdx];
+
+	// 1. Live EnableParent / standalone persistent disabled check
+	if ((CullFlags.x & kVfxCullCheckVis) != 0u &&
+		(inst.meta.y & STREAMLOD_INST_HAS_ENABLE_PARENT) != 0u) {
+		if (!StreamLODIsBitSet(VfxVisibilityBits, instIdx)) {
+			return vsout;
+		}
+	}
+
+	// 2. Active 5x5 cell handoff fade + hard attached-cell cull
+	const int2 cellCoord = int2(asint(inst.meta.z), asint(inst.meta.w));
+	float cellFade = 1.0f;
+	if ((CullFlags.x & kVfxCullActiveGrid) != 0u) {
+		cellFade = StreamLODLookupCellFade(cellCoord, ActiveGridOrigin, ActiveGridLength, CellFade);
+		if (cellFade <= 0.005f) {
+			return vsout;
+		}
+		if (StreamLODIsCellAttached(cellCoord, ActiveGridOrigin, ActiveGridLength, uint2(ActiveMaskLo, ActiveMaskHi)) &&
+			cellFade <= 0.01f) {
+			return vsout;
+		}
+	}
+
+	// 3. Distance range & smooth far fade
+	const float3 instCamRel = inst.posAndScale.xyz - FrameBuffer::CameraPosAdjust.xyz;
+	const float distSq = dot(instCamRel, instCamRel);
+	const float maxDist = RangeAndFade.x;
+	const float minDist = RangeAndFade.y;
+	if (distSq > maxDist * maxDist || distSq < minDist * minDist) {
+		return vsout;
+	}
+	const float dist = sqrt(max(distSq, 1.0f));
+	const float farFade = 1.0f - smoothstep(maxDist * 0.82f, maxDist, dist);
+	const float fadeDuration = max(ImpostorTuning.z, 0.01f);
+	const float streamFade = saturate(max(0.0f, CurrentTimer - RangeAndFade.z) / fadeDuration);
+	const float effFade = cellFade * farFade * streamFade * inst.colorAndFade.w * RangeAndFade.w;
+	if (effFade <= 0.005f) {
+		return vsout;
+	}
+
+	const DistantVfxVertex v = VfxVertices[vertexID];
+	const float scale = max(inst.posAndScale.w, 0.01f);
+	const float3 localPos = StreamLODVfxRotateQuat(v.position * scale, inst.rotQuat);
+	const float3 camRelPos = instCamRel + localPos;
+
+	vsout.Position = mul(FrameBuffer::CameraViewProj, float4(camRelPos, 1.0f));
+	vsout.TexCoord = v.uv + ScrollAndParams.xy * CurrentTimer;
+
+	const float4 vc = ((MaterialFlags & kVfxFlagVertexColors) != 0u)
+		? DecodeVfxRgba8(v.packedColor)
+		: float4(1.0f, 1.0f, 1.0f, 1.0f);
+	vsout.VertexColor = float4(vc.rgb * inst.colorAndFade.rgb, vc.a);
+	vsout.WorldAndFade = float4(camRelPos, effFade);
+
+	// Vanilla weather distance fog
+	float fogFactor = 0.0f;
+	float3 fogColor = FogFarColorAndDebug.rgb;
+	if (FogNearColorAndValid.w > 0.5f) {
+		const float linRamp = saturate(dist * FogParam.y - FogParam.x);
+		fogFactor = (linRamp > 0.0f) ? min(FogParam.w, pow(max(linRamp, 1e-6f), FogParam.z)) : 0.0f;
+		fogColor = lerp(FogNearColorAndValid.rgb, FogFarColorAndDebug.rgb, fogFactor);
+	}
+	vsout.FogData = float4(fogColor, fogFactor);
+	return vsout;
+}
+
+#endif // VSHADER
+
+#ifdef PSHADER
+
+SamplerState LinearWrapSampler : register(s0);
+SamplerState LinearClampSampler : register(s1);
+Texture2D<float4> TexSource : register(t0);
+Texture2D<float4> TexGreyscale : register(t1);
+
+#	if !defined(DYNAMIC_CUBEMAPS) && defined(IBL)
+#		undef IBL
+#	endif
+
+#	if defined(IBL)
+#		include "IBL/IBL.hlsli"
+#	endif
+
+#	include "StreamLOD/HostBridge.hlsli"
+
+#	if defined(EXP_HEIGHT_FOG)
+#		define SampColorSampler LinearClampSampler
+#		include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
+#	endif
+
+float4 main(VS_OUTPUT input) : SV_TARGET0
+{
+	const float4 srcTex = TexSource.Sample(LinearWrapSampler, input.TexCoord);
+	const float baseColorScale = ScrollAndParams.z;
+	const float lightingInfluence = saturate(ScrollAndParams.w);
+	const bool isAdditive = (MaterialFlags & kVfxFlagAdditive) != 0u;
+	const bool hasGreyTex = (MaterialFlags & kVfxFlagHasGreyscaleTex) != 0u;
+	const bool greyToColor = hasGreyTex && ((MaterialFlags & kVfxFlagGreyscaleColor) != 0u);
+	const bool greyToAlpha = hasGreyTex && ((MaterialFlags & kVfxFlagGreyscaleAlpha) != 0u);
+
+	float alpha = srcTex.a * input.VertexColor.a * BaseColor.a;
+	if (greyToAlpha) {
+		alpha = TexGreyscale.Sample(LinearClampSampler, float2(srcTex.a, saturate(alpha))).a;
+	}
+	alpha *= input.WorldAndFade.w;
+
+	if (alpha <= 0.004f) {
+		discard;
+	}
+	if ((MaterialFlags & kVfxFlagAlphaTest) != 0u && alpha < 0.25f) {
+		discard;
+	}
+
+	float3 color;
+	if (greyToColor) {
+		const float palV = saturate(BaseColor.r * input.VertexColor.r);
+		const float3 palSrgb = TexGreyscale.Sample(LinearClampSampler, float2(srcTex.g, palV)).rgb;
+		color = StreamLODHost::AlbedoToWorking(palSrgb) * baseColorScale;
+	} else {
+		const float3 srgb = srcTex.rgb * BaseColor.rgb * input.VertexColor.rgb;
+		color = StreamLODHost::AlbedoToWorking(saturate(srgb)) * baseColorScale;
+	}
+
+	// Scene lighting modulation for waterfalls/rapids/smoke (unlit fire has lightingInfluence ~ 0)
+	if (lightingInfluence > 0.001f) {
+		const float3 upNormal = float3(0.0f, 0.0f, 1.0f);
+		const float3 dirLight = StreamLODHost::EvaluateDirectionalLightColor();
+		const float3 ambient = StreamLODHost::EvaluateAmbientColor(upNormal, input.WorldAndFade.xyz);
+		const float ndl = saturate(dot(upNormal, normalize(SharedData::DirLightDirection.xyz)) * 0.65f + 0.35f);
+		const float3 sceneLight = ambient + dirLight * ndl;
+		color = lerp(color, color * sceneLight, lightingInfluence);
+	}
+
+	// Weather distance fog + Exponential Height Fog attenuation
+	const float3 fogColor = StreamLODHost::FogColorToWorking(input.FogData.rgb);
+	const float fogFactor = StreamLODHost::FogFactorToWorking(input.FogData.a);
+#	if defined(EXP_HEIGHT_FOG)
+	if (SharedData::exponentialHeightFogSettings.enabled) {
+		const float4 screenPos = float4(
+			input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy,
+			input.Position.z,
+			1.0f);
+		const float4 ehf = ExponentialHeightFog::GetExponentialHeightFog(
+			input.WorldAndFade.xyz,
+			FrameBuffer::CameraPosAdjust.xyz,
+			fogColor,
+			screenPos);
+		if (!ExponentialHeightFog::ShouldDisableVanillaFog()) {
+			if (isAdditive) {
+				color *= (1.0f - saturate(fogFactor * 0.90f));
+			} else {
+				color = lerp(color, fogColor, fogFactor);
+				alpha *= (1.0f - saturate(fogFactor * 0.55f));
+			}
+		}
+		if (isAdditive) {
+			color *= (1.0f - saturate(ehf.w * 0.90f));
+		} else {
+			color = lerp(color, ehf.rgb, ehf.w);
+			alpha *= (1.0f - saturate(ehf.w * 0.55f));
+		}
+	} else {
+		if (isAdditive) {
+			color *= (1.0f - saturate(fogFactor * 0.90f));
+		} else {
+			color = lerp(color, fogColor, fogFactor);
+			alpha *= (1.0f - saturate(fogFactor * 0.55f));
+		}
+	}
+#	else
+	if (isAdditive) {
+		color *= (1.0f - saturate(fogFactor * 0.90f));
+	} else {
+		color = lerp(color, fogColor, fogFactor);
+		alpha *= (1.0f - saturate(fogFactor * 0.55f));
+	}
+#	endif
+
+	const float3 encoded = StreamLODHost::EncodeScene(min(color, float3(8.0f, 8.0f, 8.0f)));
+	return float4(encoded, saturate(alpha));
+}
+
+#endif // PSHADER

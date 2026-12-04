@@ -15,6 +15,7 @@
 #include "streamlod/BsaArchive.h"
 #include "streamlod/Decompress.h"
 #include "streamlod/PathUtf8.h"
+#include "streamlod/RuleCatalog.h"
 #include "streamlod/TerrainBuilder.h"
 
 namespace streamlod
@@ -291,8 +292,10 @@ void ParseModsSubrecord(
 struct ParsedTreeRecord
 {
     FormId formId = kInvalidFormId;
+    std::string editorId;
     std::string modelPath;
     Aabb localBounds{};
+    bool hasEditorId = false;
     bool hasModel = false;
     bool hasBounds = false;
     bool deleted = false;
@@ -302,14 +305,29 @@ struct ParsedStaticRecord
 {
     FormId formId = kInvalidFormId;
     BaseFormKind kind = BaseFormKind::Static;
+    std::string editorId;
     std::string modelPath;
     Aabb localBounds{};
     StaticModelExtra extra{};
+    bool hasEditorId = false;
     bool hasModel = false;
     bool hasBounds = false;
     bool hasMnam = false;
     bool hasMods = false;
     bool hasDnam = false;
+    bool deleted = false;
+};
+
+struct ParsedLightRecord
+{
+    FormId formId = kInvalidFormId;
+    std::string editorId;
+    float radius = 0.0f;
+    float fade = 1.0f;
+    std::uint32_t colorRgba8 = 0x00FFFFFFu;
+    std::uint32_t lighFlags = 0u;
+    bool hasData = false;
+    bool hasFade = false;
     bool deleted = false;
 };
 
@@ -349,6 +367,7 @@ struct Pass1PluginOutput
     std::vector<const PluginSlot*> masterSlots;
     std::vector<ParsedTreeRecord> trees;
     std::vector<ParsedStaticRecord> statics;
+    std::vector<ParsedLightRecord> lights;
     std::vector<ParsedTxstRecord> txsts;
     std::vector<ParsedLtexRecord> ltexs;
     std::vector<ParsedMatoRecord> matos;
@@ -362,6 +381,8 @@ enum class RefrTargetKind : std::uint8_t
     None = 0,
     Tree = 1,
     Static = 2,
+    Vfx = 3,
+    Light = 4,
 };
 
 struct ParsedRefrOp
@@ -602,7 +623,12 @@ Pass1PluginOutput RunPass1OnPlugin(
                             if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
                             {
                                 ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
-                                    if (subTag == kTagMODL)
+                                    if (subTag == kTagEDID)
+                                    {
+                                        tr.editorId = ReadZString(subData);
+                                        tr.hasEditorId = !tr.editorId.empty();
+                                    }
+                                    else if (subTag == kTagMODL)
                                     {
                                         tr.modelPath = NormalizeModelPath(ReadZString(subData));
                                         tr.hasModel = !tr.modelPath.empty();
@@ -626,11 +652,15 @@ Pass1PluginOutput RunPass1OnPlugin(
                         }
                     });
             }
-            else if ((gh.label == kTagSTAT || gh.label == kTagMSTT || gh.label == kTagACTI) && options.scanStatics)
+            else if (((gh.label == kTagSTAT || gh.label == kTagMSTT || gh.label == kTagACTI) &&
+                      (options.scanStatics || options.scanVfx)) ||
+                     (gh.label == kTagDOOR && options.scanStatics && options.scanDoors))
             {
                 const BaseFormKind kind = (gh.label == kTagSTAT)
                     ? BaseFormKind::Static
-                    : (gh.label == kTagMSTT ? BaseFormKind::MovableStatic : BaseFormKind::Activator);
+                    : (gh.label == kTagMSTT
+                        ? BaseFormKind::MovableStatic
+                        : (gh.label == kTagDOOR ? BaseFormKind::Door : BaseFormKind::Activator));
 
                 WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, gh.label,
                     [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
@@ -646,7 +676,12 @@ Pass1PluginOutput RunPass1OnPlugin(
                             if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
                             {
                                 ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
-                                    if (subTag == kTagMODL)
+                                    if (subTag == kTagEDID)
+                                    {
+                                        sr.editorId = ReadZString(subData);
+                                        sr.hasEditorId = !sr.editorId.empty();
+                                    }
+                                    else if (subTag == kTagMODL)
                                     {
                                         sr.modelPath = NormalizeModelPath(ReadZString(subData));
                                         sr.hasModel = !sr.modelPath.empty();
@@ -693,6 +728,52 @@ Pass1PluginOutput RunPass1OnPlugin(
                         if (sr.formId != kInvalidFormId)
                         {
                             out.statics.push_back(std::move(sr));
+                        }
+                    });
+            }
+            else if (gh.label == kTagLIGH && options.scanLights)
+            {
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagLIGH,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedLightRecord lr{};
+                        lr.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        lr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!lr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagEDID)
+                                    {
+                                        lr.editorId = ReadZString(subData);
+                                    }
+                                    else if (subTag == kTagDATA && subData.size() >= 16u)
+                                    {
+                                        std::uint32_t rawRadius = 0u;
+                                        std::memcpy(&rawRadius, subData.data() + 4u, 4u);
+                                        std::memcpy(&lr.colorRgba8, subData.data() + 8u, 4u);
+                                        std::memcpy(&lr.lighFlags, subData.data() + 12u, 4u);
+                                        lr.radius = static_cast<float>(rawRadius);
+                                        lr.hasData = true;
+                                    }
+                                    else if (subTag == kTagFNAM && subData.size() >= 4u)
+                                    {
+                                        float f = 1.0f;
+                                        std::memcpy(&f, subData.data(), 4u);
+                                        if (std::isfinite(f) && f >= 0.0f)
+                                        {
+                                            lr.fade = std::clamp(f, 0.05f, 8.0f);
+                                            lr.hasFade = true;
+                                        }
+                                    }
+                                    return true;
+                                });
+                            }
+                        }
+                        if (lr.formId != kInvalidFormId)
+                        {
+                            out.lights.push_back(std::move(lr));
                         }
                     });
             }
@@ -938,6 +1019,8 @@ struct Pass2WalkContext
     std::span<const PluginSlot* const> masterSlots;
     const std::unordered_set<FormId>& knownTreeIds;
     const std::unordered_set<FormId>& knownStaticIds;
+    const std::unordered_set<FormId>& knownVfxIds;
+    const std::unordered_set<FormId>& knownLightIds;
     bool scanRefrs = true;
     bool scanLandscape = true;
     Pass2PluginOutput& out;
@@ -1133,6 +1216,10 @@ void WalkWorldChildren(
                         {
                             op.flags |= static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled);
                         }
+                        if ((rh.flags & kRecFlagPersistent) != 0u)
+                        {
+                            op.flags |= static_cast<std::uint16_t>(PlacementFlags::Persistent);
+                        }
 
                         bool hasBaseName = false;
                         bool hasData = false;
@@ -1151,9 +1238,17 @@ void WalkWorldChildren(
                                 {
                                     op.targetKind = RefrTargetKind::Static;
                                 }
+                                else if (ctx.knownVfxIds.contains(op.baseFormId))
+                                {
+                                    op.targetKind = RefrTargetKind::Vfx;
+                                }
+                                else if (ctx.knownLightIds.contains(op.baseFormId))
+                                {
+                                    op.targetKind = RefrTargetKind::Light;
+                                }
                                 else
                                 {
-                                    return false; // Neither tracked tree nor static -> stop scanning immediately!
+                                    return false; // Not a tracked tree, static, door, VFX, or light -> stop immediately
                                 }
                             }
                             else if (subTag == kTagDATA && subData.size() >= 24u)
@@ -1208,6 +1303,8 @@ Pass2PluginOutput RunPass2OnPlugin(
     const Pass1PluginOutput& p1,
     const std::unordered_set<FormId>& knownTreeIds,
     const std::unordered_set<FormId>& knownStaticIds,
+    const std::unordered_set<FormId>& knownVfxIds,
+    const std::unordered_set<FormId>& knownLightIds,
     bool scanRefrs,
     bool scanLandscape)
 {
@@ -1230,6 +1327,8 @@ Pass2PluginOutput RunPass2OnPlugin(
         p1.masterSlots,
         knownTreeIds,
         knownStaticIds,
+        knownVfxIds,
+        knownLightIds,
         scanRefrs,
         scanLandscape,
         out,
@@ -1576,6 +1675,17 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     };
 
     std::unordered_map<FormId, IndexedBaseModel> mergedTrees;
+    struct MergedLightEntry
+    {
+        FormId formId = kInvalidFormId;
+        std::string editorId;
+        float radius = 0.0f;
+        float fade = 1.0f;
+        std::uint32_t colorRgba8 = 0x00FFFFFFu;
+        std::uint32_t lighFlags = 0u;
+        bool hasData = false;
+    };
+    std::unordered_map<FormId, MergedLightEntry> mergedLights;
     std::unordered_map<FormId, MergedStaticEntry> mergedStatics;
     std::unordered_map<FormId, std::string> mergedMatoEdids;
     std::unordered_map<WorldspaceId, MergedWorldMeta> mergedWorlds;
@@ -1658,6 +1768,10 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             IndexedBaseModel& model = mergedTrees[tr.formId];
             model.baseFormId = tr.formId;
             model.kind = BaseFormKind::Tree;
+            if (tr.hasEditorId)
+            {
+                model.editorId = tr.editorId;
+            }
             if (tr.hasModel)
             {
                 model.modelPath = tr.modelPath;
@@ -1678,6 +1792,10 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             MergedStaticEntry& entry = mergedStatics[sr.formId];
             entry.model.baseFormId = sr.formId;
             entry.model.kind = sr.kind;
+            if (sr.hasEditorId)
+            {
+                entry.model.editorId = sr.editorId;
+            }
             if (sr.hasModel)
             {
                 entry.model.modelPath = sr.modelPath;
@@ -1699,6 +1817,29 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             {
                 entry.extra.directionalMaterialId = sr.extra.directionalMaterialId;
                 entry.extra.directionalMaxAngle = sr.extra.directionalMaxAngle;
+            }
+        }
+
+        for (const ParsedLightRecord& lr : pass1[i].lights)
+        {
+            if (lr.deleted)
+            {
+                mergedLights.erase(lr.formId);
+                continue;
+            }
+            MergedLightEntry& le = mergedLights[lr.formId];
+            le.formId = lr.formId;
+            if (!lr.editorId.empty()) le.editorId = lr.editorId;
+            if (lr.hasData)
+            {
+                le.radius = lr.radius;
+                le.colorRgba8 = lr.colorRgba8;
+                le.lighFlags = lr.lighFlags;
+                le.hasData = true;
+            }
+            if (lr.hasFade)
+            {
+                le.fade = lr.fade;
             }
         }
     }
@@ -1733,11 +1874,13 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         }
     }
 
-    // Assign compact dense modelIndex [0..M-1]: TREE models first, then qualifying STAT/MSTT/ACTI models.
-    // Parallel `staticExtras` matches `models` 1-to-1 so `extraIndex == modelIndex`.
+    // Assign compact dense modelIndex [0..M-1]: TREE models, then qualifying STAT/MSTT/ACTI/DOOR models,
+    // then qualifying M5B VFX models. Parallel `staticExtras` matches `models` 1-to-1.
     std::unordered_map<FormId, std::uint32_t> formToModelIndex;
     std::unordered_set<FormId> knownTreeIds;
     std::unordered_set<FormId> knownStaticIds;
+    std::unordered_set<FormId> knownVfxIds;
+    std::unordered_set<FormId> knownLightIds;
 
     std::vector<FormId> sortedTreeIds;
     sortedTreeIds.reserve(mergedTrees.size());
@@ -1751,22 +1894,84 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     std::sort(sortedTreeIds.begin(), sortedTreeIds.end());
 
     std::vector<FormId> sortedStaticIds;
+    std::vector<FormId> sortedVfxIds;
     sortedStaticIds.reserve(mergedStatics.size());
+    std::uint64_t doorModelsCount = 0u;
     for (const auto& [fid, entry] : mergedStatics)
     {
-        if (IsQualifyingStaticModel(entry.model, entry.extra, options.staticMinSpan))
+        ResolvedRule resolvedRule{};
+        const ResolvedRule* rulePtr = nullptr;
+        if (options.rules && !options.rules->Empty())
+        {
+            RuleQuery q{};
+            q.modelPath = entry.model.modelPath;
+            q.editorId = entry.model.editorId;
+            q.formId = entry.model.baseFormId;
+            q.kind = entry.model.kind;
+            resolvedRule = options.rules->Evaluate(q);
+            if (resolvedRule.matchedRuleCount > 0u)
+            {
+                rulePtr = &resolvedRule;
+            }
+        }
+
+        const float effectiveMinSpan = (entry.model.kind == BaseFormKind::Door)
+            ? options.doorMinSpan
+            : options.staticMinSpan;
+
+        if (options.scanStatics &&
+            (entry.model.kind != BaseFormKind::Door || options.scanDoors) &&
+            IsQualifyingStaticModel(entry.model, entry.extra, effectiveMinSpan, rulePtr))
         {
             sortedStaticIds.push_back(fid);
+            if (entry.model.kind == BaseFormKind::Door)
+            {
+                ++doorModelsCount;
+            }
+        }
+        else if (options.scanVfx && IsQualifyingVfxModel(entry.model, entry.extra, rulePtr))
+        {
+            sortedVfxIds.push_back(fid);
         }
     }
     std::sort(sortedStaticIds.begin(), sortedStaticIds.end());
+    std::sort(sortedVfxIds.begin(), sortedVfxIds.end());
 
-    const std::size_t totalModels = sortedTreeIds.size() + sortedStaticIds.size();
+    // Filter qualifying exterior LIGH base forms (exclude carryable torches, negative lights,
+    // off-by-default lights, tiny radii, and pitch-black lights).
+    constexpr std::uint32_t kLighFlagCanBeCarried = 0x0002u;
+    constexpr std::uint32_t kLighFlagNegative = 0x0004u;
+    constexpr std::uint32_t kLighFlagOffByDefault = 0x0020u;
+    constexpr std::uint32_t kLighFlagFlicker = 0x0008u;
+    constexpr std::uint32_t kLighFlagFlickerSlow = 0x0040u;
+    constexpr std::uint32_t kLighFlagPulse = 0x0080u;
+    constexpr std::uint32_t kLighFlagPulseSlow = 0x0100u;
+
+    std::unordered_map<FormId, MergedLightEntry> qualifyingLights;
+    if (options.scanLights)
+    {
+        qualifyingLights.reserve(mergedLights.size());
+        for (const auto& [fid, le] : mergedLights)
+        {
+            if (!le.hasData) continue;
+            if ((le.lighFlags & (kLighFlagCanBeCarried | kLighFlagNegative | kLighFlagOffByDefault)) != 0u) continue;
+            if (le.radius < options.lightMinRadius) continue;
+            const std::uint32_t r = le.colorRgba8 & 0xFFu;
+            const std::uint32_t g = (le.colorRgba8 >> 8u) & 0xFFu;
+            const std::uint32_t b = (le.colorRgba8 >> 16u) & 0xFFu;
+            if ((r + g + b) < 24u) continue;
+            qualifyingLights.emplace(fid, le);
+            knownLightIds.insert(fid);
+        }
+    }
+
+    const std::size_t totalModels = sortedTreeIds.size() + sortedStaticIds.size() + sortedVfxIds.size();
     result.index.models.reserve(totalModels);
     result.index.staticExtras.reserve(totalModels);
     formToModelIndex.reserve(totalModels);
     knownTreeIds.reserve(sortedTreeIds.size());
     knownStaticIds.reserve(sortedStaticIds.size());
+    knownVfxIds.reserve(sortedVfxIds.size());
 
     for (const FormId fid : sortedTreeIds)
     {
@@ -1791,15 +1996,34 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         result.index.staticExtras.push_back(std::move(entry.extra));
     }
 
+    for (const FormId fid : sortedVfxIds)
+    {
+        if (formToModelIndex.contains(fid))
+        {
+            continue;
+        }
+        const std::uint32_t idx = static_cast<std::uint32_t>(result.index.models.size());
+        formToModelIndex.emplace(fid, idx);
+        knownVfxIds.insert(fid);
+        auto& entry = mergedStatics[fid];
+        entry.model.kind = BaseFormKind::Vfx;
+        result.index.models.push_back(std::move(entry.model));
+        result.index.staticExtras.push_back(std::move(entry.extra));
+    }
+
     result.stats.treeModelsFound = knownTreeIds.size();
     result.stats.staticModelsFound = knownStaticIds.size();
+    result.stats.doorModelsFound = doorModelsCount;
+    result.stats.vfxModelsFound = knownVfxIds.size();
+    result.stats.lightFormsFound = knownLightIds.size();
     result.stats.textureSetsFound = result.index.textureSets.size();
     result.stats.landTexturesFound = result.index.landTextures.size();
 
     // -----------------------------------------------------------------------
     // Pass 2 (parallel): Exterior WRLD CELL/LAND + REFR placements & tombstones
     // -----------------------------------------------------------------------
-    const bool wantRefrs = !knownTreeIds.empty() || !knownStaticIds.empty();
+    const bool wantRefrs = !knownTreeIds.empty() || !knownStaticIds.empty() ||
+                           !knownVfxIds.empty() || !knownLightIds.empty();
     const bool needPass2 = wantRefrs || options.scanLandscape;
 
     std::vector<Pass2PluginOutput> pass2(loadOrder.size());
@@ -1823,6 +2047,8 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                         pass1[i],
                         knownTreeIds,
                         knownStaticIds,
+                        knownVfxIds,
+                        knownLightIds,
                         wantRefrs,
                         options.scanLandscape);
                 }
@@ -1830,18 +2056,33 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         }
     }
 
-    // Deterministic load-order override merge for REFRs (trees & statics).
+    // Deterministic load-order override merge for REFRs (trees, statics/doors, VFX, and exterior lights).
     struct ResolvedRef
     {
         WorldspaceId worldspaceId = kInvalidFormId;
         WorldPlacement placement{};
     };
+    struct ResolvedLightRef
+    {
+        WorldspaceId worldspaceId = kInvalidFormId;
+        WorldLightPlacement light{};
+    };
     std::unordered_map<FormId, ResolvedRef> winningTreeRefs;
     std::unordered_map<FormId, ResolvedRef> winningStaticRefs;
+    std::unordered_map<FormId, ResolvedRef> winningVfxRefs;
+    std::unordered_map<FormId, ResolvedLightRef> winningLightRefs;
     winningTreeRefs.reserve(65536u);
     if (!knownStaticIds.empty())
     {
         winningStaticRefs.reserve(131072u);
+    }
+    if (!knownVfxIds.empty())
+    {
+        winningVfxRefs.reserve(8192u);
+    }
+    if (!knownLightIds.empty())
+    {
+        winningLightRefs.reserve(8192u);
     }
 
     // Deterministic load-order merge for CELL metadata (grid + XCLW water height) and LAND records.
@@ -1904,11 +2145,46 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             {
                 const std::size_t removed =
                     winningTreeRefs.erase(op.refFormId) +
-                    winningStaticRefs.erase(op.refFormId);
+                    winningStaticRefs.erase(op.refFormId) +
+                    winningVfxRefs.erase(op.refFormId) +
+                    winningLightRefs.erase(op.refFormId);
                 if (removed > 0u)
                 {
                     ++result.stats.deletedOverridesApplied;
                 }
+                continue;
+            }
+
+            if (op.targetKind == RefrTargetKind::Light)
+            {
+                const auto lIt = qualifyingLights.find(op.baseFormId);
+                if (lIt == qualifyingLights.end())
+                {
+                    continue;
+                }
+                const MergedLightEntry& le = lIt->second;
+                WorldLightPlacement lp{};
+                lp.refFormId = op.refFormId;
+                lp.baseFormId = op.baseFormId;
+                lp.enableParentFormId = op.enableParentFormId;
+                lp.cell = WorldToCell(op.position);
+                lp.position = op.position;
+                lp.radius = std::clamp(le.radius * std::clamp(op.scale, 0.25f, 4.0f), 96.0f, 4096.0f);
+                lp.fade = le.fade;
+                lp.colorRgba8 = le.colorRgba8;
+                lp.flags = op.flags;
+                std::uint16_t lf = WorldLightFlags::None;
+                if ((le.lighFlags & (kLighFlagFlicker | kLighFlagFlickerSlow)) != 0u) lf |= WorldLightFlags::Flicker;
+                if ((le.lighFlags & (kLighFlagPulse | kLighFlagPulseSlow)) != 0u) lf |= WorldLightFlags::Pulse;
+                const std::uint32_t r = le.colorRgba8 & 0xFFu;
+                const std::uint32_t b = (le.colorRgba8 >> 16u) & 0xFFu;
+                if (r > b + 40u) lf |= WorldLightFlags::WarmFire;
+                lp.lightFlags = lf;
+
+                winningTreeRefs.erase(op.refFormId);
+                winningStaticRefs.erase(op.refFormId);
+                winningVfxRefs.erase(op.refFormId);
+                winningLightRefs[op.refFormId] = ResolvedLightRef{ op.worldspaceId, lp };
                 continue;
             }
 
@@ -1927,16 +2203,32 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             pl.rotation = op.rotation;
             pl.scale = std::clamp(op.scale, 0.05f, 20.0f);
             pl.flags = op.flags;
+            if (pl.modelIndex < result.index.models.size() &&
+                result.index.models[pl.modelIndex].kind == BaseFormKind::Door)
+            {
+                pl.flags |= static_cast<std::uint16_t>(PlacementFlags::IsDoor);
+            }
 
             if (op.targetKind == RefrTargetKind::Tree)
             {
                 winningStaticRefs.erase(op.refFormId);
+                winningVfxRefs.erase(op.refFormId);
+                winningLightRefs.erase(op.refFormId);
                 winningTreeRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
             }
             else if (op.targetKind == RefrTargetKind::Static)
             {
                 winningTreeRefs.erase(op.refFormId);
+                winningVfxRefs.erase(op.refFormId);
+                winningLightRefs.erase(op.refFormId);
                 winningStaticRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
+            }
+            else if (op.targetKind == RefrTargetKind::Vfx)
+            {
+                winningTreeRefs.erase(op.refFormId);
+                winningStaticRefs.erase(op.refFormId);
+                winningLightRefs.erase(op.refFormId);
+                winningVfxRefs[op.refFormId] = ResolvedRef{ op.worldspaceId, pl };
             }
         }
 
@@ -2038,6 +2330,18 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         getOrCreateWs(entry.worldspaceId).staticPlacements.push_back(entry.placement);
     }
 
+    for (auto& [refId, entry] : winningVfxRefs)
+    {
+        (void)refId;
+        getOrCreateWs(entry.worldspaceId).vfxPlacements.push_back(entry.placement);
+    }
+
+    for (auto& [refId, entry] : winningLightRefs)
+    {
+        (void)refId;
+        getOrCreateWs(entry.worldspaceId).lightPlacements.push_back(entry.light);
+    }
+
     for (auto& [key, lc] : winningLands)
     {
         getOrCreateWs(key.worldspaceId).landCells.push_back(std::move(lc));
@@ -2054,6 +2358,8 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     result.stats.worldspacesFound = static_cast<std::uint32_t>(result.index.worldspaces.size());
     result.stats.placementsResolved = winningTreeRefs.size();
     result.stats.staticPlacementsResolved = winningStaticRefs.size();
+    result.stats.vfxPlacementsResolved = winningVfxRefs.size();
+    result.stats.lightPlacementsResolved = winningLightRefs.size();
     result.stats.landCellsResolved = winningLands.size();
 
     const auto t1 = std::chrono::steady_clock::now();

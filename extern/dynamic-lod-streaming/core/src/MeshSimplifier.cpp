@@ -384,7 +384,9 @@ SimplifiedSubmesh MeshSimplifier::Simplify(
         ? std::clamp(options.maxGeometricError, 1e-4f, 1.0f)
         : 0.04f;
     const unsigned int meshoptOptions =
-        (options.lockBorders || options.preserveFoliageSilhouette) ? meshopt_SimplifyLockBorder : 0u;
+        (options.lockBorders || options.preserveFoliageSilhouette)
+            ? static_cast<unsigned int>(meshopt_SimplifyLockBorder)
+            : 0u;
 
     // 3. Simplify via meshopt_simplifyWithAttributes (preserves normals + UVs + topology,
     //    rejects triangle fold-overs, and locks open borders against cliff/seam tears).

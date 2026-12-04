@@ -9,6 +9,7 @@
 #include "streamlod/BsaArchive.h"
 #include "streamlod/NifLoader.h"
 #include "streamlod/PbrCatalog.h"
+#include "streamlod/RuleCatalog.h"
 #include "streamlod/WorldIndex.h"
 
 namespace streamlod
@@ -387,17 +388,46 @@ std::uint32_t ApplyTextureSetOverrides(
 bool IsQualifyingStaticModel(
     const IndexedBaseModel& model,
     const StaticModelExtra& extra,
-    float minSpan) noexcept
+    float minSpan,
+    const ResolvedRule* rule) noexcept
 {
     if (model.kind != BaseFormKind::Static &&
         model.kind != BaseFormKind::MovableStatic &&
-        model.kind != BaseFormKind::Activator)
+        model.kind != BaseFormKind::Activator &&
+        model.kind != BaseFormKind::Door)
     {
         return false;
     }
 
-    const bool hasExplicitLod = extra.hasDistantLodFlag || !extra.lodMeshPath.empty();
     const std::string lowerPath = ToLowerNormalizedPath(model.modelPath);
+    if (lowerPath.empty() || !EndsWithIgnoreCaseAscii(lowerPath, ".nif"))
+    {
+        return false;
+    }
+
+    if (rule)
+    {
+        if (rule->exclude.value_or(false))
+        {
+            return false;
+        }
+        if (rule->forceInclude.value_or(false))
+        {
+            // Never allow VFX meshes into the opaque static bucket even if force-included via a broad glob,
+            // unless it isn't a pure FX path.
+            if (!ContainsLower(lowerPath, "editormarker") &&
+                !ContainsLower(lowerPath, "vvardenfellplume") &&
+                !ContainsLower(lowerPath, "fxwaterfall") &&
+                !ContainsLower(lowerPath, "fxrapids") &&
+                !ContainsLower(lowerPath, "fxfire") &&
+                !ContainsLower(lowerPath, "fxsmoke"))
+            {
+                return true;
+            }
+        }
+    }
+
+    const bool hasExplicitLod = extra.hasDistantLodFlag || !extra.lodMeshPath.empty();
     if (IsExcludedPathSegmentOrPrefix(lowerPath, hasExplicitLod))
     {
         return false;
@@ -433,6 +463,29 @@ bool IsQualifyingStaticModel(
         }
     }
 
+    // Extra DOOR filtering: include exterior architecture doors, city gates, fort gates, portcullises,
+    // while excluding interior trapdoors, secret panels, cages, and tiny display cases.
+    if (model.kind == BaseFormKind::Door && !hasExplicitLod)
+    {
+        static constexpr std::string_view kDoorExcluded[] = {
+            "trapdoor",
+            "secret",
+            "displaycase",
+            "cage",
+            "coffin",
+            "wardrobe",
+            "cabinet",
+            "cupboard"
+        };
+        for (const std::string_view pat : kDoorExcluded)
+        {
+            if (ContainsLower(lowerPath, pat))
+            {
+                return false;
+            }
+        }
+    }
+
     // If explicitly marked HasDistantLOD or has an authored MNAM LOD mesh, qualify even if OBND is absent.
     if (hasExplicitLod)
     {
@@ -453,9 +506,15 @@ bool IsQualifyingStaticModel(
     }
 
     const float maxSpan = std::max({ dx, dy, dz });
-    const float effectiveMinSpan = (model.kind == BaseFormKind::Activator)
-        ? std::max(minSpan * 2.0f, 256.0f)
-        : std::max(minSpan, 1.0f);
+    float effectiveMinSpan = std::max(minSpan, 1.0f);
+    if (model.kind == BaseFormKind::Activator)
+    {
+        effectiveMinSpan = std::max(minSpan * 2.0f, 256.0f);
+    }
+    else if (model.kind == BaseFormKind::Door)
+    {
+        effectiveMinSpan = std::max(minSpan, 140.0f);
+    }
 
     if (maxSpan < effectiveMinSpan)
     {
@@ -463,12 +522,109 @@ bool IsQualifyingStaticModel(
     }
 
     // Reject razor-thin flat ground overlays/decals/puddles (which would z-fight with terrain clipmap).
+    // Doors are vertical slabs (large dz, small dx or dy), so they naturally pass dz >= 12.0f.
     if (dz < 12.0f && std::max(dx, dy) >= 128.0f)
     {
         return false;
     }
 
     return true;
+}
+
+bool IsQualifyingVfxModel(
+    const IndexedBaseModel& model,
+    const StaticModelExtra& extra,
+    const ResolvedRule* rule) noexcept
+{
+    (void)extra;
+    if (model.kind != BaseFormKind::Static &&
+        model.kind != BaseFormKind::MovableStatic &&
+        model.kind != BaseFormKind::Activator &&
+        model.kind != BaseFormKind::Vfx)
+    {
+        return false;
+    }
+
+    const std::string lowerPath = ToLowerNormalizedPath(model.modelPath);
+    if (lowerPath.empty() || !EndsWithIgnoreCaseAscii(lowerPath, ".nif"))
+    {
+        return false;
+    }
+
+    if (rule && rule->exclude.value_or(false))
+    {
+        return false;
+    }
+
+    // Always exclude engine markers, triggers, collision boxes, indoor dust/cobwebs/beams/fog planes.
+    static constexpr std::string_view kVfxExcluded[] = {
+        "editormarker",
+        "\\markers\\",
+        "markerx",
+        "xmarker",
+        "trigger",
+        "collision",
+        "lightbeam",
+        "godray",
+        "fxdust",
+        "fxfog",
+        "fxspiderweb",
+        "cobweb",
+        "fxinsect",
+        "fxmoth",
+        "fxfish",
+        "fxleaves",
+        "fxfalling",
+        "fxaurora",
+        "fxsky",
+        "fxsnow",
+        "fxrain",
+        "fxsplash",
+        "fxripple",
+        "fxglow"
+    };
+    for (const std::string_view pat : kVfxExcluded)
+    {
+        if (ContainsLower(lowerPath, pat))
+        {
+            return false;
+        }
+    }
+
+    if (rule && rule->forceInclude.value_or(false))
+    {
+        if (ContainsLower(lowerPath, "vvardenfellplume") ||
+            ContainsLower(lowerPath, "\\effects\\") ||
+            ContainsLower(lowerPath, "\\fx\\") ||
+            model.kind == BaseFormKind::Vfx)
+        {
+            return true;
+        }
+    }
+
+    const std::string_view file = FilenameOfLower(lowerPath);
+    static constexpr std::string_view kVfxIncluded[] = {
+        "fxwaterfall",
+        "fxrapids",
+        "fxfire",
+        "fxflame",
+        "fxsmokechimney",
+        "fxsmokelarge",
+        "fxsmokewispslg",
+        "fxsteamcrack",
+        "vvardenfellplume",
+        "fxgeyser",
+        "fxvolcano"
+    };
+    for (const std::string_view pat : kVfxIncluded)
+    {
+        if (ContainsLower(file, pat) || ContainsLower(lowerPath, pat))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 } // namespace streamlod

@@ -1,8 +1,10 @@
 #include "streamlod/NifLoader.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "streamlod/BsaArchive.h"
@@ -16,12 +18,14 @@ constexpr std::uint32_t kNifUserVersion = 12u;
 constexpr std::uint32_t kNifBsVersionSse = 100u;
 constexpr std::uint32_t kNifBsVersionLe = 83u;
 
-// BSLightingShaderProperty flags (f1 = EShaderPropertyFlag bits 0..31, f2 = bits 32..63)
-constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u; // bit 12
-constexpr std::uint32_t kSf1OwnEmit = 0x00400000u;           // bit 22
-constexpr std::uint32_t kSf1Decal = 0x04000000u;             // bit 26
-constexpr std::uint32_t kSf1DynamicDecal = 0x08000000u;      // bit 27
-constexpr std::uint32_t kSf1ExternalEmittance = 0x20000000u; // bit 29
+// BSLightingShaderProperty / BSEffectShaderProperty flags (f1 = bits 0..31, f2 = bits 32..63)
+constexpr std::uint32_t kSf1GreyscaleToPaletteColor = 0x00000008u; // bit 3
+constexpr std::uint32_t kSf1GreyscaleToPaletteAlpha = 0x00000010u; // bit 4
+constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u;       // bit 12
+constexpr std::uint32_t kSf1OwnEmit = 0x00400000u;                 // bit 22
+constexpr std::uint32_t kSf1Decal = 0x04000000u;                   // bit 26
+constexpr std::uint32_t kSf1DynamicDecal = 0x08000000u;            // bit 27
+constexpr std::uint32_t kSf1ExternalEmittance = 0x20000000u;       // bit 29
 
 constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;       // bit 36 (32 + 4)
 constexpr std::uint32_t kSf2VertexColors = 0x00000020u;      // bit 37 (32 + 5)
@@ -33,6 +37,25 @@ constexpr std::uint32_t kShaderTypeGlow = 2u;
 // NiAlphaProperty flags
 constexpr std::uint16_t kAlphaBlendMask = 0x0001u;
 constexpr std::uint16_t kAlphaTestMask = 0x0200u;
+constexpr std::uint8_t kAlphaBlendOne = 1u;
+
+[[nodiscard]] std::string LowerAsciiNif(std::string_view s)
+{
+    std::string out(s.size(), '\0');
+    for (std::size_t i = 0; i < s.size(); ++i)
+    {
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    }
+    return out;
+}
+
+[[nodiscard]] bool IsSkippedHelperShapeName(std::string_view name) noexcept
+{
+    if (name.empty()) return false;
+    const std::string low = LowerAsciiNif(name);
+    return low.find("editormarker") != std::string::npos ||
+           low.find("wheelemitgeo") != std::string::npos;
+}
 
 [[nodiscard]] bool EndsWith(std::string_view s, std::string_view suffix) noexcept
 {
@@ -257,6 +280,7 @@ struct ParsedNifArchive
 struct AvObjectHeader
 {
     std::string name;
+    std::int32_t controllerRef = -1;
     std::uint32_t flags = 0u;
     AffineTransform local{};
 };
@@ -269,7 +293,7 @@ struct AvObjectHeader
     if (!r.Read(nameIdx) || !r.Read(numExtra)) return false;
     if (numExtra > 4096u || !r.Skip(static_cast<std::size_t>(numExtra) * 4u)) return false;
     if (!r.Read(controller) || !r.Read(out.flags)) return false;
-    (void)controller;
+    out.controllerRef = controller;
 
     Vec3 trans{};
     float rot[9]{};
@@ -350,6 +374,543 @@ struct AvObjectHeader
     return p;
 }
 
+struct ParentSpaceSpin
+{
+    bool active = false;
+    Vec3 axis{ 0.0f, 0.0f, 1.0f };
+    float angularSpeedRadPerSec = 0.0f;
+};
+
+[[nodiscard]] bool ReadFloatKeyTrack(
+    NifCursor& r,
+    std::uint32_t& outCount,
+    float& outFirstTime,
+    float& outFirstVal,
+    float& outLastTime,
+    float& outLastVal) noexcept
+{
+    outCount = 0u;
+    outFirstTime = outLastTime = 0.0f;
+    outFirstVal = outLastVal = 0.0f;
+
+    std::uint32_t numKeys = 0u;
+    if (!r.Read(numKeys)) return false;
+    if (numKeys == 0u) return true;
+    if (numKeys > 16384u) return false;
+
+    std::uint32_t interpType = 0u;
+    if (!r.Read(interpType)) return false;
+
+    for (std::uint32_t k = 0u; k < numKeys; ++k)
+    {
+        float t = 0.0f;
+        float v = 0.0f;
+        if (!r.Read(t) || !r.Read(v)) return false;
+        if (interpType == 2u)
+        {
+            if (!r.Skip(8u)) return false; // forward/backward tangents
+        }
+        else if (interpType == 3u)
+        {
+            if (!r.Skip(12u)) return false; // TBC
+        }
+        if (k == 0u)
+        {
+            outFirstTime = t;
+            outFirstVal = v;
+        }
+        if (k + 1u == numKeys)
+        {
+            outLastTime = t;
+            outLastVal = v;
+        }
+    }
+    outCount = numKeys;
+    return true;
+}
+
+[[nodiscard]] ParentSpaceSpin ExtractSpinFromTransformInterpolator(
+    const ParsedNifArchive& nif,
+    std::int32_t interpRef,
+    float controllerFreq) noexcept
+{
+    ParentSpaceSpin out{};
+    if (interpRef < 0 || static_cast<std::size_t>(interpRef) >= nif.blocks.size())
+    {
+        return out;
+    }
+    if (nif.blocks[static_cast<std::size_t>(interpRef)].type != "NiTransformInterpolator")
+    {
+        return out;
+    }
+
+    NifCursor ir = nif.CursorFor(static_cast<std::size_t>(interpRef));
+    std::int32_t dataRef = -1;
+    // NiTransformInterpolator: translation (12B) + rotation quat (16B) + scale (4B) + dataRef (4B)
+    if (!ir.Skip(32u) || !ir.Read(dataRef)) return out;
+    if (dataRef < 0 || static_cast<std::size_t>(dataRef) >= nif.blocks.size()) return out;
+    if (nif.blocks[static_cast<std::size_t>(dataRef)].type != "NiTransformData") return out;
+
+    const float freqScale = (std::isfinite(controllerFreq) && controllerFreq > 0.01f && controllerFreq < 100.0f)
+        ? controllerFreq
+        : 1.0f;
+
+    NifCursor dr = nif.CursorFor(static_cast<std::size_t>(dataRef));
+    std::uint32_t numRotKeys = 0u;
+    if (!dr.Read(numRotKeys) || numRotKeys == 0u) return out;
+    std::uint32_t rotType = 0u;
+    if (!dr.Read(rotType)) return out;
+
+    if (rotType == 4u)
+    {
+        // XYZ_ROTATION_KEY: exact Gamebryo/Skyrim Euler convention R_local(t) = Rz(z) * Ry(y) * Rx(x).
+        std::uint32_t counts[3]{};
+        float t0[3]{}, v0[3]{}, t1[3]{}, v1[3]{};
+        for (int ax = 0; ax < 3; ++ax)
+        {
+            if (!ReadFloatKeyTrack(dr, counts[ax], t0[ax], v0[ax], t1[ax], v1[ax]))
+            {
+                return out;
+            }
+        }
+
+        int spinAx = -1;
+        for (int ax = 0; ax < 3; ++ax)
+        {
+            const float delta = v1[ax] - v0[ax];
+            const float dur = t1[ax] - t0[ax];
+            if (counts[ax] >= 2u && std::isfinite(delta) && std::isfinite(dur) &&
+                dur > 0.05f && std::abs(delta) >= 0.5f)
+            {
+                if (spinAx >= 0)
+                {
+                    return out; // Multi-axis rotation (not a clean constant spin)
+                }
+                spinAx = ax;
+            }
+            else if (counts[ax] >= 2u && std::abs(delta) > 0.15f)
+            {
+                return out;
+            }
+        }
+        if (spinAx < 0) return out;
+
+        const float ax0 = std::isfinite(v0[0]) ? v0[0] : 0.0f;
+        const float ay0 = std::isfinite(v0[1]) ? v0[1] : 0.0f;
+        const float az0 = std::isfinite(v0[2]) ? v0[2] : 0.0f;
+        (void)ax0;
+
+        Vec3 parentAxis{ 0.0f, 0.0f, 1.0f };
+        if (spinAx == 2)
+        {
+            parentAxis = { 0.0f, 0.0f, 1.0f };
+        }
+        else if (spinAx == 1)
+        {
+            // Rz(az0) * (0, 1, 0)
+            parentAxis = { -std::sin(az0), std::cos(az0), 0.0f };
+        }
+        else
+        {
+            // Rz(az0) * Ry(ay0) * (1, 0, 0)
+            const float cy = std::cos(ay0);
+            parentAxis = { std::cos(az0) * cy, std::sin(az0) * cy, -std::sin(ay0) };
+        }
+
+        const float speed = ((v1[spinAx] - v0[spinAx]) / (t1[spinAx] - t0[spinAx])) * freqScale;
+        if (std::isfinite(speed) && std::abs(speed) > 1e-4f && std::abs(speed) < 60.0f)
+        {
+            out.active = true;
+            out.axis = Normalize(parentAxis, { 0.0f, 0.0f, 1.0f });
+            out.angularSpeedRadPerSec = speed;
+        }
+    }
+    else if ((rotType == 1u || rotType == 2u || rotType == 3u) && numRotKeys >= 2u && numRotKeys <= 4096u)
+    {
+        float firstTime = 0.0f;
+        float lastTime = 0.0f;
+        float prevQ[4]{ 1.0f, 0.0f, 0.0f, 0.0f }; // w, x, y, z
+        bool hasAxis = false;
+        Vec3 refAxis{ 0.0f, 0.0f, 1.0f };
+        float totalAngle = 0.0f;
+
+        for (std::uint32_t k = 0u; k < numRotKeys; ++k)
+        {
+            float tm = 0.0f;
+            float q[4]{};
+            if (!dr.Read(tm) || !dr.Read(q[0]) || !dr.Read(q[1]) || !dr.Read(q[2]) || !dr.Read(q[3]))
+            {
+                return out;
+            }
+            if (rotType == 3u && !dr.Skip(12u)) return out;
+            if (k == 0u)
+            {
+                firstTime = tm;
+                std::memcpy(prevQ, q, sizeof(prevQ));
+                continue;
+            }
+            lastTime = tm;
+            // Ensure shortest arc hemisphere
+            float dot = prevQ[0] * q[0] + prevQ[1] * q[1] + prevQ[2] * q[2] + prevQ[3] * q[3];
+            if (dot < 0.0f)
+            {
+                for (float& c : q) c = -c;
+            }
+            // dq = q * conj(prevQ) (parent-space incremental rotation)
+            const float dw = q[0] * prevQ[0] + q[1] * prevQ[1] + q[2] * prevQ[2] + q[3] * prevQ[3];
+            const float dx = q[1] * prevQ[0] - q[0] * prevQ[1] - q[2] * prevQ[3] + q[3] * prevQ[2];
+            const float dy = q[2] * prevQ[0] - q[0] * prevQ[2] - q[3] * prevQ[1] + q[1] * prevQ[3];
+            const float dz = q[3] * prevQ[0] - q[0] * prevQ[3] - q[1] * prevQ[2] + q[2] * prevQ[1];
+            const float vLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (vLen > 1e-4f)
+            {
+                const Vec3 ax{ dx / vLen, dy / vLen, dz / vLen };
+                const float ang = 2.0f * std::atan2(vLen, std::clamp(dw, -1.0f, 1.0f));
+                if (!hasAxis)
+                {
+                    refAxis = ax;
+                    hasAxis = true;
+                    totalAngle += ang;
+                }
+                else
+                {
+                    const float align = Dot(ax, refAxis);
+                    if (std::abs(align) < 0.9f)
+                    {
+                        return out; // Non-constant rotation axis
+                    }
+                    totalAngle += (align >= 0.0f) ? ang : -ang;
+                }
+            }
+            std::memcpy(prevQ, q, sizeof(prevQ));
+        }
+
+        const float dur = lastTime - firstTime;
+        if (hasAxis && dur > 0.05f && std::abs(totalAngle) >= 0.5f)
+        {
+            const float speed = (totalAngle / dur) * freqScale;
+            if (std::isfinite(speed) && std::abs(speed) > 1e-4f && std::abs(speed) < 60.0f)
+            {
+                out.active = true;
+                out.axis = refAxis;
+                out.angularSpeedRadPerSec = speed;
+            }
+        }
+    }
+
+    return out;
+}
+
+[[nodiscard]] ParentSpaceSpin ExtractDirectNodeSpin(
+    const ParsedNifArchive& nif,
+    std::int32_t controllerRef) noexcept
+{
+    std::int32_t cur = controllerRef;
+    for (int hop = 0; hop < 16 && cur >= 0 && static_cast<std::size_t>(cur) < nif.blocks.size(); ++hop)
+    {
+        const NifBlockInfo& b = nif.blocks[static_cast<std::size_t>(cur)];
+        NifCursor cr = nif.CursorFor(static_cast<std::size_t>(cur));
+        std::int32_t nextCtrl = -1;
+        std::uint16_t flags = 0u;
+        float freq = 1.0f, phase = 0.0f, startT = 0.0f, stopT = 0.0f;
+        std::int32_t targetRef = -1;
+        if (!cr.Read(nextCtrl) || !cr.Read(flags) || !cr.Read(freq) || !cr.Read(phase) ||
+            !cr.Read(startT) || !cr.Read(stopT) || !cr.Read(targetRef))
+        {
+            break;
+        }
+        (void)flags;
+        (void)phase;
+        (void)startT;
+        (void)stopT;
+        (void)targetRef;
+
+        if (b.type == "NiTransformController")
+        {
+            std::int32_t interpRef = -1;
+            if (cr.Read(interpRef))
+            {
+                const ParentSpaceSpin spin = ExtractSpinFromTransformInterpolator(nif, interpRef, freq);
+                if (spin.active)
+                {
+                    return spin;
+                }
+            }
+        }
+        cur = nextCtrl;
+    }
+    return {};
+}
+
+[[nodiscard]] std::unordered_map<std::string, ParentSpaceSpin> CollectControllerManagerSpins(
+    const ParsedNifArchive& nif)
+{
+    std::unordered_map<std::string, ParentSpaceSpin> result;
+    std::unordered_map<std::string, int> priorityByNode;
+
+    for (std::size_t bi = 0u; bi < nif.blocks.size(); ++bi)
+    {
+        if (nif.blocks[bi].type != "NiControllerManager") continue;
+        NifCursor mr = nif.CursorFor(bi);
+        std::int32_t nextCtrl = -1;
+        std::uint16_t flags = 0u;
+        float freq = 1.0f, phase = 0.0f, startT = 0.0f, stopT = 0.0f;
+        std::int32_t targetRef = -1;
+        std::uint8_t cumulative = 0u;
+        std::uint32_t numSeqs = 0u;
+        if (!mr.Read(nextCtrl) || !mr.Read(flags) || !mr.Read(freq) || !mr.Read(phase) ||
+            !mr.Read(startT) || !mr.Read(stopT) || !mr.Read(targetRef) ||
+            !mr.Read(cumulative) || !mr.Read(numSeqs) || numSeqs > 128u)
+        {
+            continue;
+        }
+
+        for (std::uint32_t si = 0u; si < numSeqs; ++si)
+        {
+            std::int32_t seqRef = -1;
+            if (!mr.Read(seqRef)) break;
+            if (seqRef < 0 || static_cast<std::size_t>(seqRef) >= nif.blocks.size()) continue;
+            if (nif.blocks[static_cast<std::size_t>(seqRef)].type != "NiControllerSequence") continue;
+
+            NifCursor sr = nif.CursorFor(static_cast<std::size_t>(seqRef));
+            std::int32_t seqNameIdx = -1;
+            std::uint32_t numCtrlBlocks = 0u;
+            std::uint32_t arrayGrowBy = 0u;
+            if (!sr.Read(seqNameIdx) || !sr.Read(numCtrlBlocks) || !sr.Read(arrayGrowBy) || numCtrlBlocks > 256u)
+            {
+                continue;
+            }
+            const std::string seqNameLow = LowerAsciiNif(nif.GetString(seqNameIdx));
+            const int seqPriority = (seqNameLow.find("idle") != std::string::npos ||
+                                     seqNameLow.find("loop") != std::string::npos) ? 2 : 1;
+
+            struct CtrlBlockEntry
+            {
+                std::int32_t interpRef = -1;
+                std::string nodeNameLow;
+            };
+            std::vector<CtrlBlockEntry> entries;
+            entries.reserve(numCtrlBlocks);
+            bool ok = true;
+            for (std::uint32_t cb = 0u; cb < numCtrlBlocks; ++cb)
+            {
+                std::int32_t interpRef = -1;
+                std::int32_t ctrlRef = -1;
+                std::uint8_t pri = 0u;
+                std::int32_t nodeNameIdx = -1;
+                std::int32_t propTypeIdx = -1;
+                std::int32_t ctrlTypeIdx = -1;
+                std::int32_t ctrlIdIdx = -1;
+                std::int32_t interpIdIdx = -1;
+                if (!sr.Read(interpRef) || !sr.Read(ctrlRef) || !sr.Read(pri) ||
+                    !sr.Read(nodeNameIdx) || !sr.Read(propTypeIdx) || !sr.Read(ctrlTypeIdx) ||
+                    !sr.Read(ctrlIdIdx) || !sr.Read(interpIdIdx))
+                {
+                    ok = false;
+                    break;
+                }
+                entries.push_back({ interpRef, LowerAsciiNif(nif.GetString(nodeNameIdx)) });
+            }
+            if (!ok) continue;
+
+            // Optional trailing sequence frequency (after weight(4B) + textKeys(4B) + cycleType(4B))
+            float seqFreq = freq;
+            float seqWeight = 1.0f;
+            std::int32_t textKeys = -1;
+            std::uint32_t cycleType = 0u;
+            if (sr.Read(seqWeight) && sr.Read(textKeys) && sr.Read(cycleType))
+            {
+                float sf = 1.0f;
+                if (sr.Read(sf) && std::isfinite(sf) && sf > 0.01f && sf < 100.0f)
+                {
+                    seqFreq = sf;
+                }
+            }
+
+            for (const CtrlBlockEntry& e : entries)
+            {
+                if (e.nodeNameLow.empty()) continue;
+                const auto pIt = priorityByNode.find(e.nodeNameLow);
+                if (pIt != priorityByNode.end() && pIt->second >= seqPriority)
+                {
+                    continue;
+                }
+                const ParentSpaceSpin spin = ExtractSpinFromTransformInterpolator(nif, e.interpRef, seqFreq);
+                if (spin.active)
+                {
+                    result[e.nodeNameLow] = spin;
+                    priorityByNode[e.nodeNameLow] = seqPriority;
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+void ReadAlphaProperty(const ParsedNifArchive& nif, std::int32_t alphaRef, NifMaterial& mat) noexcept
+{
+    if (alphaRef < 0 || static_cast<std::size_t>(alphaRef) >= nif.blocks.size() ||
+        nif.blocks[static_cast<std::size_t>(alphaRef)].type != "NiAlphaProperty")
+    {
+        return;
+    }
+
+    NifCursor ar = nif.CursorFor(static_cast<std::size_t>(alphaRef));
+    std::int32_t aName = -1;
+    std::uint32_t aNumExtra = 0u;
+    std::int32_t aCtrl = -1;
+    std::uint16_t aFlags = 0u;
+    std::uint8_t aThreshold = 128u;
+    if (ar.Read(aName) && ar.Read(aNumExtra) && aNumExtra <= 4096u &&
+        ar.Skip(static_cast<std::size_t>(aNumExtra) * 4u) &&
+        ar.Read(aCtrl) && ar.Read(aFlags) && ar.Read(aThreshold))
+    {
+        mat.alphaBlendEnabled = (aFlags & kAlphaBlendMask) != 0u;
+        mat.alphaTestEnabled = (aFlags & kAlphaTestMask) != 0u;
+        mat.alphaTestThreshold = static_cast<float>(aThreshold) / 255.0f;
+        mat.srcBlendMode = static_cast<std::uint8_t>((aFlags >> 1u) & 0xFu);
+        mat.dstBlendMode = static_cast<std::uint8_t>((aFlags >> 5u) & 0xFu);
+        mat.isAdditiveBlend = mat.alphaBlendEnabled && (mat.dstBlendMode == kAlphaBlendOne);
+    }
+}
+
+void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerRef, NifMaterial& mat) noexcept
+{
+    std::int32_t cur = controllerRef;
+    for (int hop = 0; hop < 16 && cur >= 0 && static_cast<std::size_t>(cur) < nif.blocks.size(); ++hop)
+    {
+        const NifBlockInfo& b = nif.blocks[static_cast<std::size_t>(cur)];
+        NifCursor cr = nif.CursorFor(static_cast<std::size_t>(cur));
+        std::int32_t nextCtrl = -1;
+        std::uint16_t flags = 0u;
+        float freq = 1.0f, phase = 0.0f, startT = 0.0f, stopT = 0.0f;
+        std::int32_t targetRef = -1;
+        if (!cr.Read(nextCtrl) || !cr.Read(flags) || !cr.Read(freq) || !cr.Read(phase) ||
+            !cr.Read(startT) || !cr.Read(stopT) || !cr.Read(targetRef))
+        {
+            break;
+        }
+        (void)flags;
+        (void)phase;
+        (void)startT;
+        (void)stopT;
+        (void)targetRef;
+
+        if (b.type == "BSEffectShaderPropertyFloatController")
+        {
+            std::int32_t interpRef = -1;
+            std::uint32_t controlledVar = 0u;
+            if (cr.Read(interpRef) && cr.Read(controlledVar) &&
+                (controlledVar == 6u || controlledVar == 8u) &&
+                interpRef >= 0 && static_cast<std::size_t>(interpRef) < nif.blocks.size() &&
+                nif.blocks[static_cast<std::size_t>(interpRef)].type == "NiFloatInterpolator")
+            {
+                NifCursor ir = nif.CursorFor(static_cast<std::size_t>(interpRef));
+                float initVal = 0.0f;
+                std::int32_t dataRef = -1;
+                if (ir.Read(initVal) && ir.Read(dataRef) &&
+                    dataRef >= 0 && static_cast<std::size_t>(dataRef) < nif.blocks.size() &&
+                    nif.blocks[static_cast<std::size_t>(dataRef)].type == "NiFloatData")
+                {
+                    NifCursor dr = nif.CursorFor(static_cast<std::size_t>(dataRef));
+                    std::uint32_t count = 0u;
+                    float t0 = 0.0f, v0 = 0.0f, t1 = 0.0f, v1 = 0.0f;
+                    if (ReadFloatKeyTrack(dr, count, t0, v0, t1, v1) && count >= 2u && (t1 - t0) > 1e-3f)
+                    {
+                        const float freqScale = (std::isfinite(freq) && freq > 0.01f && freq < 100.0f) ? freq : 1.0f;
+                        const float speed = ((v1 - v0) / (t1 - t0)) * freqScale;
+                        if (std::isfinite(speed) && std::abs(speed) < 50.0f)
+                        {
+                            mat.uvScrollSpeed[(controlledVar == 6u) ? 0 : 1] = speed;
+                        }
+                    }
+                }
+            }
+        }
+        cur = nextCtrl;
+    }
+}
+
+[[nodiscard]] std::optional<NifMaterial> ReadEffectMaterial(
+    const ParsedNifArchive& nif,
+    std::int32_t shaderRef,
+    std::int32_t alphaRef)
+{
+    NifCursor r = nif.CursorFor(static_cast<std::size_t>(shaderRef));
+    std::int32_t nameIdx = -1;
+    std::uint32_t numExtra = 0u;
+    std::int32_t controller = -1;
+    std::uint32_t f1 = 0u;
+    std::uint32_t f2 = 0u;
+    float uvOx = 0.0f, uvOy = 0.0f, uvSx = 1.0f, uvSy = 1.0f;
+    std::string sourceTex;
+
+    if (!r.Read(nameIdx) || !r.Read(numExtra)) return std::nullopt;
+    if (numExtra > 4096u || !r.Skip(static_cast<std::size_t>(numExtra) * 4u)) return std::nullopt;
+    if (!r.Read(controller) || !r.Read(f1) || !r.Read(f2)) return std::nullopt;
+    if (!r.Read(uvOx) || !r.Read(uvOy) || !r.Read(uvSx) || !r.Read(uvSy) || !r.ReadSizedString(sourceTex))
+    {
+        return std::nullopt;
+    }
+    (void)nameIdx;
+
+    NifMaterial mat{};
+    mat.isEffectShader = true;
+    mat.textureSlots[0] = NormalizeNifTexturePath(sourceTex);
+    mat.uvOffset[0] = std::isfinite(uvOx) ? uvOx : 0.0f;
+    mat.uvOffset[1] = std::isfinite(uvOy) ? uvOy : 0.0f;
+    mat.uvScale[0] = (std::isfinite(uvSx) && std::abs(uvSx) > 1e-6f) ? uvSx : 1.0f;
+    mat.uvScale[1] = (std::isfinite(uvSy) && std::abs(uvSy) > 1e-6f) ? uvSy : 1.0f;
+    mat.doubleSided = (f2 & kSf2DoubleSided) != 0u;
+    mat.vertexColorsEnabled = (f2 & kSf2VertexColors) != 0u;
+    mat.greyscaleToPaletteColor = (f1 & kSf1GreyscaleToPaletteColor) != 0u;
+    mat.greyscaleToPaletteAlpha = (f1 & kSf1GreyscaleToPaletteAlpha) != 0u;
+
+    std::uint8_t texClamp = 3u, lightInf = 0u, envMinLod = 0u, unkByte = 0u;
+    float falloffStartAngle = 0.0f, falloffStopAngle = 0.0f, falloffStartOp = 1.0f, falloffStopOp = 1.0f;
+    float baseC[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
+    float baseScale = 1.0f;
+    float softDepth = 0.0f;
+    if (r.Read(texClamp) && r.Read(lightInf) && r.Read(envMinLod) && r.Read(unkByte) &&
+        r.Read(falloffStartAngle) && r.Read(falloffStopAngle) && r.Read(falloffStartOp) && r.Read(falloffStopOp) &&
+        r.Read(baseC[0]) && r.Read(baseC[1]) && r.Read(baseC[2]) && r.Read(baseC[3]) &&
+        r.Read(baseScale) && r.Read(softDepth))
+    {
+        (void)texClamp;
+        (void)envMinLod;
+        (void)unkByte;
+        (void)falloffStartAngle;
+        (void)falloffStopAngle;
+        (void)falloffStartOp;
+        (void)falloffStopOp;
+        mat.lightingInfluence = static_cast<float>(lightInf) / 255.0f;
+        for (int c = 0; c < 4; ++c)
+        {
+            mat.baseColor[c] = std::isfinite(baseC[c]) ? std::clamp(baseC[c], 0.0f, 4.0f) : 1.0f;
+        }
+        mat.baseColorScale = (std::isfinite(baseScale) && baseScale >= 0.0f) ? std::min(baseScale, 16.0f) : 1.0f;
+        mat.softFalloffDepth = (std::isfinite(softDepth) && softDepth >= 0.0f) ? softDepth : 0.0f;
+        mat.alpha = std::clamp(mat.baseColor[3], 0.0f, 1.0f);
+
+        std::string greyTex;
+        if (r.Remaining() >= 4u && r.ReadSizedString(greyTex) && !greyTex.empty())
+        {
+            mat.greyscaleTexPath = NormalizeNifTexturePath(greyTex);
+        }
+    }
+
+    if (mat.textureSlots[0].empty() && mat.greyscaleTexPath.empty())
+    {
+        return std::nullopt;
+    }
+
+    ExtractEffectUvScroll(nif, controller, mat);
+    ReadAlphaProperty(nif, alphaRef, mat);
+    mat.pbr.twoSided = mat.doubleSided;
+    return mat;
+}
+
 [[nodiscard]] std::optional<NifMaterial> ReadMaterial(
     const ParsedNifArchive& nif,
     std::int32_t shaderRef,
@@ -362,6 +923,10 @@ struct AvObjectHeader
     }
 
     const NifBlockInfo& sb = nif.blocks[static_cast<std::size_t>(shaderRef)];
+    if (sb.type == "BSEffectShaderProperty")
+    {
+        return ReadEffectMaterial(nif, shaderRef, alphaRef);
+    }
     if (sb.type != "BSLightingShaderProperty")
     {
         return std::nullopt;
@@ -461,24 +1026,7 @@ struct AvObjectHeader
         return std::nullopt;
     }
 
-    if (alphaRef >= 0 && static_cast<std::size_t>(alphaRef) < nif.blocks.size() &&
-        nif.blocks[static_cast<std::size_t>(alphaRef)].type == "NiAlphaProperty")
-    {
-        NifCursor ar = nif.CursorFor(static_cast<std::size_t>(alphaRef));
-        std::int32_t aName = -1;
-        std::uint32_t aNumExtra = 0u;
-        std::int32_t aCtrl = -1;
-        std::uint16_t aFlags = 0u;
-        std::uint8_t aThreshold = 128u;
-        if (ar.Read(aName) && ar.Read(aNumExtra) && aNumExtra <= 4096u &&
-            ar.Skip(static_cast<std::size_t>(aNumExtra) * 4u) &&
-            ar.Read(aCtrl) && ar.Read(aFlags) && ar.Read(aThreshold))
-        {
-            mat.alphaBlendEnabled = (aFlags & kAlphaBlendMask) != 0u;
-            mat.alphaTestEnabled = (aFlags & kAlphaTestMask) != 0u;
-            mat.alphaTestThreshold = static_cast<float>(aThreshold) / 255.0f;
-        }
-    }
+    ReadAlphaProperty(nif, alphaRef, mat);
 
     // Apply TruePBR / PBRNifPatcher catalog rules + slot6/slot2 RMAOS resolution.
     mat.pbr.twoSided = mat.doubleSided;
@@ -562,12 +1110,13 @@ void ReadSseShape(
     const ParsedNifArchive& nif,
     std::size_t blockIdx,
     const AffineTransform& parentTransform,
+    const SpinAnimationInfo& activeSpin,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes)
 {
     NifCursor r = nif.CursorFor(blockIdx);
     AvObjectHeader av{};
-    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u)
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || IsSkippedHelperShapeName(av.name))
     {
         return;
     }
@@ -705,6 +1254,7 @@ void ReadSseShape(
 
     const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
     FinalizeSubmeshTransformAndBounds(submesh, world, !hasNormal);
+    submesh.spinAnim = activeSpin;
     if (submesh.bounds.IsValid())
     {
         outSubmeshes.push_back(std::move(submesh));
@@ -715,12 +1265,13 @@ void ReadLeShape(
     const ParsedNifArchive& nif,
     std::size_t blockIdx,
     const AffineTransform& parentTransform,
+    const SpinAnimationInfo& activeSpin,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes)
 {
     NifCursor r = nif.CursorFor(blockIdx);
     AvObjectHeader av{};
-    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u)
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || IsSkippedHelperShapeName(av.name))
     {
         return;
     }
@@ -897,6 +1448,7 @@ void ReadLeShape(
 
     const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
     FinalizeSubmeshTransformAndBounds(submesh, world, hasNormals == 0u);
+    submesh.spinAnim = activeSpin;
     if (submesh.bounds.IsValid())
     {
         outSubmeshes.push_back(std::move(submesh));
@@ -907,6 +1459,8 @@ void WalkNifGraph(
     const ParsedNifArchive& nif,
     std::int32_t blockIdx,
     const AffineTransform& parentTransform,
+    const SpinAnimationInfo& inheritedSpin,
+    const std::unordered_map<std::string, ParentSpaceSpin>& seqSpins,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes,
     std::unordered_set<std::int32_t>& activePath,
@@ -922,7 +1476,8 @@ void WalkNifGraph(
         NifCursor r = nif.CursorFor(static_cast<std::size_t>(blockIdx));
         AvObjectHeader av{};
         std::uint32_t childCount = 0u;
-        if (ReadAvObject(nif, r, av) && (av.flags & 1u) == 0u && r.Read(childCount) && childCount <= 4096u)
+        if (ReadAvObject(nif, r, av) && (av.flags & 1u) == 0u && !IsSkippedHelperShapeName(av.name) &&
+            r.Read(childCount) && childCount <= 4096u)
         {
             std::vector<std::int32_t> children(childCount);
             bool ok = true;
@@ -954,12 +1509,30 @@ void WalkNifGraph(
             if (ok)
             {
                 const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
+
+                // Resolve spin animation on this NiNode (direct NiTransformController or NiControllerSequence target).
+                SpinAnimationInfo nodeSpin = inheritedSpin;
+                if (!nodeSpin.active)
+                {
+                    ParentSpaceSpin ps = ExtractDirectNodeSpin(nif, av.controllerRef);
+                    if (!ps.active && !av.name.empty() && !seqSpins.empty())
+                    {
+                        if (const auto sIt = seqSpins.find(LowerAsciiNif(av.name)); sIt != seqSpins.end())
+                        {
+                            ps = sIt->second;
+                        }
+                    }
+                    if (ps.active)
+                    {
+                        nodeSpin.active = true;
+                        nodeSpin.pivot = world.t;
+                        nodeSpin.axis = Normalize(parentTransform.TransformDirection(ps.axis), { 0.0f, 0.0f, 1.0f });
+                        nodeSpin.angularSpeedRadPerSec = ps.angularSpeedRadPerSec;
+                    }
+                }
+
                 if (isSwitchNode)
                 {
-                    // Walk the active switch child first; if it yields no static geometry (e.g.
-                    // animated tree mods whose active branch is skinned with 0 inline BSTriShape
-                    // vertices while child[1] holds the full static fallback tree), try remaining
-                    // branches in order and stop at the first branch producing geometry.
                     const std::size_t beforeCount = outSubmeshes.size();
                     if (switchActiveIdx >= 0 && static_cast<std::uint32_t>(switchActiveIdx) < childCount)
                     {
@@ -967,6 +1540,8 @@ void WalkNifGraph(
                             nif,
                             children[static_cast<std::size_t>(switchActiveIdx)],
                             world,
+                            nodeSpin,
+                            seqSpins,
                             pbrCatalog,
                             outSubmeshes,
                             activePath,
@@ -985,6 +1560,8 @@ void WalkNifGraph(
                                 nif,
                                 children[i],
                                 world,
+                                nodeSpin,
+                                seqSpins,
                                 pbrCatalog,
                                 outSubmeshes,
                                 activePath,
@@ -1001,7 +1578,7 @@ void WalkNifGraph(
                 {
                     for (const std::int32_t child : children)
                     {
-                        WalkNifGraph(nif, child, world, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
+                        WalkNifGraph(nif, child, world, nodeSpin, seqSpins, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
                     }
                 }
             }
@@ -1009,11 +1586,11 @@ void WalkNifGraph(
     }
     else if (IsSseShapeBlockType(type))
     {
-        ReadSseShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, pbrCatalog, outSubmeshes);
+        ReadSseShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, inheritedSpin, pbrCatalog, outSubmeshes);
     }
     else if (IsLeShapeBlockType(type))
     {
-        ReadLeShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, pbrCatalog, outSubmeshes);
+        ReadLeShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, inheritedSpin, pbrCatalog, outSubmeshes);
     }
 
     activePath.erase(blockIdx);
@@ -1183,11 +1760,13 @@ std::optional<NifModel> NifLoader::LoadFromMemory(
     model.sourcePath = NormalizeVfsPath(sourcePath);
     model.bsVersion = bsVersion;
 
+    const auto seqSpins = CollectControllerManagerSpins(nif);
+    const SpinAnimationInfo noSpin{};
     std::unordered_set<std::int32_t> activePath;
     std::uint32_t totalVisits = 0u;
     for (const std::int32_t root : nif.roots)
     {
-        WalkNifGraph(nif, root, AffineTransform{}, pbrCatalog, model.submeshes, activePath, totalVisits, 0);
+        WalkNifGraph(nif, root, AffineTransform{}, noSpin, seqSpins, pbrCatalog, model.submeshes, activePath, totalVisits, 0);
     }
 
     for (const NifSubmesh& sm : model.submeshes)

@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "StreamLOD/GpuCullPipeline.h"
+#include "StreamLOD/GpuDistantLightManager.h"
+#include "StreamLOD/GpuDistantVfxManager.h"
 #include "StreamLOD/GpuImpostorBaker.h"
 #include "StreamLOD/GpuStaticObjectManager.h"
 #include "StreamLOD/GpuTerrainManager.h"
@@ -27,6 +29,7 @@
 #include "streamlod/BsaArchive.h"
 #include "streamlod/PbrCatalog.h"
 #include "streamlod/PluginScanner.h"
+#include "streamlod/RuleCatalog.h"
 #include "streamlod/TestSceneGenerator.h"
 #include "streamlod/Types.h"
 #include "streamlod/WorldIndex.h"
@@ -132,6 +135,16 @@ public:
 		bool PreferAuthoredStaticLod = false;
 		bool RenderStaticsInReflections = false;
 
+		// Milestone 5 — Runtime Dynamic LOD (Animated Statics, Doors, Distant Lights, Distant VFX & Rules)
+		bool EnableRulesEngine = true;
+		bool EnableDistantLights = true;
+		float DistantLightsMaxDistance = 180000.0f;
+		float DistantLightsIntensity = 1.0f;
+		float DistantLightsSize = 1.0f;
+		bool EnableDistantVfx = true;
+		float DistantVfxMaxDistance = 160000.0f;
+		float DistantVfxAlpha = 1.0f;
+
 		// Milestone 0 — Rendering Proof-of-Concept mode (diagnostic test scene)
 		bool EnableTestScene = false;
 		uint32_t TestInstanceCount = 10000u;
@@ -170,6 +183,9 @@ public:
 
 	/** @brief Executes StreamLOD GPU cull + indirect deferred draw inside Deferred::Main_RenderWorld_BlendedDecals. */
 	void RenderDeferred();
+
+	/** @brief Renders post-deferred Milestone 5 distant VFX (waterfalls/fire/smoke) & distant point-light glow sprites into kMAIN HDR after water/transparents. */
+	void RenderPostDeferred();
 
 	/** @brief Renders StreamLOD into water reflection cubemaps using the forward pixel shader permutation. */
 	void RenderReflections(RE::NiCamera* reflectionCamera);
@@ -261,6 +277,7 @@ private:
 		std::shared_ptr<const streamlod::VirtualFileSystem> vfs;
 		std::shared_ptr<const streamlod::TruePbrCatalog> pbrCatalog;
 		std::shared_ptr<const streamlod::BosSwapCatalog> bosCatalog;
+		std::shared_ptr<const streamlod::RuleCatalog> ruleCatalog;
 		double loadMilliseconds = 0.0;
 		bool loadedFromCache = false;
 		uint32_t pluginsScanned = 0u;
@@ -268,6 +285,8 @@ private:
 		uint32_t pbrRulesLoaded = 0u;
 		uint32_t bosFilesParsed = 0u;
 		uint32_t bosRulesLoaded = 0u;
+		uint32_t customRuleFiles = 0u;
+		uint32_t customRulesLoaded = 0u;
 	};
 
 	struct EnableParentLink
@@ -415,6 +434,8 @@ private:
 	streamlod::adapter::GpuTree3DManager tree3DManager_{};
 	streamlod::adapter::GpuTerrainManager terrainManager_{};
 	streamlod::adapter::GpuStaticObjectManager staticObjectManager_{};
+	streamlod::adapter::GpuDistantLightManager distantLightManager_{};
+	streamlod::adapter::GpuDistantVfxManager distantVfxManager_{};
 	HiZPyramid localHiZ_{};
 
 	// Shared D3D11 resources
@@ -542,7 +563,20 @@ private:
 	uint32_t lastStaticDraws_ = 0u;
 	uint32_t lastTree3DDraws_ = 0u;
 	uint32_t lastImpostorDraws_ = 0u;
+	uint32_t lastVfxDraws_ = 0u;
+	uint32_t lastLightDraws_ = 0u;
 	uint32_t lastDrawCountFrame_ = UINT32_MAX;
+
+	// M5 animation previous-frame timer (exact zero-ghosting TAA/DLSS motion vectors)
+	// & primary-frame snapshot for RenderPostDeferred()
+	float previousTimer_ = 0.0f;
+	float currentFrameTimer_ = 0.0f;
+	uint32_t lastTimerFrame_ = UINT32_MAX;
+	uint32_t postDeferredValidFrame_ = UINT32_MAX;
+	streamlod::ActiveCellGrid postDeferredCullGrid_{};
+	streamlod::FrustumPlanes postDeferredFrustum_{};
+	float postDeferredTimer_ = 0.0f;
+	bool postDeferredReverseZ_ = false;
 
 	// Opt-in automated verification driver (`StreamLOD/autotest.json`)
 	AutotestState autotest_{};
