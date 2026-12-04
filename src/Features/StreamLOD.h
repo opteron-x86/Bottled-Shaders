@@ -156,7 +156,7 @@ public:
 		bool PreferLiveTerrainShadowsOverDisk = false;    // Override existing disk heightmaps with StreamLOD live heightmap
 		bool EnableSeasonsOfSkyrim = true;                // Apply runtime po3_SeasonsOfSkyrim tree/static/terrain swaps
 		uint32_t SeasonOverride = 0u;                     // 0=Auto (Calendar), 1=Spring, 2=Summer, 3=Autumn, 4=Winter
-		bool EnableWorldMapLOD = true;                    // Render M2 CDLOD + 4K Macro Atlas in 3D World Map
+		bool EnableWorldMapLOD = false;                   // Opt-in: render M2 CDLOD + 4K Macro Atlas in 3D World Map (preserves authored map mods by default)
 
 		// Milestone 7 — Hybrid Distant Grass LOD (GPU Procedural + Optional NGIO .cgid)
 		bool EnableDistantGrassLOD = true;
@@ -499,6 +499,8 @@ private:
 	winrt::com_ptr<ID3D11DepthStencilState> dsStateReverseZ_;
 	winrt::com_ptr<ID3D11RasterizerState> rsStateSolid_;
 	winrt::com_ptr<ID3D11RasterizerState> rsStateDoubleSided_;
+	winrt::com_ptr<ID3D11RasterizerState> rsBtrStraddleRevZ_;
+	winrt::com_ptr<ID3D11RasterizerState> rsBtrStraddleStdZ_;
 	winrt::com_ptr<ID3D11BlendState> blendStateOpaque_;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler_;
 	winrt::com_ptr<ID3D11SamplerState> anisoWrapSampler_;

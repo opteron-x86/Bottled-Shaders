@@ -282,7 +282,7 @@ class GpuDistantGrassManager
 public:
 	static constexpr std::uint32_t kAtlasResolution = 256u;
 	static constexpr std::uint32_t kAtlasMipLevels = 9u;
-	static constexpr std::uint32_t kMaxAtlasSlices = 128u;
+	static constexpr std::uint32_t kMaxAtlasSlices = 160u;
 	static constexpr std::uint32_t kMaxProceduralBlades = 65536u;
 	static constexpr std::uint32_t kMaxRenderedBlades = 131072u;
 	static constexpr std::uint32_t kMaxCachedCells = 128u;
@@ -331,15 +331,28 @@ private:
 		float heightScale = 1.0f;
 	};
 
+	struct GrassBakeSubmeshCpu
+	{
+		std::vector<NifVertex> vertices;
+		std::vector<std::uint32_t> indices;
+		std::vector<std::uint8_t> diffuseDdsBytes;
+		float uvScale[2]{ 1.0f, 1.0f };
+		float uvOffset[2]{ 0.0f, 0.0f };
+		float alphaCutoff = 0.35f;
+		bool alphaTestEnabled = true;
+		bool vertexColorsEnabled = false;
+	};
+
 	struct ReadySpeciesUpload
 	{
 		std::uint64_t generation = 0u;
 		std::uint32_t speciesIndex = 0u;
-		std::string diffusePath;
+		std::string modelKey;
 		float meshWidth = 48.0f;
 		float meshHeight = 42.0f;
-		std::uint32_t packedMedianRgb = 0x59FFFFFFu;
-		std::vector<Rgba8Image> mipChain; // Empty when texture failed or was reused
+		std::uint32_t packedMedianRgb = 0x52FFFFFFu;
+		Aabb modelBounds{};
+		std::vector<GrassBakeSubmeshCpu> bakeSubmeshes;
 	};
 
 	struct CachedCellLoadJob
@@ -376,8 +389,14 @@ private:
 	void StopWorker();
 	void WorkerLoop(std::stop_token st);
 	bool CreateStaticPipelineResources(ID3D11Device* device);
+	bool CreateBakeResources(ID3D11Device* device);
 	bool CreateProceduralBuffers(ID3D11Device* device);
 	bool AllocateSpeciesAtlas(ID3D11Device* device, ID3D11DeviceContext* ctx, std::uint32_t sliceCapacity);
+	bool BakeSpeciesNifToSlice(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		const ReadySpeciesUpload& job,
+		std::uint32_t targetSlice);
 	bool RasterizeBuildingMask(ID3D11Device* device, const DistantGrassWorldInput& input);
 	bool EnsureCachedRingBuffer(ID3D11Device* device);
 	void RequestCachedCellsAround(const Vec3& cameraPos, float maxDistance);
@@ -388,6 +407,9 @@ private:
 	ID3D11ComputeShader* GetCullCachedCS();
 	ID3D11VertexShader* GetGrassVS();
 	ID3D11PixelShader* GetGrassPS(bool deferredPass, bool reverseZ);
+	ID3D11VertexShader* GetBakeVS();
+	ID3D11PixelShader* GetBakePS();
+	ID3D11ComputeShader* GetBakeMipCS();
 	void ClearPixelShaderCache();
 
 	bool initialized_ = false;
@@ -397,12 +419,25 @@ private:
 	std::shared_ptr<const VirtualFileSystem> vfs_;
 	CachedCellLoaderFn cachedCellLoader_;
 
-	// Species cross-card Texture2DArray atlas (256x256 RGBA8, up to 128 slices, coverage-preserving mips)
+	// Species cross-card Texture2DArray atlas (256x256 RGBA8, up to 160 slices, 2-view GPU-baked 3D NIFs)
 	winrt::com_ptr<ID3D11Texture2D> atlasTex_;
 	winrt::com_ptr<ID3D11ShaderResourceView> atlasSRV_;
 	std::uint32_t atlasSliceCapacity_ = 0u;
 	std::uint32_t nextAtlasSlice_ = 1u; // Slice 0 reserved for procedural green-blade fallback
-	std::unordered_map<std::string, std::uint32_t> diffusePathToSlice_;
+	std::unordered_map<std::string, std::uint32_t> modelKeyToSlice_;
+
+	// Reusable offscreen GPU 3D-NIF orthographic grass baker targets (512x512 2x SSAA -> 256x256x9 mips)
+	winrt::com_ptr<ID3D11Texture2D> bakeColorTex_;
+	winrt::com_ptr<ID3D11RenderTargetView> bakeColorRTV_;
+	winrt::com_ptr<ID3D11ShaderResourceView> bakeColorSRV_;
+	winrt::com_ptr<ID3D11Texture2D> bakeDepthTex_;
+	winrt::com_ptr<ID3D11DepthStencilView> bakeDepthDSV_;
+	winrt::com_ptr<ID3D11Texture2D> bakeMipTex_;
+	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, kAtlasMipLevels> bakeMipSRVs_;
+	std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, kAtlasMipLevels> bakeMipUAVs_;
+	std::unique_ptr<ConstantBuffer> bakeParamsCB_;
+	std::unique_ptr<ConstantBuffer> bakeMipGenCB_;
+	winrt::com_ptr<ID3D11SamplerState> bakeLinearWrapSampler_;
 
 	// Species metadata & LTEX -> GRAS material lookup buffers
 	std::vector<GpuGrassSpeciesMeta> speciesMetaCPU_;
@@ -455,6 +490,9 @@ private:
 	ID3D11VertexShader* grassVS_ = nullptr;
 	ID3D11PixelShader* grassPSDeferred_ = nullptr;
 	ID3D11PixelShader* grassPSForward_ = nullptr;
+	ID3D11VertexShader* bakeVS_ = nullptr;
+	ID3D11PixelShader* bakePS_ = nullptr;
+	ID3D11ComputeShader* bakeMipCS_ = nullptr;
 	bool cachedPSReverseZ_ = false;
 
 	// Async background worker (species NIF/DDS decode + FoliageAlpha mips + optional .cgid cell loading)

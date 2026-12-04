@@ -482,30 +482,31 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 		const bool isUtilityShadowPass = isUtilityPass && ((utilFlags & kUtilityFlagShadowAny) != 0u);
 
 		// M6 Coverage-aware suppression check: on partial-LAND modded worldspaces (e.g., Beyond Skyrim: Bruma
-		// BSHeartland.esm where Y < 34 has no LAND records and only shipped .btr/.bto borderlands), preserve
-		// vanilla .btr/.bto/.btt chunks whose footprint lies outside StreamLOD's LAND coverage (< 45%).
-		const auto isChunkCoveredByStreamLod = [&](float threshold) noexcept -> bool {
+		// BSHeartland.esm where Y < 34 has no LAND records and 46 power-of-two .btr tiles start at Y = 32),
+		// query the chunk's exact LAND footprint coverage fraction in [0..1].
+		// Use 0.69 * radius (~0.976 * halfSide for flat NxN .btr tiles) so height variation doesn't spill
+		// the bounding-sphere query into adjacent rows outside the tile's true cell range.
+		const auto getChunkLandCoverage = [&]() noexcept -> float {
 			if (!self.settings.EnableCoverageAwareVanillaSuppression || !self.terrainManager_.IsAtlasReady()) {
-				return true;
+				return 1.0f;
 			}
 			const auto* geom = a_pass->geometry;
 			if (!geom) {
-				return true;
+				return 1.0f;
 			}
 			const auto& wb = geom->worldBound;
 			if (!std::isfinite(wb.center.x) || !std::isfinite(wb.center.y) || wb.radius <= 1.0f) {
-				return true;
+				return 1.0f;
 			}
-			const float halfSpan = std::max(wb.radius * 0.70710678f, 2048.0f);
-			const float cov = self.terrainManager_.GetLandCoverageFraction(
+			const float halfSpan = std::max(wb.radius * 0.69f, 2048.0f);
+			return self.terrainManager_.GetLandCoverageFraction(
 				wb.center.x - halfSpan,
 				wb.center.y - halfSpan,
 				wb.center.x + halfSpan,
 				wb.center.y + halfSpan);
-			return cov >= threshold;
 		};
 
-		// M6 3D World Map: suppress vanilla map terrain .btr inside StreamLOD's LAND coverage when Map LOD is active.
+		// M6 3D World Map (opt-in): suppress vanilla map terrain .btr inside StreamLOD's LAND coverage when active.
 		if (globals::state->isMapMenuOpen) {
 			if (!isUtilityShadowPass &&
 				self.settings.EnableWorldMapLOD &&
@@ -522,7 +523,7 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 						lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLand) ||
 						lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLandNoise);
 				}
-				if ((isTerrainLodProp || isMapTerrainLighting) && isChunkCoveredByStreamLod(0.45f)) {
+				if ((isTerrainLodProp || isMapTerrainLighting) && getChunkLandCoverage() >= 0.999f) {
 					return;
 				}
 			}
@@ -537,11 +538,16 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 				self.settings.SuppressVanillaTreeLOD &&
 				self.treeCullPipeline_.GetInstanceCount() > 0u &&
 				(self.impostorBaker_.GetResidentSliceCount() > 0u || self.tree3DManager_.GetResidentModelCount() > 0u) &&
-				isChunkCoveredByStreamLod(0.35f)) {
+				getChunkLandCoverage() >= 0.35f) {
 				return;
 			}
 
 			// 2. Milestone 2 — Native `.btr` distant terrain LOD suppression (coverage-aware; preserves borderlands, World Map, water & shadowmask)
+			//    - cov >= 0.999: 100% covered by StreamLOD M2 LAND (all of Tamriel/Solstheim/inner Bruma) -> suppress completely.
+			//    - 0.001 < cov < 0.999: straddling border tile (e.g., Bruma's 46 Y=32 tiles spanning uncovered Y=32..33 + covered Y>=34)
+			//      -> keep alive so Y=32..33 borderlands stay seamless with ZERO gap, pushed slightly behind M2 via depth bias
+			//         so M2 wins cleanly over the covered Y>=34 overlap without Z-fighting.
+			//    - cov <= 0.001: pure borderland tile outside LAND -> render untouched.
 			if (!isUtilityShadowPass &&
 				self.settings.EnableTerrainLOD &&
 				self.settings.SuppressVanillaTerrainLOD &&
@@ -558,8 +564,27 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 						 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLandNoise));
 				}
 				const bool isTerrainLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodLandscape) != 0u);
-				if ((isTerrainLodProp || isTerrainLodLighting || isTerrainLodUtil) && isChunkCoveredByStreamLod(0.45f)) {
-					return;
+				if (isTerrainLodProp || isTerrainLodLighting || isTerrainLodUtil) {
+					const float cov = getChunkLandCoverage();
+					if (cov >= 0.999f) {
+						return;
+					}
+					if (cov > 0.001f && globals::d3d::context) {
+						ID3D11RasterizerState* straddleRS = streamlod::host::IsReverseZActive()
+							? self.rsBtrStraddleRevZ_.get()
+							: self.rsBtrStraddleStdZ_.get();
+						if (straddleRS) {
+							ID3D11RasterizerState* prevRS = nullptr;
+							globals::d3d::context->RSGetState(&prevRS);
+							globals::d3d::context->RSSetState(straddleRS);
+							func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+							globals::d3d::context->RSSetState(prevRS);
+							if (prevRS) {
+								prevRS->Release();
+							}
+							return;
+						}
+					}
 				}
 			}
 
@@ -583,7 +608,7 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 						 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODObjectHD));
 				}
 				const bool isObjLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodObject) != 0u);
-				if ((isObjLodProp || isObjLodLighting || isObjLodUtil) && isChunkCoveredByStreamLod(0.45f)) {
+				if ((isObjLodProp || isObjLodLighting || isObjLodUtil) && getChunkLandCoverage() >= 0.65f) {
 					return;
 				}
 			}
@@ -1023,7 +1048,7 @@ void StreamLOD::DrawSettings()
 			worldspaceDirty_ = true;
 		}
 	}
-	ImGui::Checkbox(T(TKEY("world_map_lod"), "Render M2 Terrain in 3D World Map"), &settings.EnableWorldMapLOD);
+	ImGui::Checkbox(T(TKEY("world_map_lod"), "Render M2 Terrain in 3D World Map (Opt-In for Unmapped Mods)"), &settings.EnableWorldMapLOD);
 
 	ImGui::SeparatorText(T(TKEY("m7_grass"), "Milestone 7 — Hybrid Distant Grass LOD"));
 	if (ImGui::Checkbox(T(TKEY("enable_distant_grass"), "Enable Distant Grass LOD (GPU Procedural + .cgid)"), &settings.EnableDistantGrassLOD)) {
@@ -2594,6 +2619,34 @@ bool StreamLOD::CreatePipelineStates(ID3D11Device* device)
 
 		rs.CullMode = D3D11_CULL_NONE;
 		if (FAILED(device->CreateRasterizerState(&rs, rsStateDoubleSided_.put()))) return false;
+
+		// Straddling borderland .btr rasterizer states: push partially-covered .btr tiles
+		// (e.g., Beyond Skyrim: Bruma's 46 Y=32 tiles) slightly farther behind StreamLOD M2
+		// where M2 covers Y>=34 while keeping uncovered Y=32..33 borderlands 100% seamless.
+		// NOTE: Bottled-Shaders' ReverseZ RSSetState hook automatically negates DepthBias,
+		// SlopeScaledDepthBias & DepthBiasClamp when Reverse-Z (D32F) is active, so both
+		// states specify POSITIVE (Standard-Z farther-away) bias magnitudes!
+		D3D11_RASTERIZER_DESC btrRev{};
+		btrRev.FillMode = D3D11_FILL_SOLID;
+		btrRev.CullMode = D3D11_CULL_NONE;
+		btrRev.FrontCounterClockwise = FALSE;
+		btrRev.DepthBias = 8192;
+		btrRev.DepthBiasClamp = 0.0002f;
+		btrRev.SlopeScaledDepthBias = 2.0f;
+		btrRev.DepthClipEnable = TRUE;
+		if (FAILED(device->CreateRasterizerState(&btrRev, rsBtrStraddleRevZ_.put()))) return false;
+		Util::SetResourceName(rsBtrStraddleRevZ_.get(), "StreamLOD::RS_BtrStraddleRevZ");
+
+		D3D11_RASTERIZER_DESC btrStd{};
+		btrStd.FillMode = D3D11_FILL_SOLID;
+		btrStd.CullMode = D3D11_CULL_NONE;
+		btrStd.FrontCounterClockwise = FALSE;
+		btrStd.DepthBias = 64;
+		btrStd.DepthBiasClamp = 0.00008f;
+		btrStd.SlopeScaledDepthBias = 2.0f;
+		btrStd.DepthClipEnable = TRUE;
+		if (FAILED(device->CreateRasterizerState(&btrStd, rsBtrStraddleStdZ_.put()))) return false;
+		Util::SetResourceName(rsBtrStraddleStdZ_.get(), "StreamLOD::RS_BtrStraddleStdZ");
 	}
 	{
 		D3D11_BLEND_DESC bs{};

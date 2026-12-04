@@ -214,7 +214,13 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const uint cardIdx = (vertexID / 6u) & 1u;
 	const uint cornerIdx = vertexID % 6u;
 	const float2 localCorner = kCardCornerPos[cornerIdx];
-	const float2 uv = kCardCornerUV[cornerIdx];
+	const float2 rawUv = kCardCornerUV[cornerIdx];
+	// Each baked 256x256 species slice packs 2 orthogonal 3D-NIF views side-by-side:
+	//   cardIdx 0 -> left half  U=[0.01..0.49] (0 deg front silhouette)
+	//   cardIdx 1 -> right half U=[0.51..0.99] (90 deg side silhouette)
+	const float2 uv = float2(
+		(cardIdx == 0u) ? lerp(0.01f, 0.49f, rawUv.x) : lerp(0.51f, 0.99f, rawUv.x),
+		rawUv.y);
 
 	const float yaw = blade.posAndYaw.w + (float)cardIdx * 1.5707963f;
 	float sYaw, cYaw;
@@ -226,11 +232,10 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	const float rLenSq = dot(orthoRight, orthoRight);
 	const float3 rightAxis = (rLenSq > 1e-5f) ? (orthoRight * rsqrt(rLenSq)) : float3(1.0f, 0.0f, 0.0f);
 
-	const float bladeScale = max(blade.scale, 0.1f);
-	const float camDistXY = length(blade.posAndYaw.xy - FrameBuffer::CameraPosAdjust.xy);
-	const float distBoost = lerp(1.0f, 1.32f, saturate((camDistXY - 6000.0f) / 16000.0f));
-	const float clumpWidth = max(meshW, 34.0f) * bladeScale * BladeWidthScale * distBoost;
-	const float clumpHeight = max(meshH, 28.0f) * bladeScale * BladeHeightScale * distBoost * lerp(0.75f, 1.0f, fade);
+	// True 1:1 NIF world dimensions (never bloat small grass/flowers into giant blocks!).
+	const float bladeScale = clamp(blade.scale, 0.25f, 1.8f);
+	const float clumpWidth = clamp(meshW, 14.0f, 140.0f) * bladeScale * BladeWidthScale;
+	const float clumpHeight = clamp(meshH, 10.0f, 110.0f) * bladeScale * BladeHeightScale * lerp(0.75f, 1.0f, fade);
 
 	// Slight root sink (-3u) prevents floating grass on convex CDLOD terrain ridges.
 	const float3 basePos = blade.posAndYaw.xyz - upAxis * 3.0f;
@@ -349,10 +354,17 @@ PS_OUTPUT main(VS_OUTPUT input)
 
 	const float heightT = saturate(input.CardMeta.y);
 	const bool inAtlas = input.CardMeta.w > 0.5f;
+	const float viewDist = length(input.WorldPosition.xyz);
+	const float distT = saturate((viewDist - 6000.0f) / 14000.0f);
 
 	float3 rawAlbedo = saturate(grassTex.rgb * input.TintAndFade.rgb);
 
-	// Blend subtly with M2 terrain macro albedo + VCLR so distant grass merges seamlessly into terrain.
+	// Softly mute high-chroma distant flower/tip pixels at far range so sub-pixel blooms average
+	// naturally into tundra/meadow turf instead of popping as neon confetti.
+	const float rawLum = dot(rawAlbedo, float3(0.2126f, 0.7152f, 0.0722f));
+	rawAlbedo = lerp(rawAlbedo, float3(rawLum, rawLum, rawLum), distT * 0.35f);
+
+	// Blend smoothly with M2 terrain macro albedo + VCLR so distant grass merges seamlessly into terrain.
 	float3 terrainColor = float3(1.0f, 1.0f, 1.0f);
 	bool hasTerrainColor = false;
 	if (inAtlas && (GrassFlags & kGrassDrawFlagHasMacroAlbedo) != 0u) {
@@ -375,23 +387,22 @@ PS_OUTPUT main(VS_OUTPUT input)
 		hasTerrainColor = true;
 	}
 	if (hasTerrainColor) {
-		// Stronger terrain color tie at blade roots (36%), preserving species color on sunlit tips (18%).
-		const float terrainBlend = lerp(0.36f, 0.18f, heightT);
-		rawAlbedo = lerp(rawAlbedo, saturate(terrainColor * 1.06f), terrainBlend);
+		// Progressive terrain harmonization: match baked species near active edge, melt cleanly into M2 turf far away.
+		const float terrainBlend = lerp(0.26f, 0.68f, distT) * lerp(1.0f, 0.60f, heightT);
+		rawAlbedo = lerp(rawAlbedo, saturate(terrainColor * 1.04f), terrainBlend);
 	}
 
-	// Ground-contact root AO darkening transitioning to sunlit blade tips.
-	const float rootAO = lerp(0.58f, 1.04f, smoothstep(0.0f, 0.85f, heightT));
+	// Ground-contact root AO darkening transitioning to natural blade tips.
+	const float rootAO = lerp(0.60f, 1.0f, smoothstep(0.0f, 0.80f, heightT));
 
 	float3 normalWS = (dot(input.NormalWS, input.NormalWS) > 1e-6f)
 		? normalize(input.NormalWS)
 		: float3(0.0f, 0.0f, 1.0f);
 	normalWS = normalize(lerp(normalWS, float3(0.0f, 0.0f, 1.0f), 0.35f));
 
-	float roughness = 0.86f;
+	float roughness = 0.88f;
 	float3 reflectance = float3(0.02f, 0.02f, 0.02f);
 	float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * rootAO;
-	const float viewDist = length(input.WorldPosition.xyz);
 
 #	if defined(SNOW_COVER)
 	// Optional Bottled-Shaders seasonal/weather snow cover tint (100% safe if SNOW_COVER is undefined).
