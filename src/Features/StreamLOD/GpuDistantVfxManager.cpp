@@ -293,7 +293,8 @@ bool GpuDistantVfxManager::BeginWorldspace(
 	std::shared_ptr<const VirtualFileSystem> vfs,
 	const WorldIndex& worldIndex,
 	WorldspaceId worldspaceId,
-	std::shared_ptr<const RuleCatalog> ruleCatalog)
+	std::shared_ptr<const RuleCatalog> ruleCatalog,
+	const WorldspaceSection* worldspaceOverride)
 {
 	StopWorker();
 	residentSubmeshes_.clear();
@@ -318,7 +319,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 		}
 	}
 
-	const WorldspaceSection* ws = worldIndex.FindWorldspace(worldspaceId);
+	const WorldspaceSection* ws = worldspaceOverride ? worldspaceOverride : worldIndex.FindWorldspace(worldspaceId);
 	if (!ws || ws->vfxPlacements.empty()) {
 		return false;
 	}

@@ -385,10 +385,19 @@ void main(VS_OUTPUT input)
 #			include "IBL/IBL.hlsli"
 #		endif
 
+#		if !defined(SampColorSampler)
+#			define SampColorSampler LinearSampler
+#		endif
+
+#		if defined(SNOW_COVER)
+#			define BASIC_SNOW_COVER
+#			include "SnowCover/SnowCover.hlsli"
+#			define STREAMLOD_USE_SNOW_COVER 1
+#		endif
+
 #		include "StreamLOD/HostBridge.hlsli"
 
 #		if defined(EXP_HEIGHT_FOG)
-#			define SampColorSampler LinearSampler
 #			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
 #		endif
 
@@ -492,7 +501,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		ao = lerp(0.60f, 1.0f, saturate(rmaos.b));
 	}
 
-	// Directional snow shading for snowy Skyrim mountains, cliffs, rocks, and northern architecture.
+	// Directional snow mask for snowy Skyrim mountains, cliffs, rocks, and northern architecture.
 	// Strictly requires genuinely upward-facing normals (matching MATO falloffBias ~ 0.6-0.7) so
 	// vertical walls (normalWS.z <= 0.35) NEVER receive white snow even when STAT DNAM maxAngle is 80-120 deg!
 	float snowMask = 0.0f;
@@ -506,9 +515,6 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 			smoothstep(snowCosThreshold - 0.10f, min(0.99f, snowCosThreshold + 0.15f), slopeFactor) *
 			smoothstep(0.35f, 0.55f, upward) *
 			SnowTintAndStr.w;
-		roughness = lerp(roughness, 0.68f, snowMask);
-		metallic = lerp(metallic, 0.0f, snowMask);
-		normalWS = normalize(lerp(normalWS, float3(0.0f, 0.0f, 1.0f), snowMask * 0.20f));
 	}
 
 	float3 objWorkingAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo);
@@ -517,20 +523,53 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		SharedData::lodBlendingSettings.LODObjectBrightness;
 #		endif
 	float3 workingAlbedo = objWorkingAlbedo;
-	if (snowMask > 0.001f) {
-		float3 snowWorkingAlbedo = StreamLODHost::AlbedoToWorking(SnowTintAndStr.rgb);
-#		if defined(LOD_BLENDING)
-		snowWorkingAlbedo = pow(abs(snowWorkingAlbedo), SharedData::lodBlendingSettings.LODObjectSnowGamma) *
-			SharedData::lodBlendingSettings.LODObjectSnowBrightness;
-#		endif
-		workingAlbedo = lerp(workingAlbedo, snowWorkingAlbedo, snowMask);
+
+	const bool isFoliage = ((MaterialFlags & kMatFlagFoliage) != 0u) || alphaTest;
+	const bool debugCellMode = (FogFarColorAndDebug.w > 0.5f);
+	const float viewDist = length(input.WorldPosition.xyz);
+	const float3 absWorldPos = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
+
+	// M6 host parity: upgraded BDS / Simplicity of Snow projected snow + live SnowCover accumulation.
+	if (!debugCellMode) {
+		if (isFoliage && !hasDirSnow) {
+			StreamLODHost::ApplyDistantTreeSnowCover(
+				input.WorldPosition.xyz,
+				normalWS,
+				viewDist,
+				workingAlbedo,
+				roughness);
+		} else {
+			const float appliedSnow = StreamLODHost::ApplyDistantStaticSnowCover(
+				input.WorldPosition.xyz,
+				absWorldPos,
+				normalWS,
+				viewDist,
+				hasDirSnow,
+				snowMask,
+				workingAlbedo,
+				normalWS,
+				roughness,
+				SnowTintAndStr.rgb);
+			metallic = lerp(metallic, 0.0f, appliedSnow);
+		}
 	}
+
 	workingAlbedo *= ao;
-	const float3 baseAlbedo = workingAlbedo * (1.0f - metallic * 0.75f);
-	const float3 f0 = lerp(ColorScale.www, workingAlbedo, metallic);
+	float3 baseAlbedo = workingAlbedo * (1.0f - metallic * 0.75f);
+	float3 f0 = lerp(ColorScale.www, workingAlbedo, metallic);
+
+	// M6 host parity: open-sky weather rain wetness on roofs, cliffs, roads, bridges, and ruins.
+	if (!debugCellMode && !isFoliage) {
+		StreamLODHost::ApplyDistantWetness(
+			input.WorldPosition.xyz,
+			normalWS,
+			viewDist,
+			baseAlbedo,
+			roughness,
+			f0);
+	}
 
 	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
-	const bool isFoliage = ((MaterialFlags & kMatFlagFoliage) != 0u) || alphaTest;
 	const float ndotl = isFoliage
 		? saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f)
 		: saturate(dot(normalWS, sunDir));

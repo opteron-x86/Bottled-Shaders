@@ -42,6 +42,7 @@ inline constexpr FourCC kTagLAND = MakeFourCC("LAND");
 inline constexpr FourCC kTagLTEX = MakeFourCC("LTEX");
 inline constexpr FourCC kTagTXST = MakeFourCC("TXST");
 inline constexpr FourCC kTagMATO = MakeFourCC("MATO");
+inline constexpr FourCC kTagGRAS = MakeFourCC("GRAS");
 
 // Subrecord types
 inline constexpr FourCC kTagMAST = MakeFourCC("MAST");
@@ -53,12 +54,14 @@ inline constexpr FourCC kTagNAME = MakeFourCC("NAME");
 inline constexpr FourCC kTagDATA = MakeFourCC("DATA");
 inline constexpr FourCC kTagDNAM = MakeFourCC("DNAM");
 inline constexpr FourCC kTagFNAM = MakeFourCC("FNAM");
+inline constexpr FourCC kTagGNAM = MakeFourCC("GNAM");
 inline constexpr FourCC kTagHNAM = MakeFourCC("HNAM");
 inline constexpr FourCC kTagSNAM = MakeFourCC("SNAM");
 inline constexpr FourCC kTagTNAM = MakeFourCC("TNAM");
 inline constexpr FourCC kTagMNAM = MakeFourCC("MNAM");
 inline constexpr FourCC kTagWNAM = MakeFourCC("WNAM");
 inline constexpr FourCC kTagPNAM = MakeFourCC("PNAM");
+inline constexpr FourCC kTagONAM = MakeFourCC("ONAM");
 inline constexpr FourCC kTagXSCL = MakeFourCC("XSCL");
 inline constexpr FourCC kTagXESP = MakeFourCC("XESP");
 inline constexpr FourCC kTagXCLC = MakeFourCC("XCLC");
@@ -103,6 +106,7 @@ struct PluginScanOptions
     bool scanLights = true;           // M5A: Exterior LIGH forms & placements (distant light glow sprites)
     bool scanVfx = true;              // M5B: Exterior distant VFX (waterfalls, rapids, fire, smoke plumes)
     bool scanLandscape = true;        // M2: TXST / LTEX / WRLD DNAM / CELL XCLW / LAND
+    bool scanGrass = true;            // M7: GRAS forms & LTEX::GNAM links
     float staticMinSpan = 128.0f;     // Minimum bounding span for non-HasDistantLOD static models
     float doorMinSpan = 140.0f;       // Minimum bounding span for exterior DOOR models
     float lightMinRadius = 160.0f;    // Minimum LIGH radius for distant light glow sprites
@@ -128,6 +132,7 @@ struct PluginScanStats
     std::uint64_t vfxPlacementsResolved = 0u;
     std::uint64_t lightFormsFound = 0u;
     std::uint64_t lightPlacementsResolved = 0u;
+    std::uint64_t grassFormsFound = 0u;
     double elapsedMilliseconds = 0.0;
 };
 

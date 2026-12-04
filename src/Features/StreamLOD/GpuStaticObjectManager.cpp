@@ -1687,7 +1687,10 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	const StaticObjectConfig& config,
 	const BosWorldspaceEvaluator* bosEval,
 	BosApplyStats* outBosStats,
-	std::shared_ptr<const RuleCatalog> ruleCatalog)
+	std::shared_ptr<const RuleCatalog> ruleCatalog,
+	const WorldspaceSection* worldspaceOverride,
+	const SeasonSwapCatalog* seasonCatalog,
+	Season activeSeason)
 {
 	StopWorkers();
 	instanceCount_ = 0u;
@@ -1715,10 +1718,29 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	evictedModels_.store(0u, std::memory_order_relaxed);
 	lastSubmittedDraws_.store(0u, std::memory_order_relaxed);
 
-	const WorldspaceSection* ws = worldIndex.FindWorldspace(worldspaceId);
+	const WorldspaceSection* ws = worldspaceOverride ? worldspaceOverride : worldIndex.FindWorldspace(worldspaceId);
 	if (!ws || ws->staticPlacements.empty()) {
 		logger::info("[StreamLOD] Worldspace 0x{:08X} has no indexed M3 static objects", worldspaceId);
 		return false;
+	}
+
+	// Optional M6 Seasons of Skyrim static form/EDID swap lookup table.
+	const bool applySeasons = seasonCatalog && activeSeason != Season::Default && seasonCatalog->RuleCount() > 0u;
+	std::unordered_map<FormId, std::uint32_t> modelByFormId;
+	std::unordered_map<std::string, std::uint32_t> modelByEdid;
+	if (applySeasons) {
+		modelByFormId.reserve(worldIndex.models.size());
+		modelByEdid.reserve(worldIndex.models.size());
+		for (std::uint32_t mi = 0u; mi < static_cast<std::uint32_t>(worldIndex.models.size()); ++mi) {
+			const auto& bm = worldIndex.models[mi];
+			modelByFormId.emplace(bm.baseFormId, mi);
+			if (!bm.editorId.empty()) {
+				std::string lo = bm.editorId;
+				std::transform(lo.begin(), lo.end(), lo.begin(),
+					[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+				modelByEdid.emplace(std::move(lo), mi);
+			}
+		}
 	}
 
 	std::vector<GpuStaticInstanceData> instances;
@@ -1734,6 +1756,26 @@ bool GpuStaticObjectManager::BeginWorldspace(
 			const FormId origBaseId = worldIndex.models[pl.modelIndex].baseFormId;
 			if (bosEval->Apply(pl, origBaseId, outBosStats) == BosPlacementOutcome::Removed) {
 				continue;
+			}
+		}
+		if (applySeasons && pl.modelIndex < worldIndex.models.size()) {
+			const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
+			if (const auto sw = seasonCatalog->ResolveFormSwap(activeSeason, bm.baseFormId, bm.editorId, ws->editorId)) {
+				if (sw->remove) {
+					continue;
+				}
+				if (sw->targetFormId != kInvalidFormId) {
+					if (auto it = modelByFormId.find(sw->targetFormId); it != modelByFormId.end()) {
+						pl.modelIndex = it->second;
+					}
+				} else if (!sw->targetEditorId.empty()) {
+					std::string lo = sw->targetEditorId;
+					std::transform(lo.begin(), lo.end(), lo.begin(),
+						[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+					if (auto it = modelByEdid.find(lo); it != modelByEdid.end()) {
+						pl.modelIndex = it->second;
+					}
+				}
 			}
 		}
 		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) {

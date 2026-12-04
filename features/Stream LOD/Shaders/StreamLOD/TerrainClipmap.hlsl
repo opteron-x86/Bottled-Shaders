@@ -424,10 +424,19 @@ void main(VS_OUTPUT input)
 #			include "IBL/IBL.hlsli"
 #		endif
 
+#		if !defined(SampColorSampler)
+#			define SampColorSampler LinearSampler
+#		endif
+
+#		if defined(SNOW_COVER)
+#			define BASIC_SNOW_COVER
+#			include "SnowCover/SnowCover.hlsli"
+#			define STREAMLOD_USE_SNOW_COVER 1
+#		endif
+
 #		include "StreamLOD/HostBridge.hlsli"
 
 #		if defined(EXP_HEIGHT_FOG)
-#			define SampColorSampler LinearSampler
 #			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
 #		endif
 
@@ -519,6 +528,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	float3 ambientLight = float3(0.0f, 0.0f, 0.0f);
 	float3 litColor = float3(0.0f, 0.0f, 0.0f);
 	float3 reflectance = float3(0.0f, 0.0f, 0.0f);
+	float3 directSpecular = float3(0.0f, 0.0f, 0.0f);
 
 	if (isWaterPass) {
 		// Distant Nordic ocean / lake plane shading with animated ripples, depth absorption,
@@ -820,12 +830,51 @@ PS_OUTPUT main(VS_OUTPUT input)
 		baseAlbedo = pow(abs(baseAlbedo), SharedData::lodBlendingSettings.LODTerrainGamma) *
 			SharedData::lodBlendingSettings.LODTerrainBrightness;
 #		endif
+
+		// M6 host parity: live seasonal/blizzard SnowCover + open-sky weather rain wetness.
+		if (!debugCellMode && landValid >= 0.1f) {
+			const float3 absTerrainPos = float3(input.AbsWorldXY.x, input.AbsWorldXY.y, rawZ);
+			StreamLODHost::ApplyDistantTerrainSnowCover(
+				input.WorldPosition.xyz,
+				absTerrainPos,
+				normalWS,
+				camDist,
+				baseAlbedo,
+				normalWS,
+				roughness);
+			StreamLODHost::ApplyDistantWetness(
+				input.WorldPosition.xyz,
+				normalWS,
+				camDist,
+				baseAlbedo,
+				roughness,
+				reflectance);
+		}
+
 		const float ndotl = saturate(dot(normalWS, sunDir));
 		ambientLight = StreamLODHost::EvaluateAmbientColor(normalWS, input.WorldPosition.xyz);
 		litColor = (dirLightColor * ndotl + ambientLight * ao) * baseAlbedo;
+
+		// Lightweight GGX wet-film sunlight sheen when rain wetness is active (zero ALU when dry).
+		if (reflectance.r > 0.001f && ndotl > 0.001f) {
+			const float3 viewDir = normalize(-input.WorldPosition.xyz);
+			const float3 halfVec = normalize(sunDir + viewDir);
+			const float ndoth = saturate(dot(normalWS, halfVec));
+			const float ndotv = max(dot(normalWS, viewDir), 0.001f);
+			const float vdoth = saturate(dot(viewDir, halfVec));
+			const float r2 = max(roughness * roughness, 0.04f);
+			const float a2 = r2 * r2;
+			const float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+			const float ggxD = a2 / (3.14159265f * max(dDenom * dDenom, 1e-5f));
+			const float kSpec = ((roughness + 1.0f) * (roughness + 1.0f)) * 0.125f;
+			const float ggxVis = 0.25f / ((ndotv * (1.0f - kSpec) + kSpec) * (ndotl * (1.0f - kSpec) + kSpec));
+			const float3 fresnel = reflectance + (1.0f - reflectance) * pow(saturate(1.0f - vdoth), 5.0f);
+			directSpecular = dirLightColor * (ggxD * ggxVis * ndotl) * fresnel;
+		}
 	}
 
 #		if !defined(DEFERRED)
+	litColor += directSpecular;
 	// Forward / water-reflection pass applies weather fog + Exponential Height Fog directly.
 	// Deferred passes intentionally omit fog here (matching Lighting.hlsl) because the host's
 	// post-deferred atmospheric pass applies fog once using depth (preventing double-fog!).
@@ -867,7 +916,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float3 normalVS = normalize(FrameBuffer::WorldToView(normalWS, false));
 	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
 	psout.Albedo = float4(baseAlbedo, 1.0f);
-	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	psout.Specular = float4(StreamLODHost::EncodeScene(directSpecular), 1.0f);
 	psout.Reflectance = float4(reflectance, 1.0f);
 
 	const float3 ambientContribution = ambientLight * ao * baseAlbedo;

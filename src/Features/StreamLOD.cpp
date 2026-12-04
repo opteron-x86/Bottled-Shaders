@@ -74,6 +74,20 @@ inline void to_json(nlohmann::json& j, const StreamLOD::Settings& s)
 		{ "EnableDistantVfx", s.EnableDistantVfx },
 		{ "DistantVfxMaxDistance", s.DistantVfxMaxDistance },
 		{ "DistantVfxAlpha", s.DistantVfxAlpha },
+		{ "EnableChildWorldspaceParentLOD", s.EnableChildWorldspaceParentLOD },
+		{ "EnableCoverageAwareVanillaSuppression", s.EnableCoverageAwareVanillaSuppression },
+		{ "EnableLiveTerrainShadowsFeed", s.EnableLiveTerrainShadowsFeed },
+		{ "PreferLiveTerrainShadowsOverDisk", s.PreferLiveTerrainShadowsOverDisk },
+		{ "EnableSeasonsOfSkyrim", s.EnableSeasonsOfSkyrim },
+		{ "SeasonOverride", s.SeasonOverride },
+		{ "EnableWorldMapLOD", s.EnableWorldMapLOD },
+		{ "EnableDistantGrassLOD", s.EnableDistantGrassLOD },
+		{ "PreferGrassCacheCgid", s.PreferGrassCacheCgid },
+		{ "DistantGrassMaxDistance", s.DistantGrassMaxDistance },
+		{ "DistantGrassMinDistanceOverride", s.DistantGrassMinDistanceOverride },
+		{ "DistantGrassDensity", s.DistantGrassDensity },
+		{ "DistantGrassHeightScale", s.DistantGrassHeightScale },
+		{ "DistantGrassWindStrength", s.DistantGrassWindStrength },
 		{ "EnableTestScene", s.EnableTestScene },
 		{ "TestInstanceCount", s.TestInstanceCount },
 		{ "AnchorTestSceneToWhiterun", s.AnchorTestSceneToWhiterun },
@@ -156,6 +170,20 @@ inline void from_json(const nlohmann::json& j, StreamLOD::Settings& s)
 	read("EnableDistantVfx", s.EnableDistantVfx, def.EnableDistantVfx);
 	read("DistantVfxMaxDistance", s.DistantVfxMaxDistance, def.DistantVfxMaxDistance);
 	read("DistantVfxAlpha", s.DistantVfxAlpha, def.DistantVfxAlpha);
+	read("EnableChildWorldspaceParentLOD", s.EnableChildWorldspaceParentLOD, def.EnableChildWorldspaceParentLOD);
+	read("EnableCoverageAwareVanillaSuppression", s.EnableCoverageAwareVanillaSuppression, def.EnableCoverageAwareVanillaSuppression);
+	read("EnableLiveTerrainShadowsFeed", s.EnableLiveTerrainShadowsFeed, def.EnableLiveTerrainShadowsFeed);
+	read("PreferLiveTerrainShadowsOverDisk", s.PreferLiveTerrainShadowsOverDisk, def.PreferLiveTerrainShadowsOverDisk);
+	read("EnableSeasonsOfSkyrim", s.EnableSeasonsOfSkyrim, def.EnableSeasonsOfSkyrim);
+	read("SeasonOverride", s.SeasonOverride, def.SeasonOverride);
+	read("EnableWorldMapLOD", s.EnableWorldMapLOD, def.EnableWorldMapLOD);
+	read("EnableDistantGrassLOD", s.EnableDistantGrassLOD, def.EnableDistantGrassLOD);
+	read("PreferGrassCacheCgid", s.PreferGrassCacheCgid, def.PreferGrassCacheCgid);
+	read("DistantGrassMaxDistance", s.DistantGrassMaxDistance, def.DistantGrassMaxDistance);
+	read("DistantGrassMinDistanceOverride", s.DistantGrassMinDistanceOverride, def.DistantGrassMinDistanceOverride);
+	read("DistantGrassDensity", s.DistantGrassDensity, def.DistantGrassDensity);
+	read("DistantGrassHeightScale", s.DistantGrassHeightScale, def.DistantGrassHeightScale);
+	read("DistantGrassWindStrength", s.DistantGrassWindStrength, def.DistantGrassWindStrength);
 	read("EnableTestScene", s.EnableTestScene, def.EnableTestScene);
 	read("TestInstanceCount", s.TestInstanceCount, def.TestInstanceCount);
 	read("AnchorTestSceneToWhiterun", s.AnchorTestSceneToWhiterun, def.AnchorTestSceneToWhiterun);
@@ -235,6 +263,16 @@ void ClampStreamLODSettings(StreamLOD::Settings& s)
 	s.DistantLightsSize = std::clamp(s.DistantLightsSize, 0.25f, 3.0f);
 	s.DistantVfxMaxDistance = std::clamp(s.DistantVfxMaxDistance, 8192.0f, 524288.0f);
 	s.DistantVfxAlpha = std::clamp(s.DistantVfxAlpha, 0.0f, 2.0f);
+	s.SeasonOverride = std::min(s.SeasonOverride, 4u);
+	s.DistantGrassMaxDistance = std::clamp(s.DistantGrassMaxDistance, 8192.0f, 64000.0f);
+	if (s.DistantGrassMinDistanceOverride > 0.0f) {
+		s.DistantGrassMinDistanceOverride = std::clamp(s.DistantGrassMinDistanceOverride, 2048.0f, 24000.0f);
+	} else {
+		s.DistantGrassMinDistanceOverride = 0.0f;
+	}
+	s.DistantGrassDensity = std::clamp(s.DistantGrassDensity, 0.25f, 2.0f);
+	s.DistantGrassHeightScale = std::clamp(s.DistantGrassHeightScale, 0.5f, 2.0f);
+	s.DistantGrassWindStrength = std::clamp(s.DistantGrassWindStrength, 0.0f, 2.0f);
 	s.MaxRenderDistance = std::clamp(s.MaxRenderDistance, 8192.0f, 524288.0f);
 }
 
@@ -422,8 +460,6 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 		globals::shaderCache &&
 		globals::shaderCache->IsEnabled() &&
 		globals::state &&
-		!globals::state->isMapMenuOpen &&
-		!Util::IsInterior() &&
 		a_pass &&
 		a_pass->shader &&
 		self.activeWorldspaceId_ != streamlod::kInvalidFormId) {
@@ -433,9 +469,6 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 		constexpr uint32_t kUtilityTechniqueBase = 0x2Bu;
 		constexpr uint32_t kUtilityFlagLodLandscape = 1u << 8;
 		constexpr uint32_t kUtilityFlagLodObject = 1u << 27;
-		// CRITICAL: In BSUtilityShader, bit 8 (`LodLandscape`) is overloaded to mean `FOCUS_SHADOW`
-		// whenever `RenderShadowmask` or `RenderShadowmaskSpot` is set (see ShaderCache.cpp).
-		// Never suppress shadowmap or shadowmask utility passes or kSHADOW_MASK freezes ("burn-in").
 		constexpr uint32_t kUtilityFlagShadowAny =
 			(1u << 14) | // RenderShadowmap
 			(1u << 15) | // RenderShadowmapClamped
@@ -448,59 +481,111 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 		const uint32_t utilFlags = isUtilityPass ? (a_technique - kUtilityTechniqueBase) : 0u;
 		const bool isUtilityShadowPass = isUtilityPass && ((utilFlags & kUtilityFlagShadowAny) != 0u);
 
-		// 1. Milestone 1a/1b — Native `.btt` distant tree billboard suppression
-		if (shaderType == RE::BSShader::Type::DistantTree &&
-			(self.settings.EnableTreeImpostors || self.settings.EnableTree3DMeshes) &&
-			self.settings.SuppressVanillaTreeLOD &&
-			self.treeCullPipeline_.GetInstanceCount() > 0u &&
-			(self.impostorBaker_.GetResidentSliceCount() > 0u || self.tree3DManager_.GetResidentModelCount() > 0u)) {
+		// M6 Coverage-aware suppression check: on partial-LAND modded worldspaces (e.g., Beyond Skyrim: Bruma
+		// BSHeartland.esm where Y < 34 has no LAND records and only shipped .btr/.bto borderlands), preserve
+		// vanilla .btr/.bto/.btt chunks whose footprint lies outside StreamLOD's LAND coverage (< 45%).
+		const auto isChunkCoveredByStreamLod = [&](float threshold) noexcept -> bool {
+			if (!self.settings.EnableCoverageAwareVanillaSuppression || !self.terrainManager_.IsAtlasReady()) {
+				return true;
+			}
+			const auto* geom = a_pass->geometry;
+			if (!geom) {
+				return true;
+			}
+			const auto& wb = geom->worldBound;
+			if (!std::isfinite(wb.center.x) || !std::isfinite(wb.center.y) || wb.radius <= 1.0f) {
+				return true;
+			}
+			const float halfSpan = std::max(wb.radius * 0.70710678f, 2048.0f);
+			const float cov = self.terrainManager_.GetLandCoverageFraction(
+				wb.center.x - halfSpan,
+				wb.center.y - halfSpan,
+				wb.center.x + halfSpan,
+				wb.center.y + halfSpan);
+			return cov >= threshold;
+		};
+
+		// M6 3D World Map: suppress vanilla map terrain .btr inside StreamLOD's LAND coverage when Map LOD is active.
+		if (globals::state->isMapMenuOpen) {
+			if (!isUtilityShadowPass &&
+				self.settings.EnableWorldMapLOD &&
+				self.settings.EnableTerrainLOD &&
+				self.terrainManager_.IsAtlasReady() &&
+				streamlod::host::IsWorldMapPerspectiveActive(RE::Main::WorldRootCamera())) {
+				const bool isTerrainLodProp = a_pass->shaderProperty &&
+					a_pass->shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kLODLandscape);
+				bool isMapTerrainLighting = false;
+				if (shaderType == RE::BSShader::Type::Lighting && a_technique >= kLightingTechniqueBase) {
+					const uint32_t rawTech = a_technique - kLightingTechniqueBase;
+					const uint32_t lightingTech = (rawTech >> 24) & 0x3Fu;
+					isMapTerrainLighting =
+						lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLand) ||
+						lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLandNoise);
+				}
+				if ((isTerrainLodProp || isMapTerrainLighting) && isChunkCoveredByStreamLod(0.45f)) {
+					return;
+				}
+			}
+			func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 			return;
 		}
 
-		// 2. Milestone 2 — Native `.btr` distant terrain LOD suppression (preserves World Map, BSWaterShader water, & FOCUS_SHADOW shadowmask)
-		if (!isUtilityShadowPass &&
-			self.settings.EnableTerrainLOD &&
-			self.settings.SuppressVanillaTerrainLOD &&
-			self.terrainManager_.IsAtlasReady()) {
-			const bool isTerrainLodProp = a_pass->shaderProperty &&
-				a_pass->shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kLODLandscape);
-			bool isTerrainLodLighting = false;
-			if (shaderType == RE::BSShader::Type::Lighting && a_technique >= kLightingTechniqueBase) {
-				const uint32_t rawTech = a_technique - kLightingTechniqueBase;
-				const bool isWorldMap = (rawTech & kLightingFlagWorldMap) != 0u;
-				const uint32_t lightingTech = (rawTech >> 24) & 0x3Fu;
-				isTerrainLodLighting = !isWorldMap &&
-					(lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLand) ||
-					 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLandNoise));
-			}
-			const bool isTerrainLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodLandscape) != 0u);
-			if (isTerrainLodProp || isTerrainLodLighting || isTerrainLodUtil) {
+		if (!Util::IsInterior()) {
+			// 1. Milestone 1a/1b — Native `.btt` distant tree billboard suppression (coverage-aware)
+			if (shaderType == RE::BSShader::Type::DistantTree &&
+				(self.settings.EnableTreeImpostors || self.settings.EnableTree3DMeshes) &&
+				self.settings.SuppressVanillaTreeLOD &&
+				self.treeCullPipeline_.GetInstanceCount() > 0u &&
+				(self.impostorBaker_.GetResidentSliceCount() > 0u || self.tree3DManager_.GetResidentModelCount() > 0u) &&
+				isChunkCoveredByStreamLod(0.35f)) {
 				return;
 			}
-		}
 
-		// 3. Milestone 3 — Native `.bto` static object LOD suppression (preserves Skylighting occlusion, shadows, & World Map)
-		if (!isUtilityShadowPass &&
-			self.settings.EnableStaticObjectLOD &&
-			self.settings.SuppressVanillaObjectLOD &&
-			self.staticLodSuppressionReady_ &&
-			!streamlod::host::IsInSkylightingOcclusionPass()) {
-			const bool isObjLodProp = a_pass->shaderProperty &&
-				a_pass->shaderProperty->flags.any(
-					RE::BSShaderProperty::EShaderPropertyFlag::kLODObjects,
-					RE::BSShaderProperty::EShaderPropertyFlag::kHDLODObjects);
-			bool isObjLodLighting = false;
-			if (shaderType == RE::BSShader::Type::Lighting && a_technique >= kLightingTechniqueBase) {
-				const uint32_t rawTech = a_technique - kLightingTechniqueBase;
-				const bool isWorldMap = (rawTech & kLightingFlagWorldMap) != 0u;
-				const uint32_t lightingTech = (rawTech >> 24) & 0x3Fu;
-				isObjLodLighting = !isWorldMap &&
-					(lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODObjects) ||
-					 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODObjectHD));
+			// 2. Milestone 2 — Native `.btr` distant terrain LOD suppression (coverage-aware; preserves borderlands, World Map, water & shadowmask)
+			if (!isUtilityShadowPass &&
+				self.settings.EnableTerrainLOD &&
+				self.settings.SuppressVanillaTerrainLOD &&
+				self.terrainManager_.IsAtlasReady()) {
+				const bool isTerrainLodProp = a_pass->shaderProperty &&
+					a_pass->shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kLODLandscape);
+				bool isTerrainLodLighting = false;
+				if (shaderType == RE::BSShader::Type::Lighting && a_technique >= kLightingTechniqueBase) {
+					const uint32_t rawTech = a_technique - kLightingTechniqueBase;
+					const bool isWorldMap = (rawTech & kLightingFlagWorldMap) != 0u;
+					const uint32_t lightingTech = (rawTech >> 24) & 0x3Fu;
+					isTerrainLodLighting = !isWorldMap &&
+						(lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLand) ||
+						 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODLandNoise));
+				}
+				const bool isTerrainLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodLandscape) != 0u);
+				if ((isTerrainLodProp || isTerrainLodLighting || isTerrainLodUtil) && isChunkCoveredByStreamLod(0.45f)) {
+					return;
+				}
 			}
-			const bool isObjLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodObject) != 0u);
-			if (isObjLodProp || isObjLodLighting || isObjLodUtil) {
-				return;
+
+			// 3. Milestone 3 — Native `.bto` static object LOD suppression (coverage-aware; preserves Imperial City / borderland .bto, Skylighting & shadows)
+			if (!isUtilityShadowPass &&
+				self.settings.EnableStaticObjectLOD &&
+				self.settings.SuppressVanillaObjectLOD &&
+				self.staticLodSuppressionReady_ &&
+				!streamlod::host::IsInSkylightingOcclusionPass()) {
+				const bool isObjLodProp = a_pass->shaderProperty &&
+					a_pass->shaderProperty->flags.any(
+						RE::BSShaderProperty::EShaderPropertyFlag::kLODObjects,
+						RE::BSShaderProperty::EShaderPropertyFlag::kHDLODObjects);
+				bool isObjLodLighting = false;
+				if (shaderType == RE::BSShader::Type::Lighting && a_technique >= kLightingTechniqueBase) {
+					const uint32_t rawTech = a_technique - kLightingTechniqueBase;
+					const bool isWorldMap = (rawTech & kLightingFlagWorldMap) != 0u;
+					const uint32_t lightingTech = (rawTech >> 24) & 0x3Fu;
+					isObjLodLighting = !isWorldMap &&
+						(lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODObjects) ||
+						 lightingTech == static_cast<uint32_t>(SIE::ShaderCache::LightingShaderTechniques::LODObjectHD));
+				}
+				const bool isObjLodUtil = isUtilityPass && ((utilFlags & kUtilityFlagLodObject) != 0u);
+				if ((isObjLodProp || isObjLodLighting || isObjLodUtil) && isChunkCoveredByStreamLod(0.45f)) {
+					return;
+				}
 			}
 		}
 	}
@@ -910,6 +995,52 @@ void StreamLOD::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("distant_vfx_alpha"), "Distant VFX Opacity Scale"), &settings.DistantVfxAlpha, 0.0f, 1.5f, "%.2f");
 	ImGui::EndDisabled();
 
+	ImGui::SeparatorText(T(TKEY("m6_ecosystem"), "Milestone 6 — Cities, Borderlands, Ecosystem & World Map"));
+	if (ImGui::Checkbox(T(TKEY("child_parent_lod"), "Composite Parent Worldspace LOD Inside Walled Cities"), &settings.EnableChildWorldspaceParentLOD)) {
+		worldspaceDirty_ = true;
+	}
+	ImGui::Checkbox(T(TKEY("coverage_aware_suppression"), "Preserve Borderland .btr/.bto Outside LAND (e.g. Beyond Skyrim: Bruma)"), &settings.EnableCoverageAwareVanillaSuppression);
+	if (ImGui::Checkbox(T(TKEY("live_terrain_shadows"), "Feed M2 Heightmap to Terrain Shadows (Zero Offline Heightmaps)"), &settings.EnableLiveTerrainShadowsFeed)) {
+		terrainShadowsFedAtlasGen_ = 0u;
+		if (!settings.EnableLiveTerrainShadowsFeed) {
+			streamlod::host::ClearTerrainShadowsLiveHeightmap();
+			terrainShadowsLiveActive_ = false;
+		}
+	}
+	if (settings.EnableLiveTerrainShadowsFeed) {
+		if (ImGui::Checkbox(T(TKEY("prefer_live_ts"), "Prefer Live StreamLOD Heightmap Over Disk .dds"), &settings.PreferLiveTerrainShadowsOverDisk)) {
+			terrainShadowsFedAtlasGen_ = 0u;
+		}
+	}
+	if (ImGui::Checkbox(T(TKEY("enable_seasons"), "Enable Seasons of Skyrim Runtime Swaps"), &settings.EnableSeasonsOfSkyrim)) {
+		worldspaceDirty_ = true;
+	}
+	if (settings.EnableSeasonsOfSkyrim) {
+		const char* seasonItems[] = { "Auto (Skyrim Calendar)", "Spring", "Summer", "Autumn", "Winter" };
+		int seasonIdx = static_cast<int>(std::min(settings.SeasonOverride, 4u));
+		if (ImGui::Combo(T(TKEY("season_override"), "Season Selection"), &seasonIdx, seasonItems, 5)) {
+			settings.SeasonOverride = static_cast<uint32_t>(seasonIdx);
+			worldspaceDirty_ = true;
+		}
+	}
+	ImGui::Checkbox(T(TKEY("world_map_lod"), "Render M2 Terrain in 3D World Map"), &settings.EnableWorldMapLOD);
+
+	ImGui::SeparatorText(T(TKEY("m7_grass"), "Milestone 7 — Hybrid Distant Grass LOD"));
+	if (ImGui::Checkbox(T(TKEY("enable_distant_grass"), "Enable Distant Grass LOD (GPU Procedural + .cgid)"), &settings.EnableDistantGrassLOD)) {
+		if (settings.EnableDistantGrassLOD) {
+			grassInitializedAtlasGen_ = 0u;
+		}
+	}
+	ImGui::BeginDisabled(!settings.EnableDistantGrassLOD);
+	ImGui::Checkbox(T(TKEY("prefer_cgid"), "Use NGIO .cgid Grass Cache When Installed"), &settings.PreferGrassCacheCgid);
+	ImGui::SliderFloat(T(TKEY("grass_max_dist"), "Distant Grass Max Distance"), &settings.DistantGrassMaxDistance, 8192.0f, 56000.0f, "%.0f units");
+	ImGui::SliderFloat(T(TKEY("grass_min_dist"), "Distant Grass Start Distance (0 = Auto)"), &settings.DistantGrassMinDistanceOverride, 0.0f, 20000.0f,
+		settings.DistantGrassMinDistanceOverride <= 0.0f ? "Auto (Active Grass Edge)" : "%.0f units");
+	ImGui::SliderFloat(T(TKEY("grass_density"), "Distant Grass Density"), &settings.DistantGrassDensity, 0.25f, 2.0f, "%.2fx");
+	ImGui::SliderFloat(T(TKEY("grass_height"), "Distant Grass Height Scale"), &settings.DistantGrassHeightScale, 0.5f, 2.0f, "%.2fx");
+	ImGui::SliderFloat(T(TKEY("grass_wind"), "Distant Grass Wind Strength"), &settings.DistantGrassWindStrength, 0.0f, 2.0f, "%.2fx");
+	ImGui::EndDisabled();
+
 	ImGui::SeparatorText(T(TKEY("culling"), "GPU Culling & Passes"));
 	ImGui::Checkbox(T(TKEY("frustum_cull"), "Frustum Culling"), &settings.EnableFrustumCulling);
 	ImGui::Checkbox(T(TKEY("active_cell_cull"), "Active 5x5 Cell Handoff Culling"), &settings.EnableActiveCellCulling);
@@ -930,6 +1061,7 @@ void StreamLOD::DrawSettings()
 		float tree3DGpuMs = 0.0f;
 		float impostorGpuMs = 0.0f;
 		float dynamicGpuMs = 0.0f;
+		float grassGpuMs = 0.0f;
 		float totalGpuMs = 0.0f;
 		bool anyGpuSample = false;
 		if (globals::profiler) {
@@ -947,6 +1079,8 @@ void StreamLOD::DrawSettings()
 					tree3DGpuMs += r.gpuTimeMs;
 				} else if (r.name == "StreamLOD::DistantVfx" || r.name == "StreamLOD::DistantLights") {
 					dynamicGpuMs += r.gpuTimeMs;
+				} else if (r.name == "StreamLOD::DistantGrass") {
+					grassGpuMs += r.gpuTimeMs;
 				} else if (r.name == "StreamLOD::TreeCull" || r.name == "StreamLOD::TreeDepth" || r.name == "StreamLOD::TreeDraw") {
 					impostorGpuMs += r.gpuTimeMs;
 				}
@@ -1075,6 +1209,27 @@ void StreamLOD::DrawSettings()
 					vStats.residentModels,
 					vStats.totalModels,
 					vStats.totalInstances);
+			}
+
+			// Distant Grass LOD (M7)
+			{
+				const auto gStats = distantGrassManager_.GetStats();
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted("Distant Grass (M7)");
+				ImGui::TableNextColumn();
+				ImGui::Text("%u", lastGrassDraws_);
+				ImGui::TableNextColumn();
+				drawTimeCell(grassGpuMs);
+				ImGui::TableNextColumn();
+				ImGui::Text("%u blades | %u/%u sp | %s (%u cells, %u cgid) | %u bldgs",
+					gStats.lastEmittedBlades,
+					gStats.speciesResident,
+					gStats.speciesTotal,
+					gStats.usedCachedMode ? "Hybrid .cgid" : "GPU Procedural",
+					gStats.cachedCellsResident,
+					gStats.cachedBladesResident,
+					gStats.buildingFootprintsRasterized);
 			}
 
 			// Total
@@ -1251,6 +1406,9 @@ bool StreamLOD::IsProfilerPassActive(std::string_view passName) const noexcept
 	if (passName == "StreamLOD::DistantVfx") {
 		return settings.EnableDistantVfx;
 	}
+	if (passName == "StreamLOD::DistantGrass") {
+		return settings.EnableDistantGrassLOD;
+	}
 	return true;
 }
 
@@ -1297,6 +1455,7 @@ void StreamLOD::SetupResources()
 	staticObjectManager_.SetupResources(BuildStaticObjectConfig());
 	distantLightManager_.SetupResources();
 	distantVfxManager_.SetupResources();
+	distantGrassManager_.SetupResources();
 	localHiZ_.SetupResources();
 
 	const bool meshOk = CreateQuadAndTestMeshResources(device);
@@ -1338,6 +1497,7 @@ void StreamLOD::Reset()
 		lastImpostorDraws_ = 0u;
 		lastVfxDraws_ = 0u;
 		lastLightDraws_ = 0u;
+		lastGrassDraws_ = 0u;
 	}
 
 	TickAutotest();
@@ -1353,6 +1513,7 @@ void StreamLOD::ClearShaderCache()
 	staticObjectManager_.ClearShaderCache();
 	distantLightManager_.ClearShaderCache();
 	distantVfxManager_.ClearShaderCache();
+	distantGrassManager_.ClearShaderCache();
 	localHiZ_.ClearShaderCache();
 
 	auto releasePtr = [](auto*& p) {
@@ -1453,6 +1614,7 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 				opts.scanLights = true;
 				opts.scanVfx = true;
 				opts.scanLandscape = true;
+				opts.scanGrass = true;
 				opts.rules = ruleCatalog.get();
 				auto scan = scanner.ScanLoadOrder(dataDir, liveSlots, opts);
 				if (scan.ok) {
@@ -1474,12 +1636,15 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 				streamlod::TruePbrCatalog::LoadFromVfs(*vfs));
 			auto bosCatalog = std::make_shared<streamlod::BosSwapCatalog>(
 				streamlod::BosSwapCatalog::LoadFromVfs(*vfs, liveSlots));
+			auto seasonCatalog = std::make_shared<streamlod::SeasonSwapCatalog>(
+				streamlod::SeasonSwapCatalog::LoadFromVfs(*vfs, liveSlots));
 
 			const auto t1 = std::chrono::steady_clock::now();
 			bundle->vfs = std::move(vfs);
 			bundle->pbrCatalog = std::move(pbrCatalog);
 			bundle->bosCatalog = std::move(bosCatalog);
 			bundle->ruleCatalog = std::move(ruleCatalog);
+			bundle->seasonCatalog = std::move(seasonCatalog);
 			bundle->loadedFromCache = loadedFromCache;
 			bundle->pluginsScanned = static_cast<uint32_t>(liveSlots.size());
 			bundle->bsasMounted = bsasMounted;
@@ -1488,19 +1653,22 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 			bundle->bosRulesLoaded = static_cast<uint32_t>(bundle->bosCatalog->RuleCount());
 			bundle->customRuleFiles = ruleStats.filesLoaded;
 			bundle->customRulesLoaded = ruleStats.rulesLoaded;
+			bundle->seasonRuleFiles = static_cast<uint32_t>(bundle->seasonCatalog->FilesParsed());
+			bundle->seasonRulesLoaded = static_cast<uint32_t>(bundle->seasonCatalog->RuleCount());
 			bundle->loadMilliseconds = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
 			{
 				std::scoped_lock lk(worldDataMutex_);
 				worldData_ = bundle;
-				scanStatus_ = std::format("Ready ({} worldspaces, {} models)",
+				scanStatus_ = std::format("Ready ({} worldspaces, {} models, {} GRAS)",
 					bundle->index.worldspaces.size(),
-					bundle->index.models.size());
+					bundle->index.models.size(),
+					bundle->index.grassForms.size());
 			}
 			activeWorldspaceId_ = streamlod::kInvalidFormId; // Trigger activation on next exterior frame
 
 			logger::info(
-				"[StreamLOD] World discovery complete ({}, {:.1f} ms): {} plugins, {} BSAs, {} PBR rules, {} BOS files ({} rules), {} JSON rule files ({} rules), {} worldspaces, {} models",
+				"[StreamLOD] World discovery complete ({}, {:.1f} ms): {} plugins, {} BSAs, {} PBR rules, {} BOS files ({} rules), {} JSON rules, {} Season files ({} rules), {} worldspaces, {} models, {} GRAS",
 				loadedFromCache ? "warm world_index.bin hit" : "fresh TES4 scan",
 				bundle->loadMilliseconds,
 				bundle->pluginsScanned,
@@ -1508,10 +1676,12 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 				bundle->pbrRulesLoaded,
 				bundle->bosFilesParsed,
 				bundle->bosRulesLoaded,
-				bundle->customRuleFiles,
 				bundle->customRulesLoaded,
+				bundle->seasonRuleFiles,
+				bundle->seasonRulesLoaded,
 				bundle->index.worldspaces.size(),
-				bundle->index.models.size());
+				bundle->index.models.size(),
+				bundle->index.grassForms.size());
 		} catch (const std::exception& ex) {
 			std::scoped_lock lk(worldDataMutex_);
 			scanStatus_ = std::string("Scan failed: ") + ex.what();
@@ -1522,11 +1692,236 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 	});
 }
 
+streamlod::Season StreamLOD::ComputeDesiredSeason() const noexcept
+{
+	if (!settings.EnableSeasonsOfSkyrim) {
+		return streamlod::Season::Default;
+	}
+	if (settings.SeasonOverride >= 1u && settings.SeasonOverride <= 4u) {
+		return static_cast<streamlod::Season>(settings.SeasonOverride);
+	}
+	const int month = streamlod::host::QuerySkyrimCalendarMonth();
+	if (month >= 0 && month <= 11) {
+		return streamlod::SeasonFromSkyrimMonth(static_cast<uint32_t>(month));
+	}
+	return streamlod::Season::Default;
+}
+
+void StreamLOD::SyncTerrainShadowsAndGrassAfterAtlasReady(ID3D11Device* device)
+{
+	if (!device || !terrainManager_.IsAtlasReady()) {
+		return;
+	}
+	const uint64_t gen = terrainManager_.GetAtlasUploadGeneration();
+	if (gen == 0u) {
+		return;
+	}
+
+	// 1. Milestone 6 — Live M2 Heightmap -> TerrainShadows feed (zero offline heightmaps!)
+	if (settings.EnableLiveTerrainShadowsFeed && gen != terrainShadowsFedAtlasGen_) {
+		terrainShadowsFedAtlasGen_ = gen;
+		if (ID3D11Texture2D* tsTex = terrainManager_.GetTerrainShadowsHeightmap()) {
+			const auto& meta = terrainManager_.GetAtlasMeta();
+			std::string landEdid = streamlod::host::GetLandWorldspaceEditorId();
+			if (landEdid.empty()) {
+				landEdid = !activeLandWorldspaceEdid_.empty() ? activeLandWorldspaceEdid_ : activeWorldspaceName_;
+			}
+			const float minX = meta.WorldOriginX();
+			const float minY = meta.WorldOriginY();
+			const float maxX = minX + meta.WorldExtentX();
+			const float maxY = minY + meta.WorldExtentY();
+			terrainShadowsLiveActive_ = streamlod::host::FeedTerrainShadowsLiveHeightmap(
+				landEdid,
+				tsTex,
+				minX,
+				minY,
+				maxX,
+				maxY,
+				meta.minHeight,
+				meta.maxHeight,
+				settings.PreferLiveTerrainShadowsOverDisk);
+		}
+	}
+
+	// 2. Milestone 7 — Hybrid Distant Grass LOD initialization (GPU procedural + optional NGIO .cgid)
+	if (settings.EnableDistantGrassLOD && gen != grassInitializedAtlasGen_) {
+		grassInitializedAtlasGen_ = gen;
+
+		std::shared_ptr<WorldDataBundle> bundle;
+		{
+			std::scoped_lock lk(worldDataMutex_);
+			bundle = worldData_;
+		}
+		if (!bundle || !bundle->vfs) {
+			return;
+		}
+
+		const auto& meta = terrainManager_.GetAtlasMeta();
+		streamlod::adapter::DistantGrassWorldInput gi{};
+		gi.atlasMinX = meta.WorldOriginX();
+		gi.atlasMinY = meta.WorldOriginY();
+		gi.atlasExtentX = meta.WorldExtentX();
+		gi.atlasExtentY = meta.WorldExtentY();
+		gi.buildingFootprints = activeBuildingFootprints_;
+
+		std::unordered_map<streamlod::FormId, uint16_t> grassFormToIdx;
+		std::unordered_map<std::string, uint16_t> grassPathToIdx;
+		grassFormToIdx.reserve(bundle->index.grassForms.size());
+		grassPathToIdx.reserve(bundle->index.grassForms.size());
+
+		for (const streamlod::GrassFormRecord& gf : bundle->index.grassForms) {
+			if (gf.modelPath.empty()) {
+				continue;
+			}
+			const uint16_t idx = static_cast<uint16_t>(gi.species.size());
+			streamlod::adapter::GrassSpeciesDesc desc{};
+			desc.formId = gf.formId;
+			desc.modelPath = gf.modelPath;
+			desc.density = static_cast<float>(std::max<uint8_t>(gf.density, 1u));
+			desc.minSlopeDeg = static_cast<float>(gf.minSlope);
+			desc.maxSlopeDeg = static_cast<float>(std::max<uint8_t>(gf.maxSlope, 15u));
+			desc.widthScale = 1.0f;
+			desc.heightScale = 1.0f + std::clamp(gf.heightRange * 0.25f, 0.0f, 0.5f);
+			desc.uniformScaling = (gf.flags & static_cast<uint8_t>(streamlod::GrassFlags::UniformScaling)) != 0u;
+			desc.fitToSlope = (gf.flags & static_cast<uint8_t>(streamlod::GrassFlags::FitToSlope)) != 0u;
+			desc.underwater = (gf.unitsFromWaterType == static_cast<uint32_t>(streamlod::GrassWaterRelation::BelowAtLeast)) ||
+			                  (gf.unitsFromWaterType == static_cast<uint32_t>(streamlod::GrassWaterRelation::BelowAtMost));
+			gi.species.push_back(std::move(desc));
+			grassFormToIdx.emplace(gf.formId, idx);
+			grassPathToIdx.emplace(ToLowerAsciiStr(gf.modelPath), idx);
+		}
+
+		// Map each WorldTerrainAtlas LTEX material -> up to 4 GRAS species + automatic road/exclusion mask!
+		auto isRoadOrNonGrassName = [](std::string_view s) -> bool {
+			const std::string lo = ToLowerAsciiStr(s);
+			return lo.find("road") != std::string::npos ||
+			       lo.find("cobble") != std::string::npos ||
+			       lo.find("stonefloor") != std::string::npos ||
+			       lo.find("dirtpath") != std::string::npos ||
+			       lo.find("walkway") != std::string::npos ||
+			       lo.find("pave") != std::string::npos ||
+			       lo.find("plaza") != std::string::npos ||
+			       lo.find("flagstone") != std::string::npos ||
+			       lo.find("brick") != std::string::npos ||
+			       lo.find("bridge") != std::string::npos ||
+			       lo.find("ice") != std::string::npos ||
+			       lo.find("glacier") != std::string::npos ||
+			       lo.find("riverbed") != std::string::npos ||
+			       lo.find("seabed") != std::string::npos;
+		};
+
+		gi.terrainLayers.resize(meta.materials.size());
+		for (size_t mi = 0; mi < meta.materials.size(); ++mi) {
+			const auto& mat = meta.materials[mi];
+			auto& link = gi.terrainLayers[mi];
+			link.isRoadOrExclusion = isRoadOrNonGrassName(mat.diffusePath);
+
+			if (auto itLt = bundle->index.landTextures.find(mat.landTextureFormId);
+				itLt != bundle->index.landTextures.end()) {
+				if (!link.isRoadOrExclusion && isRoadOrNonGrassName(itLt->second.editorId)) {
+					link.isRoadOrExclusion = true;
+				}
+				if (!link.isRoadOrExclusion) {
+					uint32_t slot = 0u;
+					float weightSum = 0.0f;
+					for (streamlod::FormId gfid : itLt->second.grassFormIds) {
+						if (slot >= 4u) break;
+						if (auto itSp = grassFormToIdx.find(gfid); itSp != grassFormToIdx.end()) {
+							const auto& sp = gi.species[itSp->second];
+							if (sp.underwater) continue;
+							link.speciesIndices[slot] = itSp->second;
+							// Higher GRAS.DATA.density byte = denser species in Skyrim CK (1..100).
+							const float w = std::max(sp.density, 5.0f);
+							link.speciesWeights[slot] = w;
+							weightSum += w;
+							++slot;
+						}
+					}
+					if (slot > 0u && weightSum > 1e-6f) {
+						for (uint32_t s = 0u; s < slot; ++s) {
+							link.speciesWeights[s] /= weightSum;
+						}
+					}
+					// NOTE: Do NOT mark bare dirt/rock LTEX layers (with zero GRAS links) as isRoadOrExclusion!
+					// Leaving them with unset speciesIndices (kLutFlagHasValidSpecies = 0) prevents grass when
+					// rock/dirt is dominant, without suppressing grass on lush tundra blended with 30% dirt/rock.
+				}
+			}
+		}
+
+		// Optional NGIO Data/Grass/*.cgid cell streaming callback (auto-falls back to procedural when absent!)
+		const std::string grassWsEdid = !activeLandWorldspaceEdid_.empty() ? activeLandWorldspaceEdid_ : activeWorldspaceName_;
+		const auto vfsRef = bundle->vfs;
+		const streamlod::Season seasonForCgid = activeSeason_;
+		if (!grassWsEdid.empty() && vfsRef) {
+			gi.cachedCellLoader = [vfsRef, grassWsEdid, seasonForCgid, grassFormToIdx, grassPathToIdx](
+									  int32_t cx,
+									  int32_t cy,
+									  std::vector<streamlod::adapter::CachedGrassBlade>& outBlades) -> bool {
+				auto cachedOpt = streamlod::GrassCacheReader::LoadCellFromVfs(*vfsRef, grassWsEdid, cx, cy, seasonForCgid);
+				if (!cachedOpt || cachedOpt->shapes.empty()) {
+					return false;
+				}
+				outBlades.clear();
+				for (const auto& shape : cachedOpt->shapes) {
+					uint16_t spIdx = 0u;
+					if (auto it = grassFormToIdx.find(shape.grassFormId); it != grassFormToIdx.end()) {
+						spIdx = it->second;
+					} else if (!shape.nifPath.empty()) {
+						std::string lp = ToLowerAsciiStr(shape.nifPath);
+						if (!lp.starts_with("meshes\\")) {
+							lp = "meshes\\" + lp;
+						}
+						if (auto it2 = grassPathToIdx.find(lp); it2 != grassPathToIdx.end()) {
+							spIdx = it2->second;
+						}
+					}
+					for (const auto& grp : shape.groups) {
+						for (const auto& inst : grp.instances) {
+							streamlod::adapter::CachedGrassBlade b{};
+							b.posX = inst.position.x;
+							b.posY = inst.position.y;
+							b.posZ = inst.position.z;
+							b.scale = inst.scale;
+							b.yawRad = inst.yawRad;
+							b.tintBrightness = std::clamp(inst.brightness > 0.01f ? inst.brightness : 1.0f, 0.35f, 1.5f);
+							b.normalX = inst.normal.x;
+							b.normalY = inst.normal.y;
+							b.normalZ = inst.normal.z;
+							b.speciesIndex = spIdx;
+							b.flags = 0u;
+							outBlades.push_back(b);
+						}
+					}
+				}
+				return !outBlades.empty();
+			};
+		}
+
+		(void)distantGrassManager_.BeginWorldspace(device, bundle->vfs, activeWorldspaceId_, gi);
+	}
+}
+
 void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11DeviceContext* ctx)
 {
 	const streamlod::WorldspaceId currentWs = streamlod::host::GetActiveWorldspaceId();
 	if (currentWs == streamlod::kInvalidFormId) {
 		return;
+	}
+	const streamlod::Season desiredSeason = ComputeDesiredSeason();
+	if (currentWs == activeWorldspaceId_ &&
+		desiredSeason != activeSeason_ &&
+		settings.EnableSeasonsOfSkyrim) {
+		std::shared_ptr<WorldDataBundle> bCheck;
+		{
+			std::scoped_lock lk(worldDataMutex_);
+			bCheck = worldData_;
+		}
+		if (bCheck && bCheck->seasonCatalog && bCheck->seasonCatalog->RuleCount() > 0u) {
+			worldspaceDirty_ = true;
+		} else {
+			activeSeason_ = desiredSeason;
+		}
 	}
 	if (currentWs == activeWorldspaceId_ &&
 		!worldspaceDirty_ &&
@@ -1565,6 +1960,8 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 		}
 		if (terrainConfigDirty_) {
 			terrainConfigDirty_ = false;
+			terrainShadowsFedAtlasGen_ = 0u;
+			grassInitializedAtlasGen_ = 0u;
 			auto indexRef = std::shared_ptr<const streamlod::WorldIndex>(bundle, &bundle->index);
 			(void)terrainManager_.BeginWorldspace(
 				device,
@@ -1572,12 +1969,21 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 				activeWorldspaceId_,
 				bundle->vfs,
 				bundle->pbrCatalog,
-				BuildTerrainConfig());
+				BuildTerrainConfig(),
+				settings.EnableChildWorldspaceParentLOD,
+				settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog : nullptr,
+				activeSeason_);
 		}
 		if (staticConfigDirty_) {
 			staticConfigDirty_ = false;
 			staticLodSuppressionReady_ = false;
 			activeStaticBosStats_ = {};
+			std::optional<streamlod::WorldspaceSection> compOpt;
+			const streamlod::WorldspaceSection* wsPtr = bundle->index.FindWorldspace(activeWorldspaceId_);
+			if (settings.EnableChildWorldspaceParentLOD && bundle->index.NeedsParentCompositing(activeWorldspaceId_)) {
+				compOpt = bundle->index.BuildCompositedWorldspace(activeWorldspaceId_);
+				if (compOpt) wsPtr = &*compOpt;
+			}
 			streamlod::BosWorldspaceEvaluator bosEval;
 			if (settings.EnableBosSwaps && bundle->bosCatalog && bundle->bosCatalog->RuleCount() > 0u) {
 				if (resolvedBosSource_ != bundle->bosCatalog.get()) {
@@ -1600,7 +2006,10 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 				BuildStaticObjectConfig(),
 				bosEval.Empty() ? nullptr : &bosEval,
 				&activeStaticBosStats_,
-				settings.EnableRulesEngine ? bundle->ruleCatalog : nullptr);
+				settings.EnableRulesEngine ? bundle->ruleCatalog : nullptr,
+				wsPtr,
+				settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog.get() : nullptr,
+				activeSeason_);
 		}
 		return;
 	}
@@ -1655,13 +2064,35 @@ void StreamLOD::ActivateWorldspace(
 		slot.pending = false;
 	}
 
-	const streamlod::WorldspaceSection* ws = bundle->index.FindWorldspace(worldspaceId);
-	if (!ws) {
+	const streamlod::WorldspaceSection* rawWs = bundle->index.FindWorldspace(worldspaceId);
+	if (!rawWs) {
 		logger::info("[StreamLOD] Worldspace 0x{:08X} not found in WorldIndex", worldspaceId);
 		return;
 	}
 
-	activeWorldspaceName_ = ws->editorId;
+	// M6: Child-worldspace parent-LOD compositing (inside Solitude, Whiterun, Windhelm, Riften, modded walled cities!)
+	activeWorldspaceCompositedParent_ = false;
+	activeLandWorldspaceEdid_ = rawWs->editorId;
+	std::optional<streamlod::WorldspaceSection> compositedWsOpt;
+	const streamlod::WorldspaceSection* ws = rawWs;
+	if (settings.EnableChildWorldspaceParentLOD && bundle->index.NeedsParentCompositing(worldspaceId)) {
+		compositedWsOpt = bundle->index.BuildCompositedWorldspace(worldspaceId);
+		if (compositedWsOpt) {
+			ws = &*compositedWsOpt;
+			activeWorldspaceCompositedParent_ = true;
+			streamlod::Vec3 parentOff{};
+			if (const auto* parentWs = bundle->index.ResolveParentWorldspace(worldspaceId, parentOff)) {
+				activeLandWorldspaceEdid_ = parentWs->editorId;
+			}
+		}
+	}
+
+	activeWorldspaceName_ = rawWs->editorId;
+	activeSeason_ = ComputeDesiredSeason();
+	terrainShadowsFedAtlasGen_ = 0u;
+	grassInitializedAtlasGen_ = 0u;
+	terrainShadowsLiveActive_ = false;
+	streamlod::host::ClearTerrainShadowsLiveHeightmap();
 
 	// Build O(1) BOS evaluator for this worldspace (resolving referenced EditorIDs once per catalog on main thread).
 	streamlod::BosWorldspaceEvaluator bosEval;
@@ -1673,9 +2104,28 @@ void StreamLOD::ActivateWorldspace(
 		}
 		bosEval = bundle->bosCatalog->BuildWorldspaceEvaluator(
 			worldspaceId,
-			ws->editorId,
+			activeLandWorldspaceEdid_,
 			resolvedBosEditorIds_,
 			bundle->index.models);
+	}
+
+	// Optional M6 Seasons of Skyrim swap lookup tables for M1 trees.
+	const bool applySeasons = settings.EnableSeasonsOfSkyrim &&
+		activeSeason_ != streamlod::Season::Default &&
+		bundle->seasonCatalog &&
+		bundle->seasonCatalog->RuleCount() > 0u;
+	std::unordered_map<streamlod::FormId, uint32_t> treeModelByForm;
+	std::unordered_map<std::string, uint32_t> treeModelByEdid;
+	if (applySeasons) {
+		treeModelByForm.reserve(bundle->index.models.size());
+		treeModelByEdid.reserve(bundle->index.models.size());
+		for (uint32_t mi = 0u; mi < static_cast<uint32_t>(bundle->index.models.size()); ++mi) {
+			const auto& bm = bundle->index.models[mi];
+			treeModelByForm.emplace(bm.baseFormId, mi);
+			if (!bm.editorId.empty()) {
+				treeModelByEdid.emplace(ToLowerAsciiStr(bm.editorId), mi);
+			}
+		}
 	}
 
 	// 1. Milestone 1a / 1b — Trees (Impostors + Near-Ring 3D Meshes)
@@ -1694,6 +2144,23 @@ void StreamLOD::ActivateWorldspace(
 				const streamlod::FormId origBaseId = bundle->index.models[pl.modelIndex].baseFormId;
 				if (bosEval.Apply(pl, origBaseId, &activeBosStats_) == streamlod::BosPlacementOutcome::Removed) {
 					continue;
+				}
+			}
+			if (applySeasons && pl.modelIndex < bundle->index.models.size()) {
+				const auto& bm = bundle->index.models[pl.modelIndex];
+				if (const auto sw = bundle->seasonCatalog->ResolveFormSwap(activeSeason_, bm.baseFormId, bm.editorId, activeLandWorldspaceEdid_)) {
+					if (sw->remove) {
+						continue;
+					}
+					if (sw->targetFormId != streamlod::kInvalidFormId) {
+						if (auto it = treeModelByForm.find(sw->targetFormId); it != treeModelByForm.end()) {
+							pl.modelIndex = it->second;
+						}
+					} else if (!sw->targetEditorId.empty()) {
+						if (auto it = treeModelByEdid.find(ToLowerAsciiStr(sw->targetEditorId)); it != treeModelByEdid.end()) {
+							pl.modelIndex = it->second;
+						}
+					}
 				}
 			}
 			if ((pl.flags & static_cast<uint16_t>(streamlod::PlacementFlags::Deleted)) != 0u) {
@@ -1804,7 +2271,7 @@ void StreamLOD::ActivateWorldspace(
 		}
 	}
 
-	// 2. Milestone 2 — Async WorldTerrainAtlas DDC load / stitch + RVT pool
+	// 2. Milestone 2/6 — Async WorldTerrainAtlas DDC load / stitch (w/ parent-child compositing + Seasons)
 	{
 		auto indexRef = std::shared_ptr<const streamlod::WorldIndex>(bundle, &bundle->index);
 		(void)terrainManager_.BeginWorldspace(
@@ -1813,10 +2280,13 @@ void StreamLOD::ActivateWorldspace(
 			worldspaceId,
 			bundle->vfs,
 			bundle->pbrCatalog,
-			BuildTerrainConfig());
+			BuildTerrainConfig(),
+			settings.EnableChildWorldspaceParentLOD,
+			settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog : nullptr,
+			activeSeason_);
 	}
 
-	// 3. Milestone 3/5A — Async GPU-Instanced Static Object LOD streaming (+ animated windmills/waterwheels, doors & rules)
+	// 3. Milestone 3/5A/6 — Async GPU-Instanced Static Object LOD streaming (+ animated windmills/waterwheels, doors, rules, parent compositing & Seasons)
 	const std::shared_ptr<const streamlod::RuleCatalog> activeRules =
 		settings.EnableRulesEngine ? bundle->ruleCatalog : nullptr;
 	(void)staticObjectManager_.BeginWorldspace(
@@ -1828,26 +2298,74 @@ void StreamLOD::ActivateWorldspace(
 		BuildStaticObjectConfig(),
 		bosEval.Empty() ? nullptr : &bosEval,
 		&activeStaticBosStats_,
-		activeRules);
+		activeRules,
+		ws,
+		settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog.get() : nullptr,
+		activeSeason_);
 
-	// 4. Milestone 5A — Distant Point-Light Glow Sprites ("Fake Lights")
-	(void)distantLightManager_.BeginWorldspace(device, bundle->index, worldspaceId);
+	// Collect M7 building/structure XY footprints from genuine architecture/fort/bridge/wall statics
+	// so GPU procedural grass never pokes through buildings without carving dead zones around boulders!
+	activeBuildingFootprints_.clear();
+	activeBuildingFootprints_.reserve(std::min<size_t>(ws->staticPlacements.size() / 6u, 16384u));
+	for (const streamlod::WorldPlacement& pl : ws->staticPlacements) {
+		if ((pl.flags & static_cast<uint16_t>(streamlod::PlacementFlags::Deleted)) != 0u) continue;
+		if ((pl.flags & static_cast<uint16_t>(streamlod::PlacementFlags::InitiallyDisabled)) != 0u) continue;
+		if (pl.modelIndex >= bundle->index.models.size()) continue;
+		const auto& bm = bundle->index.models[pl.modelIndex];
+		if (!bm.localBounds.IsValid() || bm.modelPath.empty()) continue;
+		if (bm.kind != streamlod::BaseFormKind::Static && bm.kind != streamlod::BaseFormKind::Door) continue;
 
-	// 5. Milestone 5B — Distant VFX Streaming (Waterfalls, Rapids, Campfires, Smoke Plumes)
-	(void)distantVfxManager_.BeginWorldspace(device, bundle->vfs, bundle->index, worldspaceId, activeRules);
+		const std::string& mp = bm.modelPath;
+		const bool isStructure =
+			mp.find("\\architecture\\") != std::string::npos ||
+			mp.find("\\dungeons\\") != std::string::npos ||
+			mp.find("bridge") != std::string::npos ||
+			mp.find("farmhouse") != std::string::npos ||
+			mp.find("fort") != std::string::npos ||
+			mp.find("wall") != std::string::npos ||
+			mp.find("tower") != std::string::npos ||
+			mp.find("house") != std::string::npos ||
+			mp.find("dock") != std::string::npos ||
+			mp.find("pier") != std::string::npos ||
+			mp.find("road") != std::string::npos;
+		if (!isStructure) {
+			continue;
+		}
+		const float sc = std::max(pl.scale, 0.1f);
+		const float extX = (bm.localBounds.max.x - bm.localBounds.min.x) * 0.5f * sc;
+		const float extY = (bm.localBounds.max.y - bm.localBounds.min.y) * 0.5f * sc;
+		const float rXY = std::sqrt(extX * extX + extY * extY);
+		if (rXY < 192.0f || rXY > 2500.0f) continue;
+		activeBuildingFootprints_.push_back({
+			pl.position.x - rXY,
+			pl.position.y - rXY,
+			pl.position.x + rXY,
+			pl.position.y + rXY
+		});
+	}
+
+	// 4. Milestone 5A — Distant Point-Light Glow Sprites ("Fake Lights", parent-composited inside walled cities)
+	(void)distantLightManager_.BeginWorldspace(device, bundle->index, worldspaceId, ws);
+
+	// 5. Milestone 5B — Distant VFX Streaming (Waterfalls, Rapids, Campfires, Smoke Plumes, parent-composited)
+	(void)distantVfxManager_.BeginWorldspace(device, bundle->vfs, bundle->index, worldspaceId, activeRules, ws);
 
 	logger::info(
-		"[StreamLOD] Activated worldspace '{}' (0x{:08X}): {} trees ({} models, {} EnableParent), "
-		"{} LAND cells, {} static instances ({} queued models), {} distant lights, {} distant VFX ({} models) | "
-		"BOS trees(rem={}, swap={}, xform={}) statics(rem={}, swap={}, xform={})",
+		"[StreamLOD] Activated worldspace '{}' (0x{:08X}, parentComp={}, landWs='{}', season={}): "
+		"{} trees ({} models, {} EnableParent), {} LAND cells, {} static instances ({} queued models, {} bldg masks), "
+		"{} distant lights, {} distant VFX ({} models) | BOS trees(rem={}, swap={}, xform={}) statics(rem={}, swap={}, xform={})",
 		activeWorldspaceName_,
 		worldspaceId,
+		activeWorldspaceCompositedParent_,
+		activeLandWorldspaceEdid_,
+		streamlod::SeasonDisplayName(activeSeason_),
 		instances.size(),
 		activeModelIndices_.size(),
 		enableParentLinks_.size(),
 		ws->landCells.size(),
 		staticObjectManager_.GetInstanceCount(),
 		staticObjectManager_.GetStats().totalModelsQueued,
+		activeBuildingFootprints_.size(),
 		distantLightManager_.GetLightCount(),
 		distantVfxManager_.GetTotalInstances(),
 		distantVfxManager_.GetStats().totalModels,
@@ -2569,12 +3087,65 @@ void StreamLOD::RenderDepthPrepass(bool a1, bool a2)
 	}
 }
 
+void StreamLOD::RenderWorldMapPass(
+	ID3D11Device* device,
+	ID3D11DeviceContext* ctx,
+	RE::NiCamera* cam,
+	bool reverseZ)
+{
+	if (!device || !ctx || !cam || !terrainManager_.IsAtlasReady()) {
+		return;
+	}
+	const auto& p = cam->world.translate;
+	const auto mapFrustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 512.0f);
+	terrainManager_.Tick(device, ctx, { p.x, p.y, p.z }, settings.TerrainRvtBakesPerFrame, &mapFrustum);
+
+	RenderParamsCB rcb{};
+	const auto fog = streamlod::host::ReadWeatherFogParams();
+	rcb.fogNearColor[0] = fog.nearColor[0];
+	rcb.fogNearColor[1] = fog.nearColor[1];
+	rcb.fogNearColor[2] = fog.nearColor[2];
+	rcb.fogNearColor[3] = fog.valid ? 1.0f : 0.0f;
+	rcb.fogFarColor[0] = fog.farColor[0];
+	rcb.fogFarColor[1] = fog.farColor[1];
+	rcb.fogFarColor[2] = fog.farColor[2];
+	rcb.fogFarColor[3] = 0.0f;
+	rcb.fogParam[0] = fog.fogParam[0];
+	rcb.fogParam[1] = fog.fogParam[1];
+	rcb.fogParam[2] = fog.fogParam[2];
+	rcb.fogParam[3] = fog.fogParam[3];
+	rcb.flags = reverseZ ? kRenderFlagReverseZ : 0u;
+	rcb.currentTimer = globals::state ? globals::state->timer : 0.0f;
+	rcb.ditherFrameCount = globals::state ? globals::state->frameCount : 0u;
+	renderParamsCB_->Update(rcb);
+
+	CellFadeCB fadeCB{};
+	for (float& f : fadeCB.cellFade) f = 1.0f;
+	cellFadeCB_->Update(fadeCB);
+
+	streamlod::adapter::TerrainRenderInput ti{};
+	ti.passKind = streamlod::adapter::TerrainPassKind::DeferredColor;
+	ti.reverseZ = reverseZ;
+	ti.enableRvt = settings.EnableTerrainRvt;
+	ti.enableNearRvt = false; // Macro Atlas + Far RVT cover the entire overhead 3D World Map cleanly
+	ti.enableDistantWater = settings.EnableDistantWater;
+	ti.enableActiveCellCutout = false; // No 5x5 cutout hole on 3D World Map!
+	ti.bindTargets = true;
+	ti.hasFrustum = settings.EnableFrustumCulling;
+	ti.maxRenderDistance = 0.0f; // Unlimited map span
+	ti.cameraPos = { p.x, p.y, p.z };
+	ti.frustum = mapFrustum;
+	ti.renderParamsCB = renderParamsCB_->CB();
+	ti.cellFadeCB = cellFadeCB_->CB();
+	terrainManager_.Render(ctx, ti);
+}
+
 void StreamLOD::RenderDeferred()
 {
 	if (!loaded || !resourcesReady_ || !settings.Enabled) {
 		return;
 	}
-	if (!globals::shaderCache->IsEnabled() || !globals::state->inWorld || Util::IsInterior() || globals::state->isMapMenuOpen) {
+	if (!globals::shaderCache->IsEnabled() || !globals::state->inWorld) {
 		return;
 	}
 
@@ -2588,11 +3159,26 @@ void StreamLOD::RenderDeferred()
 	const bool reverseZ = streamlod::host::IsReverseZActive();
 	lastReverseZ_ = reverseZ;
 
+	// M6 3D World Map rendering (runs even when opened from an interior if worldspace atlas is active!)
+	if (globals::state->isMapMenuOpen) {
+		if (!settings.EnableTestScene && settings.EnableWorldMapLOD && settings.EnableTerrainLOD &&
+			streamlod::host::IsWorldMapPerspectiveActive(cam)) {
+			PollWorldDataAndActivateWorldspace(device, ctx);
+			RenderWorldMapPass(device, ctx, cam, reverseZ);
+		}
+		return;
+	}
+
+	if (Util::IsInterior()) {
+		return;
+	}
+
 	if (settings.EnableTestScene) {
 		RenderTestScenePass(device, ctx, cam, true, reverseZ);
 	} else if (settings.EnableTreeImpostors || settings.EnableTree3DMeshes ||
 	           settings.EnableTerrainLOD || settings.EnableStaticObjectLOD ||
-	           settings.EnableDistantLights || settings.EnableDistantVfx) {
+	           settings.EnableDistantLights || settings.EnableDistantVfx ||
+	           settings.EnableDistantGrassLOD) {
 		PollWorldDataAndActivateWorldspace(device, ctx);
 		RenderWorldPass(device, ctx, cam, TreePassKind::DeferredColor, reverseZ);
 	}
@@ -2791,6 +3377,7 @@ void StreamLOD::RenderWorldPass(
 			lastImpostorDraws_ = 0u;
 			lastVfxDraws_ = 0u;
 			lastLightDraws_ = 0u;
+			lastGrassDraws_ = 0u;
 		}
 		PollVisibilityReadbacks(ctx, currentFrame);
 	}
@@ -2832,6 +3419,10 @@ void StreamLOD::RenderWorldPass(
 			const auto& p = cam->world.translate;
 			const auto tickFrustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
 			terrainManager_.Tick(device, ctx, { p.x, p.y, p.z }, settings.TerrainRvtBakesPerFrame, &tickFrustum);
+			SyncTerrainShadowsAndGrassAfterAtlasReady(device);
+		}
+		if (settings.EnableDistantGrassLOD && distantGrassManager_.IsReady()) {
+			distantGrassManager_.Tick(device, ctx, 4u);
 		}
 		if ((settings.EnableStaticObjectLOD || autotest_.phase == AutotestPhase::WaitResident) && staticObjectManager_.IsReady()) {
 			const uint32_t staticUploadsBudget = settings.PrewarmCurrentWorldspace ? 8u : 4u;
@@ -3203,7 +3794,12 @@ void StreamLOD::RenderWorldPass(
 	const bool wantPostDeferred = isDeferredColor &&
 		((settings.EnableDistantLights && distantLightManager_.IsReady()) ||
 		 (settings.EnableDistantVfx && distantVfxManager_.IsReady()));
-	const bool anythingToDraw = (drawTerrain && !drewTerrainInPrepass) || (staticsCulled && drawStatics) || (treesCulled && (has3DResident || drawImpostors));
+	const bool drawGrass = isDeferredColor &&
+		!lodVis.terrainHidden &&
+		settings.EnableDistantGrassLOD &&
+		distantGrassManager_.IsReady() &&
+		terrainManager_.IsAtlasReady();
+	const bool anythingToDraw = (drawTerrain && !drewTerrainInPrepass) || (staticsCulled && drawStatics) || (treesCulled && (has3DResident || drawImpostors)) || drawGrass;
 	bool drewSuccessfully = drewTerrainInPrepass;
 	if (anythingToDraw || wantPostDeferred) {
 		const streamlod::host::WeatherFogSnapshot fog = isDepthPrepass
@@ -3448,6 +4044,80 @@ void StreamLOD::RenderWorldPass(
 				ID3D11ShaderResourceView* nullSRVs[4]{ nullptr, nullptr, nullptr, nullptr };
 				ctx->VSSetShaderResources(0, 4, nullSRVs);
 				ctx->PSSetShaderResources(0, 3, nullSRVs);
+			}
+
+			// Pass 4 (Milestone 7): Hybrid Distant Grass LOD (GPU Procedural + optional NGIO .cgid, 1 indirect draw)
+			if (isDeferredColor &&
+				settings.EnableDistantGrassLOD &&
+				distantGrassManager_.IsReady() &&
+				terrainManager_.IsAtlasReady()) {
+				const auto& meta = terrainManager_.GetAtlasMeta();
+				streamlod::adapter::DistantGrassRenderInput gi{};
+				gi.renderParamsCB = renderParamsCB_->CB();
+				gi.cellFadeCB = cellFadeCB_->CB();
+				gi.perFrameCBOverride = activePerFrame;
+				gi.srvHeightmap = terrainManager_.GetHeightmapSRV();
+				gi.srvWorldNormal = terrainManager_.GetWorldNormalSRV();
+				gi.srvVertexColor = terrainManager_.GetVertexColorSRV();
+				gi.srvQuadPalettes = terrainManager_.GetQuadPalettesSRV();
+				gi.srvSplatWeights = terrainManager_.GetSplatWeightsSRV();
+				gi.srvMacroAlbedo = terrainManager_.GetMacroAlbedoSRV();
+				gi.atlasMinX = meta.WorldOriginX();
+				gi.atlasMinY = meta.WorldOriginY();
+				gi.atlasExtentX = meta.WorldExtentX();
+				gi.atlasExtentY = meta.WorldExtentY();
+				gi.atlasWidth = meta.width;
+				gi.atlasHeight = meta.height;
+				gi.quadsX = meta.quadsX;
+				gi.quadsY = meta.quadsY;
+				gi.splatWidth = meta.splatWidth;
+				gi.splatHeight = meta.splatHeight;
+				gi.minHeight = meta.minHeight;
+				gi.maxHeight = meta.maxHeight;
+				gi.defaultWaterHeight = meta.defaultWaterHeight;
+				gi.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
+				gi.cameraForward = { cam->world.rotate.entry[0][0], cam->world.rotate.entry[1][0], cam->world.rotate.entry[2][0] };
+				gi.frustum = frustum;
+				gi.activeCells = cullGrid;
+				gi.enableFrustumCull = settings.EnableFrustumCulling;
+				gi.reverseZ = reverseZ;
+				gi.deferredPass = true;
+				gi.preferCachedCgid = settings.PreferGrassCacheCgid;
+
+				// Align M7 Distant Grass near handoff with the TRUE active-cell grass extent:
+				// When GrassOptimizations.RenderDistanceOverride is huge (e.g. 100000 = unlimited within uGrids),
+				// native grass still stops at the 5x5 attached active-cell border (~10240u). Using active-cell
+				// culling + CellFade seamlessly starts distant grass immediately outside attached cells with
+				// zero bare gap and zero double-grass overlap!
+				const float activeGridHalfSpan = (cullGrid.valid && cullGrid.gridLength > 0u)
+					? (static_cast<float>(cullGrid.gridLength) * 0.5f * 4096.0f)
+					: 10240.0f;
+				const float autoGrassDist = streamlod::host::QueryActiveGrassFadeDistance();
+				if (settings.DistantGrassMinDistanceOverride > 0.0f) {
+					gi.enableActiveCellCull = false;
+					gi.minDistance = settings.DistantGrassMinDistanceOverride;
+				} else if (autoGrassDist >= activeGridHalfSpan - 1024.0f) {
+					gi.enableActiveCellCull = true;
+					gi.minDistance = std::max(2048.0f, activeGridHalfSpan - 3072.0f);
+				} else {
+					gi.enableActiveCellCull = false;
+					gi.minDistance = std::max(2048.0f, autoGrassDist - 1024.0f);
+				}
+				gi.maxDistance = std::max(gi.minDistance + 4096.0f, std::min(settings.DistantGrassMaxDistance, settings.MaxRenderDistance));
+				gi.densityScale = settings.DistantGrassDensity;
+				gi.bladeHeightScale = settings.DistantGrassHeightScale;
+				gi.windStrength = settings.DistantGrassWindStrength;
+				gi.fadeWidth = 2048.0f;
+
+				if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantGrass");
+				const bool drewGrass = distantGrassManager_.GenerateAndRender(ctx, gi);
+				if (globals::profiler) globals::profiler->EndPass();
+				const uint32_t gDraws = drewGrass ? distantGrassManager_.GetStats().lastDrawCalls : 0u;
+				lastGrassDraws_ = gDraws;
+				lastFrameDrawCalls_ += gDraws;
+			} else if (isDeferredColor && globals::profiler) {
+				lastGrassDraws_ = 0u;
+				globals::profiler->MarkPassSkipped("StreamLOD::DistantGrass");
 			}
 
 			if (isDeferredColor) {
@@ -3872,6 +4542,19 @@ void StreamLOD::TickAutotest()
 				AutotestStepConfig sc{};
 				sc.name = stepJson.value("name", std::format("step_{:02}", idx));
 				sc.loadSave = StripEssSuffix(stepJson.value("loadSave", std::string()));
+				sc.waitWorldspace = stepJson.value("waitWorldspace", std::string());
+				if (stepJson.contains("consoleCommands") && stepJson["consoleCommands"].is_array()) {
+					for (const auto& cmdVal : stepJson["consoleCommands"]) {
+						if (cmdVal.is_string() && !cmdVal.get<std::string>().empty()) {
+							sc.consoleCommands.push_back(cmdVal.get<std::string>());
+						}
+					}
+				} else if (stepJson.contains("consoleCommand") && stepJson["consoleCommand"].is_string()) {
+					const std::string c = stepJson["consoleCommand"].get<std::string>();
+					if (!c.empty()) {
+						sc.consoleCommands.push_back(c);
+					}
+				}
 				if (stepJson.contains("settings") && stepJson["settings"].is_object()) {
 					sc.settingsPatch = stepJson["settings"];
 					if (sc.settingsPatch.value("EnableTerrainLOD", false)) {
@@ -4086,6 +4769,46 @@ void StreamLOD::TickAutotest()
 			return;
 		}
 
+		// Optional per-step console commands (e.g. `coc SolitudeOrigin`, `coc CYRSummershadeOverlook`)
+		// enabling live multi-worldspace verification (walled cities, Bruma) from any clean save!
+		if (!step.consoleCommands.empty() && !autotest_.stepConsoleSent) {
+			autotest_.stepConsoleSent = true;
+			autotest_.stepLoadSawLoadingMenu = false;
+			autotest_.stepLoadReadyFrames = 0u;
+			autotest_.stepLoadStartCam = {};
+			if (auto* cam = RE::Main::WorldRootCamera()) {
+				autotest_.stepLoadStartCam = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
+			}
+			const std::vector<std::string> cmds = step.consoleCommands;
+			const auto doCmds = [cmds]() {
+				const auto factory = RE::IFormFactory::GetConcreteFormFactoryByType<RE::Script>();
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				for (const std::string& cmd : cmds) {
+					if (auto* script = factory ? static_cast<RE::Script*>(factory->Create()) : nullptr) {
+						script->SetCommand(cmd);
+						script->CompileAndRun(player);
+						delete script;
+					}
+				}
+			};
+			if (auto* tasks = SKSE::GetTaskInterface()) {
+				tasks->AddTask(doCmds);
+			} else {
+				doCmds();
+			}
+			logger::info(
+				"[StreamLOD][Autotest] Step {}/{} '{}' executing {} console command(s) (first='{}', waitWs='{}')",
+				autotest_.currentStepIndex + 1u,
+				autotest_.steps.size(),
+				step.name,
+				cmds.size(),
+				cmds.front(),
+				step.waitWorldspace);
+			autotest_.phaseStartTime = now;
+			autotest_.phase = AutotestPhase::WaitStepSaveLoad;
+			return;
+		}
+
 		json merged = autotest_.savedSettings;
 		if (step.settingsPatch.is_object()) {
 			for (auto it = step.settingsPatch.begin(); it != step.settingsPatch.end(); ++it) {
@@ -4134,13 +4857,19 @@ void StreamLOD::TickAutotest()
 			return;
 		}
 
+		const auto& step = autotest_.steps[autotest_.currentStepIndex];
+		const bool wsMatches = step.waitWorldspace.empty() ||
+			ToLowerAsciiStr(activeWorldspaceName_) == ToLowerAsciiStr(step.waitWorldspace);
+		const bool atlasReady = !settings.EnableTerrainLOD || terrainManager_.IsAtlasReady();
 		const bool inExterior =
 			!globals::state->isMainMenuOpen &&
 			!globals::state->isLoadingMenuOpen &&
 			!globals::state->isMapMenuOpen &&
 			!Util::IsInterior() &&
 			streamlod::host::GetActiveWorldspaceId() != streamlod::kInvalidFormId &&
-			activeWorldspaceId_ != streamlod::kInvalidFormId;
+			activeWorldspaceId_ != streamlod::kInvalidFormId &&
+			wsMatches &&
+			atlasReady;
 
 		bool camMoved = false;
 		if (auto* cam = RE::Main::WorldRootCamera()) {
@@ -4229,6 +4958,7 @@ void StreamLOD::TickAutotest()
 		const auto sStats = staticObjectManager_.GetStats();
 		const auto lStats = distantLightManager_.GetStats();
 		const auto vStats = distantVfxManager_.GetStats();
+		const auto gStats = distantGrassManager_.GetStats();
 		json stepResult = json{
 			{ "index", autotest_.currentStepIndex },
 			{ "name", step.name },
@@ -4285,6 +5015,19 @@ void StreamLOD::TickAutotest()
 			{ "distantVfxTotalModels", vStats.totalModels },
 			{ "distantVfxResidentModels", vStats.residentModels },
 			{ "distantVfxSubmittedDraws", vStats.lastSubmittedDraws },
+			{ "worldspace", activeWorldspaceName_ },
+			{ "landWorldspace", activeLandWorldspaceEdid_ },
+			{ "activeCompositedParent", activeWorldspaceCompositedParent_ },
+			{ "terrainShadowsLiveActive", terrainShadowsLiveActive_ },
+			{ "activeSeason", std::string(streamlod::SeasonDisplayName(activeSeason_)) },
+			{ "distantGrassSpeciesTotal", gStats.speciesTotal },
+			{ "distantGrassSpeciesResident", gStats.speciesResident },
+			{ "distantGrassCachedCells", gStats.cachedCellsResident },
+			{ "distantGrassCachedBlades", gStats.cachedBladesResident },
+			{ "distantGrassBuildingMasks", gStats.buildingFootprintsRasterized },
+			{ "distantGrassUsedCachedMode", gStats.usedCachedMode },
+			{ "distantGrassDraws", gStats.lastDrawCalls },
+			{ "distantGrassEmittedBlades", gStats.lastEmittedBlades },
 			{ "gpuMs", std::round(avgGpuMs * 1000.0) / 1000.0 },
 			{ "passGpuMs", passGpuMsJson },
 			{ "screenshotFile", "" },
@@ -4345,6 +5088,7 @@ void StreamLOD::TickAutotest()
 
 		autotest_.stepResults.push_back(std::move(stepResult));
 		++autotest_.currentStepIndex;
+		autotest_.stepConsoleSent = false;
 		autotest_.phase = AutotestPhase::StartStep;
 		return;
 	}

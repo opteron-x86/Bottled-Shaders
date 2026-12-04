@@ -216,10 +216,19 @@ void main(VS_OUTPUT input)
 #			include "IBL/IBL.hlsli"
 #		endif
 
+#		if !defined(SampColorSampler)
+#			define SampColorSampler LinearSampler
+#		endif
+
+#		if defined(SNOW_COVER)
+#			define BASIC_SNOW_COVER
+#			include "SnowCover/SnowCover.hlsli"
+#			define STREAMLOD_USE_SNOW_COVER 1
+#		endif
+
 #		include "StreamLOD/HostBridge.hlsli"
 
 #		if defined(EXP_HEIGHT_FOG)
-#			define SampColorSampler LinearSampler
 #			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
 #		endif
 
@@ -282,7 +291,18 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		normalWS = -normalWS;
 	}
 
-	const float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * ao;
+	float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo) * ao;
+
+	// M6 host parity: seasonal foliage tint & SnowCover canopy accumulation matching DistantTree.hlsl.
+	if (FogFarColorAndDebug.w <= 0.5f) {
+		const float viewDist = length(input.WorldPosition.xyz);
+		StreamLODHost::ApplyDistantTreeSnowCover(
+			input.WorldPosition.xyz,
+			normalWS,
+			viewDist,
+			baseAlbedo,
+			roughness);
+	}
 
 	// Soft wrapped Lambert for foliage canopies matching M1a impostors seamlessly across the handoff.
 	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);

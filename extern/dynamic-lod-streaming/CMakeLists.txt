@@ -32,6 +32,7 @@ add_library(streamlod_core STATIC
     core/src/Decompress.cpp
     core/src/DiskCache.cpp
     core/src/FoliageAlpha.cpp
+    core/src/GrassCacheReader.cpp
     core/src/ImpostorCacheFormat.cpp
     core/src/MeshOptimizerImpl.cpp
     core/src/MeshSimplifier.cpp
@@ -40,6 +41,7 @@ add_library(streamlod_core STATIC
     core/src/PbrCatalog.cpp
     core/src/PluginScanner.cpp
     core/src/RuleCatalog.cpp
+    core/src/SeasonSwapCatalog.cpp
     core/src/StaticObjectTypes.cpp
     core/src/TerrainBuilder.cpp
     core/src/TestSceneGenerator.cpp
@@ -105,6 +107,7 @@ if(STREAMLOD_BUILD_TESTS)
         tests/FoliageAlphaTests.cpp
         tests/ImpostorCacheFormatTests.cpp
         tests/MeshSimplifierTests.cpp
+        tests/Milestone6And7CoreTests.cpp
         tests/OctahedralMathTests.cpp
         tests/PluginScannerTests.cpp
         tests/StaticScannerTests.cpp

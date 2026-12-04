@@ -141,7 +141,8 @@ ID3D11PixelShader* GpuDistantLightManager::GetLightPS()
 bool GpuDistantLightManager::BeginWorldspace(
 	ID3D11Device* device,
 	const WorldIndex& worldIndex,
-	WorldspaceId worldspaceId)
+	WorldspaceId worldspaceId,
+	const WorldspaceSection* worldspaceOverride)
 {
 	lightsBuf_.reset();
 	visibilityBitsBuf_.reset();
@@ -161,7 +162,7 @@ bool GpuDistantLightManager::BeginWorldspace(
 		}
 	}
 
-	const WorldspaceSection* ws = worldIndex.FindWorldspace(worldspaceId);
+	const WorldspaceSection* ws = worldspaceOverride ? worldspaceOverride : worldIndex.FindWorldspace(worldspaceId);
 	if (!ws || ws->lightPlacements.empty()) {
 		return false;
 	}

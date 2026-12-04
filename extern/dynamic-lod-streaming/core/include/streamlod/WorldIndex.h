@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "streamlod/DiskCache.h"
+#include "streamlod/GrassTypes.h"
 #include "streamlod/StaticObjectTypes.h"
 #include "streamlod/TerrainTypes.h"
 #include "streamlod/Types.h"
@@ -110,6 +111,17 @@ constexpr std::uint16_t Pulse = 1u << 1;
 constexpr std::uint16_t WarmFire = 1u << 2;
 } // namespace WorldLightFlags
 
+// TES4 WRLD::PNAM parent-worldspace sharing flags.
+namespace ParentUseFlags
+{
+inline constexpr std::uint16_t UseLandData = 0x0001u;
+inline constexpr std::uint16_t UseLodData = 0x0002u;
+inline constexpr std::uint16_t UseMapData = 0x0004u;
+inline constexpr std::uint16_t UseWaterData = 0x0008u;
+inline constexpr std::uint16_t UseClimateData = 0x0010u;
+inline constexpr std::uint16_t UseSkyCell = 0x0040u;
+} // namespace ParentUseFlags
+
 // Per-worldspace directory entry supporting lazy per-worldspace loading
 // (entering Tamriel does not upload Solstheim or Beyond Reach to VRAM).
 struct WorldspaceSection
@@ -118,6 +130,13 @@ struct WorldspaceSection
     std::string editorId;
     float defaultLandHeight = -2048.0f;
     float defaultWaterHeight = 0.0f;
+
+    // Milestone 6: Parent worldspace relationship (WRLD WNAM / PNAM / ONAM)
+    WorldspaceId parentWorldspaceId = kInvalidFormId;
+    std::uint16_t parentUseFlags = 0u;
+    bool hasDefaultHeights = false;
+    float parentMapScale = 1.0f;
+    Vec3 parentOffset{ 0.0f, 0.0f, 0.0f };
 
     // Milestone 1: Trees
     CellCoord minCell{};
@@ -150,13 +169,13 @@ struct WorldspaceSection
 };
 
 // In-memory and binary-serializable world index (`StreamLOD/world_index.bin`).
-// Version 3 stores M1 trees, M2 terrain LAND/LTEX/TXST, M3 static objects + MODS/MNAM/DNAM,
-// and M5 DOORs, standalone persistent disabled flags, exterior LIGH refs, distant VFX, and EDIDs.
+// Version 4 stores M1 trees, M2 terrain LAND/LTEX/TXST, M3 static objects + MODS/MNAM/DNAM,
+// M5 DOORs/lights/VFX/EDIDs, M6 WRLD parent WNAM/PNAM/ONAM + LTEX EDIDs, and M7 GRAS/LTEX::GNAM.
 class WorldIndex
 {
 public:
     static constexpr std::uint32_t kMagic = 0x58494C53u; // 'SLIX'
-    static constexpr std::uint32_t kFormatVersion = 3u;
+    static constexpr std::uint32_t kFormatVersion = 4u;
 
     ContentHash loadOrderFingerprint{};
     std::vector<IndexedBaseModel> models;
@@ -164,6 +183,8 @@ public:
     std::vector<StaticModelExtra> staticExtras;
     std::unordered_map<FormId, IndexedTextureSet> textureSets;
     std::unordered_map<FormId, IndexedLandTexture> landTextures;
+    // Milestone 7: Indexed GRAS records (sorted by FormId).
+    std::vector<GrassFormRecord> grassForms;
     std::vector<WorldspaceSection> worldspaces;
 
     // Sorts tree, static, VFX, and light placements by cell coordinate, builds contiguous
@@ -173,9 +194,18 @@ public:
     [[nodiscard]] const WorldspaceSection* FindWorldspace(WorldspaceId worldspaceId) const noexcept;
     [[nodiscard]] const WorldspaceSection* FindWorldspaceByEditorId(std::string_view editorId) const noexcept;
     [[nodiscard]] const StaticModelExtra* FindStaticExtra(std::uint32_t modelIndex) const noexcept;
+    [[nodiscard]] const GrassFormRecord* FindGrassForm(FormId formId) const noexcept;
+
+    // Milestone 6: Child-worldspace parent-LOD compositing helpers (WNAM / PNAM / ONAM).
+    [[nodiscard]] bool NeedsParentCompositing(FormId childWsId) const noexcept;
+    [[nodiscard]] const WorldspaceSection* ResolveParentWorldspace(
+        FormId childWsId,
+        Vec3& outTotalOffset) const noexcept;
+    [[nodiscard]] std::optional<WorldspaceSection> BuildCompositedWorldspace(FormId wsId) const;
 
     // Converts active tree placements in a worldspace into flat GPU instances ready for GpuCullPipeline.
     [[nodiscard]] std::vector<GpuInstanceData> BuildGpuInstances(WorldspaceId worldspaceId) const;
+    [[nodiscard]] std::vector<GpuInstanceData> BuildGpuInstances(const WorldspaceSection& ws) const;
 
     // Converts active static object placements in a worldspace into 64-byte GpuStaticInstanceData
     // records ready for CullStatics.cs.hlsl / StaticObject3D.hlsl. Optionally applies BOS rules.
@@ -183,10 +213,15 @@ public:
         WorldspaceId worldspaceId,
         const BosWorldspaceEvaluator* bosEval = nullptr,
         BosApplyStats* bosStats = nullptr) const;
+    [[nodiscard]] std::vector<GpuStaticInstanceData> BuildStaticGpuInstances(
+        const WorldspaceSection& ws,
+        const BosWorldspaceEvaluator* bosEval = nullptr,
+        BosApplyStats* bosStats = nullptr) const;
 
     // Converts active distant VFX placements in a worldspace into 64-byte GpuStaticInstanceData
     // records ready for CullStatics.cs.hlsl / DistantVfx.hlsl.
     [[nodiscard]] std::vector<GpuStaticInstanceData> BuildVfxGpuInstances(WorldspaceId worldspaceId) const;
+    [[nodiscard]] std::vector<GpuStaticInstanceData> BuildVfxGpuInstances(const WorldspaceSection& ws) const;
 
     // Atomic binary serialization / deserialization with CRC32 validation (LZ4-compressed landCells).
     [[nodiscard]] bool SaveToFile(const std::filesystem::path& path) const;

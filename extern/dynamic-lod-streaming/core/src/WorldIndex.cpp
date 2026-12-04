@@ -1,11 +1,13 @@
 #include "streamlod/WorldIndex.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <system_error>
+#include <unordered_set>
 
 #include "streamlod/BosSwapCatalog.h"
 #include "streamlod/Decompress.h"
@@ -679,6 +681,13 @@ void WorldIndex::FinalizeSpatialBuckets()
                 return a.cell < b.cell;
             });
     }
+
+    std::sort(
+        grassForms.begin(),
+        grassForms.end(),
+        [](const GrassFormRecord& a, const GrassFormRecord& b) {
+            return a.formId < b.formId;
+        });
 }
 
 const WorldspaceSection* WorldIndex::FindWorldspace(WorldspaceId worldspaceId) const noexcept
@@ -714,17 +723,323 @@ const StaticModelExtra* WorldIndex::FindStaticExtra(std::uint32_t modelIndex) co
     return nullptr;
 }
 
+const GrassFormRecord* WorldIndex::FindGrassForm(FormId formId) const noexcept
+{
+    for (const GrassFormRecord& gr : grassForms)
+    {
+        if (gr.formId == formId)
+        {
+            return &gr;
+        }
+    }
+    return nullptr;
+}
+
+const WorldspaceSection* WorldIndex::ResolveParentWorldspace(
+    FormId childWsId,
+    Vec3& outTotalOffset) const noexcept
+{
+    outTotalOffset = { 0.0f, 0.0f, 0.0f };
+    const WorldspaceSection* cur = FindWorldspace(childWsId);
+    if (!cur)
+    {
+        return nullptr;
+    }
+
+    constexpr std::size_t kMaxParentDepth = 16u;
+    std::array<FormId, kMaxParentDepth> visited{};
+    std::size_t visitedCount = 0u;
+    visited[visitedCount++] = cur->worldspaceId;
+
+    const WorldspaceSection* resolved = nullptr;
+    Vec3 accumOffset{ 0.0f, 0.0f, 0.0f };
+
+    while ((cur->parentUseFlags & (ParentUseFlags::UseLandData | ParentUseFlags::UseLodData)) != 0u &&
+           cur->parentWorldspaceId != kInvalidFormId)
+    {
+        const FormId nextId = cur->parentWorldspaceId;
+        for (std::size_t i = 0u; i < visitedCount; ++i)
+        {
+            if (visited[i] == nextId)
+            {
+                // Cycle guard: abort safely without infinite loop.
+                outTotalOffset = { 0.0f, 0.0f, 0.0f };
+                return nullptr;
+            }
+        }
+        if (visitedCount >= kMaxParentDepth)
+        {
+            outTotalOffset = { 0.0f, 0.0f, 0.0f };
+            return nullptr;
+        }
+
+        const WorldspaceSection* parent = FindWorldspace(nextId);
+        if (!parent)
+        {
+            break;
+        }
+        accumOffset = accumOffset + cur->parentOffset;
+        visited[visitedCount++] = parent->worldspaceId;
+        resolved = parent;
+        cur = parent;
+    }
+
+    if (resolved)
+    {
+        outTotalOffset = accumOffset;
+    }
+    return resolved;
+}
+
+bool WorldIndex::NeedsParentCompositing(FormId childWsId) const noexcept
+{
+    Vec3 offset{};
+    return ResolveParentWorldspace(childWsId, offset) != nullptr;
+}
+
+std::optional<WorldspaceSection> WorldIndex::BuildCompositedWorldspace(FormId wsId) const
+{
+    const WorldspaceSection* child = FindWorldspace(wsId);
+    if (!child)
+    {
+        return std::nullopt;
+    }
+
+    Vec3 totalOffset{};
+    if (!ResolveParentWorldspace(wsId, totalOffset))
+    {
+        return *child;
+    }
+
+    const WorldspaceSection* directParent = FindWorldspace(child->parentWorldspaceId);
+    if (!directParent)
+    {
+        return *child;
+    }
+
+    std::optional<WorldspaceSection> parentStorage;
+    const WorldspaceSection* parent = directParent;
+    if (NeedsParentCompositing(directParent->worldspaceId))
+    {
+        parentStorage = BuildCompositedWorldspace(directParent->worldspaceId);
+        if (!parentStorage)
+        {
+            return *child;
+        }
+        parent = &(*parentStorage);
+    }
+
+    const Vec3 stepOffset = child->parentOffset;
+
+    WorldspaceSection out{};
+    out.worldspaceId = child->worldspaceId;
+    out.editorId = child->editorId;
+    out.defaultLandHeight = child->defaultLandHeight;
+    out.defaultWaterHeight = child->defaultWaterHeight;
+    out.parentWorldspaceId = child->parentWorldspaceId;
+    out.parentUseFlags = child->parentUseFlags;
+    out.hasDefaultHeights = child->hasDefaultHeights;
+    out.parentMapScale = child->parentMapScale;
+    out.parentOffset = child->parentOffset;
+
+    if ((child->parentUseFlags & ParentUseFlags::UseLandData) != 0u || !child->hasDefaultHeights)
+    {
+        out.defaultLandHeight = parent->defaultLandHeight - stepOffset.z;
+    }
+    if ((child->parentUseFlags & ParentUseFlags::UseWaterData) != 0u || !child->hasDefaultHeights)
+    {
+        out.defaultWaterHeight = parent->defaultWaterHeight - stepOffset.z;
+    }
+
+    // Build child occupied cell set (derived from child landCells, cells, staticCells, vfxCells;
+    // falls back to placement positions if spatial buckets have not yet been finalized).
+    std::unordered_set<CellCoord, CellCoordHash> childOccupiedCells;
+    std::unordered_set<CellCoord, CellCoordHash> childLandCoords;
+    childOccupiedCells.reserve(
+        child->landCells.size() + child->cells.size() + child->staticCells.size() + child->vfxCells.size() + 64u);
+    childLandCoords.reserve(child->landCells.size() + 16u);
+
+    for (const LandCellData& lc : child->landCells)
+    {
+        childOccupiedCells.insert(lc.cell);
+        childLandCoords.insert(lc.cell);
+    }
+    if (!child->cells.empty())
+    {
+        for (const WorldCellBucket& b : child->cells)
+        {
+            childOccupiedCells.insert(b.cell);
+        }
+    }
+    else
+    {
+        for (const WorldPlacement& p : child->placements)
+        {
+            childOccupiedCells.insert(WorldToCell(p.position));
+        }
+    }
+    if (!child->staticCells.empty())
+    {
+        for (const WorldCellBucket& b : child->staticCells)
+        {
+            childOccupiedCells.insert(b.cell);
+        }
+    }
+    else
+    {
+        for (const WorldPlacement& p : child->staticPlacements)
+        {
+            childOccupiedCells.insert(WorldToCell(p.position));
+        }
+    }
+    if (!child->vfxCells.empty())
+    {
+        for (const WorldCellBucket& b : child->vfxCells)
+        {
+            childOccupiedCells.insert(b.cell);
+        }
+    }
+    else
+    {
+        for (const WorldPlacement& p : child->vfxPlacements)
+        {
+            childOccupiedCells.insert(WorldToCell(p.position));
+        }
+    }
+
+    // 1. Composite LAND cells: shifted parent LAND outside child LAND coords + child LAND stamped on top.
+    const std::int32_t cellShiftX = static_cast<std::int32_t>(std::lround(stepOffset.x * kInvCellSize));
+    const std::int32_t cellShiftY = static_cast<std::int32_t>(std::lround(stepOffset.y * kInvCellSize));
+    const bool hasZShift = std::abs(stepOffset.z) > 1e-6f;
+
+    out.landCells.reserve(parent->landCells.size() + child->landCells.size());
+    for (const LandCellData& plc : parent->landCells)
+    {
+        const CellCoord shiftedCoord{ plc.cell.x - cellShiftX, plc.cell.y - cellShiftY };
+        if (childLandCoords.contains(shiftedCoord))
+        {
+            continue;
+        }
+        LandCellData copy = plc;
+        copy.cell = shiftedCoord;
+        if (hasZShift)
+        {
+            if (copy.hasHeights)
+            {
+                for (float& h : copy.heights)
+                {
+                    h -= stepOffset.z;
+                }
+            }
+            if (std::isfinite(copy.waterHeight))
+            {
+                copy.waterHeight -= stepOffset.z;
+            }
+        }
+        out.landCells.push_back(std::move(copy));
+    }
+    for (const LandCellData& clc : child->landCells)
+    {
+        out.landCells.push_back(clc);
+    }
+    std::sort(
+        out.landCells.begin(),
+        out.landCells.end(),
+        [](const LandCellData& a, const LandCellData& b) {
+            return a.cell < b.cell;
+        });
+
+    // 2. Composite trees, statics, VFX: exclude parent placements inside child occupied cells, then stamp child.
+    auto compositePlacements = [&](const std::vector<WorldPlacement>& parentSrc,
+                                   const std::vector<WorldPlacement>& childSrc,
+                                   std::vector<WorldPlacement>& dst) {
+        dst.reserve(parentSrc.size() + childSrc.size());
+        for (const WorldPlacement& pl : parentSrc)
+        {
+            const Vec3 shiftedPos = pl.position - stepOffset;
+            const CellCoord shiftedCell = WorldToCell(shiftedPos);
+            if (childOccupiedCells.contains(shiftedCell))
+            {
+                continue;
+            }
+            WorldPlacement copy = pl;
+            copy.position = shiftedPos;
+            copy.cell = shiftedCell;
+            dst.push_back(copy);
+        }
+        dst.insert(dst.end(), childSrc.begin(), childSrc.end());
+    };
+
+    compositePlacements(parent->placements, child->placements, out.placements);
+    compositePlacements(parent->staticPlacements, child->staticPlacements, out.staticPlacements);
+    compositePlacements(parent->vfxPlacements, child->vfxPlacements, out.vfxPlacements);
+
+    // 3. Composite exterior lights.
+    out.lightPlacements.reserve(parent->lightPlacements.size() + child->lightPlacements.size());
+    for (const WorldLightPlacement& lp : parent->lightPlacements)
+    {
+        const Vec3 shiftedPos = lp.position - stepOffset;
+        const CellCoord shiftedCell = WorldToCell(shiftedPos);
+        if (childOccupiedCells.contains(shiftedCell))
+        {
+            continue;
+        }
+        WorldLightPlacement copy = lp;
+        copy.position = shiftedPos;
+        copy.cell = shiftedCell;
+        out.lightPlacements.push_back(copy);
+    }
+    out.lightPlacements.insert(
+        out.lightPlacements.end(),
+        child->lightPlacements.begin(),
+        child->lightPlacements.end());
+
+    // 4. Re-bucket trees, statics, VFX, and sort lights cleanly.
+    FinalizePlacementList(out.placements, out.cells, out.minCell, out.maxCell);
+    FinalizePlacementList(out.staticPlacements, out.staticCells, out.staticMinCell, out.staticMaxCell);
+    FinalizePlacementList(out.vfxPlacements, out.vfxCells, out.vfxMinCell, out.vfxMaxCell);
+
+    for (WorldLightPlacement& lp : out.lightPlacements)
+    {
+        lp.cell = WorldToCell(lp.position);
+    }
+    std::sort(
+        out.lightPlacements.begin(),
+        out.lightPlacements.end(),
+        [](const WorldLightPlacement& a, const WorldLightPlacement& b) {
+            if (a.cell != b.cell)
+            {
+                return a.cell < b.cell;
+            }
+            return a.refFormId < b.refFormId;
+        });
+
+    return out;
+}
+
 std::vector<GpuInstanceData> WorldIndex::BuildGpuInstances(WorldspaceId worldspaceId) const
 {
-    std::vector<GpuInstanceData> out;
+    if (NeedsParentCompositing(worldspaceId))
+    {
+        if (const auto composited = BuildCompositedWorldspace(worldspaceId))
+        {
+            return BuildGpuInstances(*composited);
+        }
+        return {};
+    }
     const WorldspaceSection* ws = FindWorldspace(worldspaceId);
     if (!ws)
     {
-        return out;
+        return {};
     }
+    return BuildGpuInstances(*ws);
+}
 
-    out.reserve(ws->placements.size());
-    for (const WorldPlacement& pl : ws->placements)
+std::vector<GpuInstanceData> WorldIndex::BuildGpuInstances(const WorldspaceSection& ws) const
+{
+    std::vector<GpuInstanceData> out;
+    out.reserve(ws.placements.size());
+    for (const WorldPlacement& pl : ws.placements)
     {
         if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u)
         {
@@ -785,17 +1100,32 @@ std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
     const BosWorldspaceEvaluator* bosEval,
     BosApplyStats* bosStats) const
 {
-    std::vector<GpuStaticInstanceData> out;
+    if (NeedsParentCompositing(worldspaceId))
+    {
+        if (const auto composited = BuildCompositedWorldspace(worldspaceId))
+        {
+            return BuildStaticGpuInstances(*composited, bosEval, bosStats);
+        }
+        return {};
+    }
     const WorldspaceSection* ws = FindWorldspace(worldspaceId);
     if (!ws)
     {
-        return out;
+        return {};
     }
+    return BuildStaticGpuInstances(*ws, bosEval, bosStats);
+}
 
-    out.reserve(ws->staticPlacements.size());
+std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
+    const WorldspaceSection& ws,
+    const BosWorldspaceEvaluator* bosEval,
+    BosApplyStats* bosStats) const
+{
+    std::vector<GpuStaticInstanceData> out;
+    out.reserve(ws.staticPlacements.size());
     const bool applyBos = bosEval && !bosEval->Empty();
 
-    for (const WorldPlacement& rawPl : ws->staticPlacements)
+    for (const WorldPlacement& rawPl : ws.staticPlacements)
     {
         WorldPlacement pl = rawPl;
         if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u)
@@ -875,15 +1205,27 @@ std::vector<GpuStaticInstanceData> WorldIndex::BuildStaticGpuInstances(
 
 std::vector<GpuStaticInstanceData> WorldIndex::BuildVfxGpuInstances(WorldspaceId worldspaceId) const
 {
-    std::vector<GpuStaticInstanceData> out;
+    if (NeedsParentCompositing(worldspaceId))
+    {
+        if (const auto composited = BuildCompositedWorldspace(worldspaceId))
+        {
+            return BuildVfxGpuInstances(*composited);
+        }
+        return {};
+    }
     const WorldspaceSection* ws = FindWorldspace(worldspaceId);
     if (!ws)
     {
-        return out;
+        return {};
     }
+    return BuildVfxGpuInstances(*ws);
+}
 
-    out.reserve(ws->vfxPlacements.size());
-    for (const WorldPlacement& pl : ws->vfxPlacements)
+std::vector<GpuStaticInstanceData> WorldIndex::BuildVfxGpuInstances(const WorldspaceSection& ws) const
+{
+    std::vector<GpuStaticInstanceData> out;
+    out.reserve(ws.vfxPlacements.size());
+    for (const WorldPlacement& pl : ws.vfxPlacements)
     {
         if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u)
         {
@@ -1015,10 +1357,46 @@ bool WorldIndex::SaveToFile(const std::filesystem::path& path) const
             writer.WritePod(lt->friction);
             writer.WritePod(lt->restitution);
             writer.WritePod(lt->specularExponent);
+            writer.WriteString(lt->editorId);
+            writer.WritePod(static_cast<std::uint32_t>(lt->grassFormIds.size()));
+            for (const FormId gfid : lt->grassFormIds)
+            {
+                writer.WritePod(gfid);
+            }
         }
     }
 
-    // 5. Worldspace sections
+    // 5. GrassFormRecord array (Milestone 7, sorted by FormId for deterministic output)
+    {
+        std::vector<const GrassFormRecord*> sortedGrass;
+        sortedGrass.reserve(grassForms.size());
+        for (const GrassFormRecord& gr : grassForms)
+        {
+            sortedGrass.push_back(&gr);
+        }
+        std::sort(sortedGrass.begin(), sortedGrass.end(), [](const auto* a, const auto* b) {
+            return a->formId < b->formId;
+        });
+        writer.WritePod(static_cast<std::uint32_t>(sortedGrass.size()));
+        for (const GrassFormRecord* gr : sortedGrass)
+        {
+            writer.WritePod(gr->formId);
+            writer.WriteString(gr->editorId);
+            writer.WriteString(gr->modelPath);
+            writer.WritePod(gr->density);
+            writer.WritePod(gr->minSlope);
+            writer.WritePod(gr->maxSlope);
+            writer.WritePod(gr->unitsFromWater);
+            writer.WritePod(gr->unitsFromWaterType);
+            writer.WritePod(gr->posRange);
+            writer.WritePod(gr->heightRange);
+            writer.WritePod(gr->colorRange);
+            writer.WritePod(gr->wavePeriod);
+            writer.WritePod(gr->flags);
+        }
+    }
+
+    // 6. Worldspace sections
     writer.WritePod(static_cast<std::uint32_t>(worldspaces.size()));
     for (const WorldspaceSection& ws : worldspaces)
     {
@@ -1026,6 +1404,11 @@ bool WorldIndex::SaveToFile(const std::filesystem::path& path) const
         writer.WriteString(ws.editorId);
         writer.WritePod(ws.defaultLandHeight);
         writer.WritePod(ws.defaultWaterHeight);
+        writer.WritePod(ws.parentWorldspaceId);
+        writer.WritePod(ws.parentUseFlags);
+        writer.WritePod(static_cast<std::uint8_t>(ws.hasDefaultHeights ? 1u : 0u));
+        writer.WritePod(ws.parentMapScale);
+        writer.WritePod(ws.parentOffset);
 
         // Trees
         writer.WritePod(ws.minCell);
@@ -1303,18 +1686,57 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
     for (std::uint32_t i = 0u; i < ltexCount; ++i)
     {
         IndexedLandTexture lt{};
+        std::uint32_t grassIdCount = 0u;
         if (!reader.ReadPod(lt.formId) ||
             !reader.ReadPod(lt.textureSetFormId) ||
             !reader.ReadPod(lt.friction) ||
             !reader.ReadPod(lt.restitution) ||
-            !reader.ReadPod(lt.specularExponent))
+            !reader.ReadPod(lt.specularExponent) ||
+            !reader.ReadString(lt.editorId) ||
+            !reader.ReadPod(grassIdCount) ||
+            grassIdCount > 10000u)
         {
             return std::nullopt;
         }
-        idx.landTextures.emplace(lt.formId, lt);
+        lt.grassFormIds.resize(grassIdCount);
+        for (FormId& gfid : lt.grassFormIds)
+        {
+            if (!reader.ReadPod(gfid))
+            {
+                return std::nullopt;
+            }
+        }
+        idx.landTextures.emplace(lt.formId, std::move(lt));
     }
 
-    // 5. Worldspace sections
+    // 5. GrassFormRecord array (Milestone 7)
+    std::uint32_t grassCount = 0u;
+    if (!reader.ReadPod(grassCount) || grassCount > 500000u)
+    {
+        return std::nullopt;
+    }
+    idx.grassForms.resize(grassCount);
+    for (GrassFormRecord& gr : idx.grassForms)
+    {
+        if (!reader.ReadPod(gr.formId) ||
+            !reader.ReadString(gr.editorId) ||
+            !reader.ReadString(gr.modelPath) ||
+            !reader.ReadPod(gr.density) ||
+            !reader.ReadPod(gr.minSlope) ||
+            !reader.ReadPod(gr.maxSlope) ||
+            !reader.ReadPod(gr.unitsFromWater) ||
+            !reader.ReadPod(gr.unitsFromWaterType) ||
+            !reader.ReadPod(gr.posRange) ||
+            !reader.ReadPod(gr.heightRange) ||
+            !reader.ReadPod(gr.colorRange) ||
+            !reader.ReadPod(gr.wavePeriod) ||
+            !reader.ReadPod(gr.flags))
+        {
+            return std::nullopt;
+        }
+    }
+
+    // 6. Worldspace sections
     std::uint32_t wsCount = 0u;
     if (!reader.ReadPod(wsCount) || wsCount > 100000u)
     {
@@ -1387,10 +1809,16 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
 
     for (WorldspaceSection& ws : idx.worldspaces)
     {
+        std::uint8_t hasDefHeightsByte = 0u;
         if (!reader.ReadPod(ws.worldspaceId) ||
             !reader.ReadString(ws.editorId) ||
             !reader.ReadPod(ws.defaultLandHeight) ||
             !reader.ReadPod(ws.defaultWaterHeight) ||
+            !reader.ReadPod(ws.parentWorldspaceId) ||
+            !reader.ReadPod(ws.parentUseFlags) ||
+            !reader.ReadPod(hasDefHeightsByte) ||
+            !reader.ReadPod(ws.parentMapScale) ||
+            !reader.ReadPod(ws.parentOffset) ||
             !reader.ReadPod(ws.minCell) ||
             !reader.ReadPod(ws.maxCell) ||
             !readCells(ws.cells) ||
@@ -1408,6 +1836,7 @@ std::optional<WorldIndex> WorldIndex::LoadFromFile(const std::filesystem::path& 
         {
             return std::nullopt;
         }
+        ws.hasDefaultHeights = (hasDefHeightsByte != 0u);
     }
 
     if (!reader.AtEnd())

@@ -23,6 +23,7 @@
 #include "streamlod/BsaArchive.h"
 #include "streamlod/DiskCache.h"
 #include "streamlod/PbrCatalog.h"
+#include "streamlod/SeasonSwapCatalog.h"
 #include "streamlod/TerrainBuilder.h"
 #include "streamlod/TerrainTypes.h"
 #include "streamlod/Types.h"
@@ -265,7 +266,10 @@ public:
 		WorldspaceId worldspaceId,
 		std::shared_ptr<const VirtualFileSystem> vfs,
 		std::shared_ptr<const TruePbrCatalog> pbrCatalog,
-		const TerrainConfig& config = {});
+		const TerrainConfig& config = {},
+		bool allowParentCompositing = true,
+		std::shared_ptr<const SeasonSwapCatalog> seasonCatalog = nullptr,
+		Season activeSeason = Season::Default);
 
 	// Convenience overload when caller already has a built/loaded WorldTerrainAtlas.
 	bool BeginWorldspaceFromAtlas(
@@ -290,7 +294,23 @@ public:
 	[[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
 	[[nodiscard]] bool IsAtlasReady() const noexcept { return atlasReady_.load(std::memory_order_acquire); }
 	[[nodiscard]] WorldspaceId GetActiveWorldspaceId() const noexcept { return activeWorldspaceId_; }
+	[[nodiscard]] std::uint64_t GetAtlasUploadGeneration() const noexcept { return atlasUploadGeneration_.load(std::memory_order_acquire); }
 	[[nodiscard]] TerrainStats GetStats() const;
+
+	// M6 Coverage-aware suppression query (O(cells in box), safe on render thread when IsAtlasReady()):
+	// Returns fraction [0..1] of cells overlapping [minX..maxX, minY..maxY] that have valid LAND data.
+	[[nodiscard]] float GetLandCoverageFraction(float minX, float minY, float maxX, float maxY) const noexcept;
+	[[nodiscard]] bool HasLandAtCell(std::int32_t cellX, std::int32_t cellY) const noexcept;
+
+	// M6 Live TerrainShadows heightmap feed (North-at-top R16_UNORM <= 2048px) & M7 Distant Grass SRVs.
+	[[nodiscard]] const WorldTerrainAtlas& GetAtlasMeta() const noexcept { return atlasMeta_; }
+	[[nodiscard]] ID3D11Texture2D* GetTerrainShadowsHeightmap() const noexcept { return texTerrainShadowsHeight_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetHeightmapSRV() const noexcept { return srvHeightmap_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetWorldNormalSRV() const noexcept { return srvWorldNormal_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetVertexColorSRV() const noexcept { return srvVertexColor_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetQuadPalettesSRV() const noexcept { return srvQuadPalettes_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetSplatWeightsSRV() const noexcept { return srvSplatWeights_.get(); }
+	[[nodiscard]] ID3D11ShaderResourceView* GetMacroAlbedoSRV() const noexcept { return macroAtlas_.albedoSRV.get(); }
 
 private:
 	enum class MaterialLoadState : std::uint8_t
@@ -586,6 +606,11 @@ private:
 	winrt::com_ptr<ID3D11ShaderResourceView> srvVertexColor_;
 	winrt::com_ptr<ID3D11Texture2D> texSplatWeights_;
 	winrt::com_ptr<ID3D11ShaderResourceView> srvSplatWeights_;
+	winrt::com_ptr<ID3D11Texture2D> texQuadPalettes_;
+	winrt::com_ptr<ID3D11ShaderResourceView> srvQuadPalettes_;
+	winrt::com_ptr<ID3D11Texture2D> texTerrainShadowsHeight_; // North-at-top R16_UNORM (<= 2048px) for live TerrainShadows
+	std::vector<std::uint8_t> landCellMask_;                  // Compact per-cell LAND validity mask for O(1) coverage queries
+	std::atomic<std::uint64_t> atlasUploadGeneration_{ 0u };
 
 	// Per-tile (2x2 cells) min/max height bounds for tight 3D clipmap sector frustum culling
 	std::uint32_t boundsGridW_ = 0u;

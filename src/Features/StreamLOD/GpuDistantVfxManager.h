@@ -106,7 +106,8 @@ public:
 		std::shared_ptr<const VirtualFileSystem> vfs,
 		const WorldIndex& worldIndex,
 		WorldspaceId worldspaceId,
-		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr);
+		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr,
+		const WorldspaceSection* worldspaceOverride = nullptr);
 
 	// Drains budgeted ready VFX mesh uploads and polls live EnableParent/disabled bits.
 	bool Tick(ID3D11Device* device, ID3D11DeviceContext* ctx, float currentTimer, std::uint32_t maxUploads = 4u);

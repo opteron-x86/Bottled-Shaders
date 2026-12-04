@@ -78,7 +78,8 @@ public:
 	bool BeginWorldspace(
 		ID3D11Device* device,
 		const WorldIndex& worldIndex,
-		WorldspaceId worldspaceId);
+		WorldspaceId worldspaceId,
+		const WorldspaceSection* worldspaceOverride = nullptr);
 
 	void UpdateVisibilityBitset(ID3D11DeviceContext* ctx, bool forceAll = false);
 

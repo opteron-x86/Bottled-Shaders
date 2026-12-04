@@ -726,6 +726,10 @@ void GpuTerrainManager::Release()
 	texVertexColor_ = nullptr;
 	srvSplatWeights_ = nullptr;
 	texSplatWeights_ = nullptr;
+	srvQuadPalettes_ = nullptr;
+	texQuadPalettes_ = nullptr;
+	texTerrainShadowsHeight_ = nullptr;
+	landCellMask_.clear();
 
 	fullGridMesh_.indexBuf = nullptr;
 	fullGridMesh_.sectors.clear();
@@ -837,7 +841,10 @@ bool GpuTerrainManager::BeginWorldspace(
 	WorldspaceId worldspaceId,
 	std::shared_ptr<const VirtualFileSystem> vfs,
 	std::shared_ptr<const TruePbrCatalog> pbrCatalog,
-	const TerrainConfig& config)
+	const TerrainConfig& config,
+	bool allowParentCompositing,
+	std::shared_ptr<const SeasonSwapCatalog> seasonCatalog,
+	Season activeSeason)
 {
 	if (!device || !worldIndex || worldspaceId == kInvalidFormId) {
 		return false;
@@ -875,7 +882,8 @@ bool GpuTerrainManager::BeginWorldspace(
 	}
 
 	const WorldspaceSection* ws = worldIndex->FindWorldspace(worldspaceId);
-	if (!ws || ws->landCells.empty()) {
+	const bool willCompositeParent = allowParentCompositing && worldIndex->NeedsParentCompositing(worldspaceId);
+	if (!ws || (ws->landCells.empty() && !willCompositeParent)) {
 		logger::info("[StreamLOD] M2 Worldspace 0x{:08X} has no LAND cells; GPU terrain idle", worldspaceId);
 		return false;
 	}
@@ -884,14 +892,21 @@ bool GpuTerrainManager::BeginWorldspace(
 	buildOpts.samplesPerCell = config_.atlasSamplesPerCell;
 
 	const std::filesystem::path ddcRoot = config_.ddcRoot;
+	const std::string wsEdid = ws->editorId;
 	atlasBuilding_.store(true, std::memory_order_release);
 
 	// Launch texture streamer worker & async WorldTerrainAtlas DDC/build worker.
 	texWorker_ = std::jthread([this](std::stop_token st) { TexWorkerLoop(st); });
-	atlasWorker_ = std::jthread([this, newGen, worldIndex, worldspaceId, pbrCatalog, buildOpts, ddcRoot](std::stop_token st) {
+	atlasWorker_ = std::jthread([this, newGen, worldIndex, worldspaceId, wsEdid, pbrCatalog, buildOpts, ddcRoot, willCompositeParent, seasonCatalog, activeSeason](std::stop_token st) {
 		const auto t0 = std::chrono::steady_clock::now();
 		DiskCache localCache(ddcRoot, WorldTerrainAtlas::kFormatVersion);
-		const ContentHash key = TerrainBuilder::ComputeAtlasCacheKey(worldIndex->loadOrderFingerprint, worldspaceId, buildOpts);
+		ContentHash key = TerrainBuilder::ComputeAtlasCacheKey(worldIndex->loadOrderFingerprint, worldspaceId, buildOpts);
+		if (willCompositeParent) {
+			ContentHasher kh;
+			kh.Update(key.bytes);
+			kh.Update(std::string_view("m6_parent_composite_v1"));
+			key = kh.Finalize();
+		}
 
 		std::optional<WorldTerrainAtlas> atlasOpt;
 		bool fromCache = false;
@@ -905,13 +920,97 @@ bool GpuTerrainManager::BeginWorldspace(
 		}
 
 		if (!atlasOpt && !st.stop_requested()) {
-			atlasOpt = TerrainBuilder::BuildWorldTerrain(*worldIndex, worldspaceId, pbrCatalog.get(), buildOpts);
+			if (!willCompositeParent && worldIndex->NeedsParentCompositing(worldspaceId)) {
+				if (const auto* rawWs = worldIndex->FindWorldspace(worldspaceId)) {
+					WorldIndex tempSingle;
+					tempSingle.textureSets = worldIndex->textureSets;
+					tempSingle.landTextures = worldIndex->landTextures;
+					WorldspaceSection copy = *rawWs;
+					copy.parentWorldspaceId = kInvalidFormId;
+					copy.parentUseFlags = 0u;
+					tempSingle.worldspaces.push_back(std::move(copy));
+					atlasOpt = TerrainBuilder::BuildWorldTerrain(tempSingle, worldspaceId, pbrCatalog.get(), buildOpts);
+				}
+			} else {
+				atlasOpt = TerrainBuilder::BuildWorldTerrain(*worldIndex, worldspaceId, pbrCatalog.get(), buildOpts);
+			}
 			if (atlasOpt && atlasOpt->IsValid() && !st.stop_requested()) {
 				if (!TerrainBuilder::SaveAtlasToDiskCache(localCache, key, *atlasOpt)) {
 					if (!warnedDdcWriteFail_.exchange(true, std::memory_order_relaxed)) {
 						logger::warn("[StreamLOD] M2 Failed to write terrain atlas DDC to '{}'", PathToUtf8(ddcRoot));
 					}
 				}
+			}
+		}
+
+		// M6 Seasons of Skyrim: apply runtime LTEX seasonal material texture swaps in-memory
+		// without needing separate seasonal .trn disk caches!
+		if (atlasOpt && atlasOpt->IsValid() && !st.stop_requested() &&
+			seasonCatalog && activeSeason != Season::Default && seasonCatalog->RuleCount() > 0u) {
+			std::unordered_map<std::string, FormId> ltexByEdid;
+			ltexByEdid.reserve(worldIndex->landTextures.size());
+			for (const auto& [fid, lt] : worldIndex->landTextures) {
+				if (!lt.editorId.empty()) {
+					std::string lo = lt.editorId;
+					std::transform(lo.begin(), lo.end(), lo.begin(),
+						[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+					ltexByEdid.emplace(std::move(lo), fid);
+				}
+			}
+
+			std::uint32_t swappedMats = 0u;
+			for (TerrainLayerMaterial& mat : atlasOpt->materials) {
+				auto itLt = worldIndex->landTextures.find(mat.landTextureFormId);
+				const std::string_view origEdid = (itLt != worldIndex->landTextures.end()) ? std::string_view(itLt->second.editorId) : std::string_view{};
+				const auto swap = seasonCatalog->ResolveFormSwap(activeSeason, mat.landTextureFormId, origEdid, wsEdid);
+				if (!swap || swap->remove) {
+					continue;
+				}
+				FormId targetLtexId = swap->targetFormId;
+				if (targetLtexId == kInvalidFormId && !swap->targetEditorId.empty()) {
+					std::string lo = swap->targetEditorId;
+					std::transform(lo.begin(), lo.end(), lo.begin(),
+						[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+					if (auto it = ltexByEdid.find(lo); it != ltexByEdid.end()) {
+						targetLtexId = it->second;
+					}
+				}
+				if (targetLtexId == kInvalidFormId || targetLtexId == mat.landTextureFormId) {
+					continue;
+				}
+				const auto itTarget = worldIndex->landTextures.find(targetLtexId);
+				if (itTarget == worldIndex->landTextures.end()) {
+					continue;
+				}
+				const auto itTxst = worldIndex->textureSets.find(itTarget->second.textureSetFormId);
+				if (itTxst == worldIndex->textureSets.end() || itTxst->second.diffusePath.empty()) {
+					continue;
+				}
+				mat.landTextureFormId = targetLtexId;
+				mat.diffusePath = itTxst->second.diffusePath;
+				mat.normalPath = itTxst->second.normalPath;
+				mat.rmaosPath = itTxst->second.rmaosOrSpecPath;
+				mat.isTruePbr = false;
+				mat.roughnessScale = 1.0f;
+				mat.roughnessOffset = 0.0f;
+				if (pbrCatalog) {
+					if (const TruePbrRule* rule = pbrCatalog->Match(mat.diffusePath)) {
+						mat.isTruePbr = true;
+						if (!rule->diffusePath.empty()) mat.diffusePath = rule->diffusePath;
+						if (!rule->normalPath.empty()) mat.normalPath = rule->normalPath;
+						if (!rule->rmaosPath.empty()) mat.rmaosPath = rule->rmaosPath;
+						mat.roughnessScale = rule->roughnessScale;
+						mat.roughnessOffset = rule->roughnessOffset;
+					}
+				}
+				++swappedMats;
+			}
+			if (swappedMats > 0u) {
+				logger::info(
+					"[StreamLOD] M6 Seasons ({}): swapped {} terrain LTEX materials for 0x{:08X}",
+					SeasonDisplayName(activeSeason),
+					swappedMats,
+					worldspaceId);
 			}
 		}
 
@@ -1153,6 +1252,96 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 		return false;
 	}
 
+	// M7: Upload quad palette table (DXGI_FORMAT_R16G16B16A16_UINT) for GPU distant grass LTEX lookup.
+	texQuadPalettes_ = nullptr;
+	srvQuadPalettes_ = nullptr;
+	if (atlas.quadsX > 0u && atlas.quadsY > 0u &&
+		atlas.quadPalettes.size() == static_cast<std::size_t>(atlas.quadsX) * atlas.quadsY) {
+		(void)uploadTex2D(
+			atlas.quadsX,
+			atlas.quadsY,
+			DXGI_FORMAT_R16G16B16A16_UINT,
+			atlas.quadPalettes.data(),
+			atlas.quadsX * static_cast<std::uint32_t>(sizeof(TerrainQuadPalette)),
+			"StreamLOD::TerrainQuadPalettes",
+			texQuadPalettes_,
+			srvQuadPalettes_);
+	}
+
+	// M6: Build compact per-cell LAND validity mask (1 byte/cell) for O(1) coverage-aware
+	// vanilla .btr/.bto/.btt suppression (preserves borderlands on partial-LAND worlds like BSHeartland!).
+	{
+		const std::uint32_t cxCount = atlas.CellsX();
+		const std::uint32_t cyCount = atlas.CellsY();
+		landCellMask_.assign(static_cast<std::size_t>(cxCount) * cyCount, 0u);
+		for (std::uint32_t ly = 0u; ly < cyCount; ++ly) {
+			const std::int32_t cellY = atlas.minCell.y + static_cast<std::int32_t>(ly);
+			for (std::uint32_t lx = 0u; lx < cxCount; ++lx) {
+				const std::int32_t cellX = atlas.minCell.x + static_cast<std::int32_t>(lx);
+				if (atlas.HasLandAtCell(cellX, cellY)) {
+					landCellMask_[static_cast<std::size_t>(ly) * cxCount + lx] = 1u;
+				}
+			}
+		}
+	}
+
+	// M6: Build compact North-at-top R16_UNORM heightmap (<= 2048px max dim) for live TerrainShadows feed.
+	texTerrainShadowsHeight_ = nullptr;
+	if (atlas.width >= 2u && atlas.height >= 2u && !atlas.heightU16.empty()) {
+		constexpr std::uint32_t kMaxShadowDim = 2048u;
+		const std::uint32_t maxDim = std::max(atlas.width, atlas.height);
+		const std::uint32_t dsW = (maxDim > kMaxShadowDim)
+			? std::max(2u, static_cast<std::uint32_t>((static_cast<std::uint64_t>(atlas.width) * kMaxShadowDim) / maxDim))
+			: atlas.width;
+		const std::uint32_t dsH = (maxDim > kMaxShadowDim)
+			? std::max(2u, static_cast<std::uint32_t>((static_cast<std::uint64_t>(atlas.height) * kMaxShadowDim) / maxDim))
+			: atlas.height;
+
+		std::vector<std::uint16_t> northTopH(static_cast<std::size_t>(dsW) * dsH, 0u);
+		const double scaleX = static_cast<double>(atlas.width - 1u) / static_cast<double>(dsW - 1u);
+		const double scaleY = static_cast<double>(atlas.height - 1u) / static_cast<double>(dsH - 1u);
+		for (std::uint32_t y = 0u; y < dsH; ++y) {
+			// Flip Y: row 0 = North (srcY = atlas.height - 1), row dsH-1 = South (srcY = 0)
+			const double srcYf = static_cast<double>(atlas.height - 1u) - static_cast<double>(y) * scaleY;
+			const std::uint32_t sy0 = static_cast<std::uint32_t>(std::clamp(std::floor(srcYf), 0.0, static_cast<double>(atlas.height - 1u)));
+			const std::uint32_t sy1 = std::min(atlas.height - 1u, sy0 + 1u);
+			const double fy = std::clamp(srcYf - static_cast<double>(sy0), 0.0, 1.0);
+			const std::size_t row0 = static_cast<std::size_t>(sy0) * atlas.width;
+			const std::size_t row1 = static_cast<std::size_t>(sy1) * atlas.width;
+			const std::size_t dstRow = static_cast<std::size_t>(y) * dsW;
+
+			for (std::uint32_t x = 0u; x < dsW; ++x) {
+				const double srcXf = static_cast<double>(x) * scaleX;
+				const std::uint32_t sx0 = static_cast<std::uint32_t>(std::clamp(std::floor(srcXf), 0.0, static_cast<double>(atlas.width - 1u)));
+				const std::uint32_t sx1 = std::min(atlas.width - 1u, sx0 + 1u);
+				const double fx = std::clamp(srcXf - static_cast<double>(sx0), 0.0, 1.0);
+
+				const double h00 = static_cast<double>(atlas.heightU16[row0 + sx0]);
+				const double h10 = static_cast<double>(atlas.heightU16[row0 + sx1]);
+				const double h01 = static_cast<double>(atlas.heightU16[row1 + sx0]);
+				const double h11 = static_cast<double>(atlas.heightU16[row1 + sx1]);
+				const double h0 = h00 + (h10 - h00) * fx;
+				const double h1 = h01 + (h11 - h01) * fx;
+				const double hv = h0 + (h1 - h0) * fy;
+				northTopH[dstRow + x] = static_cast<std::uint16_t>(std::clamp(std::lround(hv), 0l, 65535l));
+			}
+		}
+
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = dsW;
+		td.Height = dsH;
+		td.MipLevels = 1u;
+		td.ArraySize = 1u;
+		td.Format = DXGI_FORMAT_R16_UNORM;
+		td.SampleDesc.Count = 1u;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA initData{ northTopH.data(), dsW * static_cast<UINT>(sizeof(std::uint16_t)), 0u };
+		if (SUCCEEDED(device->CreateTexture2D(&td, &initData, texTerrainShadowsHeight_.put())) && texTerrainShadowsHeight_) {
+			Util::SetResourceName(texTerrainShadowsHeight_.get(), "StreamLOD::TerrainShadowsHeightmap");
+		}
+	}
+
 	BuildTileHeightBounds(atlas);
 
 	if (!InitRvtPoolForAtlas(device, ctx, farRvt_, atlas, "StreamLOD::TerrainRvtIndirection")) {
@@ -1220,6 +1409,7 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 	}
 	atlasFromCache_ = fromCache;
 	atlasReady_.store(true, std::memory_order_release);
+	atlasUploadGeneration_.fetch_add(1u, std::memory_order_acq_rel);
 
 	logger::info(
 		"[StreamLOD] M2 Uploaded GPU terrain atlas ({}x{} [{} mips], clipmap {}x{}x{} rings, Far RVT {}x{} @ {}u, Near RVT {}x{} @ {}u, Macro {}x{} [{} land chunks], {} LTEX materials)",
@@ -3262,6 +3452,72 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		lastSectorsCulled_ = totalSectorsCulled;
 		lastWaterActive_ = waterValid;
 	}
+}
+
+bool GpuTerrainManager::HasLandAtCell(std::int32_t cellX, std::int32_t cellY) const noexcept
+{
+	if (!atlasReady_.load(std::memory_order_acquire) || landCellMask_.empty()) {
+		return false;
+	}
+	const std::uint32_t cxCount = atlasMeta_.CellsX();
+	const std::uint32_t cyCount = atlasMeta_.CellsY();
+	if (cellX < atlasMeta_.minCell.x || cellX > atlasMeta_.maxCell.x ||
+		cellY < atlasMeta_.minCell.y || cellY > atlasMeta_.maxCell.y) {
+		return false;
+	}
+	const std::uint32_t lx = static_cast<std::uint32_t>(cellX - atlasMeta_.minCell.x);
+	const std::uint32_t ly = static_cast<std::uint32_t>(cellY - atlasMeta_.minCell.y);
+	const std::size_t idx = static_cast<std::size_t>(ly) * cxCount + lx;
+	return idx < landCellMask_.size() && landCellMask_[idx] != 0u;
+}
+
+float GpuTerrainManager::GetLandCoverageFraction(float minX, float minY, float maxX, float maxY) const noexcept
+{
+	if (!atlasReady_.load(std::memory_order_acquire) || landCellMask_.empty()) {
+		return 0.0f;
+	}
+	if (maxX < minX) std::swap(minX, maxX);
+	if (maxY < minY) std::swap(minY, maxY);
+
+	constexpr float kInvCellSize = 1.0f / 4096.0f;
+	const std::int32_t cMinX = static_cast<std::int32_t>(std::floor(minX * kInvCellSize));
+	const std::int32_t cMaxX = static_cast<std::int32_t>(std::floor((maxX - 1.0f) * kInvCellSize));
+	const std::int32_t cMinY = static_cast<std::int32_t>(std::floor(minY * kInvCellSize));
+	const std::int32_t cMaxY = static_cast<std::int32_t>(std::floor((maxY - 1.0f) * kInvCellSize));
+
+	const std::int32_t x0 = std::min(cMinX, cMaxX);
+	const std::int32_t x1 = std::max(cMinX, cMaxX);
+	const std::int32_t y0 = std::min(cMinY, cMaxY);
+	const std::int32_t y1 = std::max(cMinY, cMaxY);
+
+	// Fast reject when entirely outside atlas bounding box.
+	if (x1 < atlasMeta_.minCell.x || x0 > atlasMeta_.maxCell.x ||
+		y1 < atlasMeta_.minCell.y || y0 > atlasMeta_.maxCell.y) {
+		return 0.0f;
+	}
+
+	const std::uint32_t totalCells = static_cast<std::uint32_t>(x1 - x0 + 1) * static_cast<std::uint32_t>(y1 - y0 + 1);
+	if (totalCells == 0u) {
+		return 0.0f;
+	}
+
+	// Clamp iteration to atlas bounds (outside cells count as uncovered!).
+	const std::int32_t ox0 = std::max(x0, atlasMeta_.minCell.x);
+	const std::int32_t ox1 = std::min(x1, atlasMeta_.maxCell.x);
+	const std::int32_t oy0 = std::max(y0, atlasMeta_.minCell.y);
+	const std::int32_t oy1 = std::min(y1, atlasMeta_.maxCell.y);
+	const std::uint32_t cxCount = atlasMeta_.CellsX();
+
+	std::uint32_t covered = 0u;
+	for (std::int32_t cy = oy0; cy <= oy1; ++cy) {
+		const std::size_t row = static_cast<std::size_t>(cy - atlasMeta_.minCell.y) * cxCount;
+		for (std::int32_t cx = ox0; cx <= ox1; ++cx) {
+			if (landCellMask_[row + static_cast<std::size_t>(cx - atlasMeta_.minCell.x)] != 0u) {
+				++covered;
+			}
+		}
+	}
+	return static_cast<float>(covered) / static_cast<float>(totalCells);
 }
 
 TerrainStats GpuTerrainManager::GetStats() const

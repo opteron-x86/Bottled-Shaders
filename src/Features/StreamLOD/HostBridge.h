@@ -84,6 +84,27 @@
 #	define STREAMLOD_HOST_HAS_LOD_BLENDING 0
 #endif
 
+#if __has_include("Features/WetnessEffects.h")
+#	define STREAMLOD_HOST_HAS_WETNESS_EFFECTS 1
+#	include "Features/WetnessEffects.h"
+#else
+#	define STREAMLOD_HOST_HAS_WETNESS_EFFECTS 0
+#endif
+
+#if __has_include("Features/SnowCover.h")
+#	define STREAMLOD_HOST_HAS_SNOW_COVER 1
+#	include "Features/SnowCover.h"
+#else
+#	define STREAMLOD_HOST_HAS_SNOW_COVER 0
+#endif
+
+#if __has_include("Features/GrassOptimizations.h")
+#	define STREAMLOD_HOST_HAS_GRASS_OPTIMIZATIONS 1
+#	include "Features/GrassOptimizations.h"
+#else
+#	define STREAMLOD_HOST_HAS_GRASS_OPTIMIZATIONS 0
+#endif
+
 #if __has_include("Features/TerrainVariation.h")
 #	define STREAMLOD_HOST_HAS_TERRAIN_VARIATION 1
 #	include "Features/TerrainVariation.h"
@@ -977,6 +998,16 @@ inline void AppendHostShaderDefines(
 		defines.push_back({ "LOD_BLENDING", "1" });
 	}
 #endif
+#if STREAMLOD_HOST_HAS_WETNESS_EFFECTS
+	if (globals::features::wetnessEffects.loaded) {
+		defines.push_back({ "WETNESS_EFFECTS", "1" });
+	}
+#endif
+#if STREAMLOD_HOST_HAS_SNOW_COVER
+	if (globals::features::snowCover.loaded) {
+		defines.push_back({ "SNOW_COVER", "1" });
+	}
+#endif
 }
 
 // Returns the dedicated "LOD" feature category on hosts that define FeatureCategories::kLOD
@@ -1580,5 +1611,117 @@ private:
 	ID3D11ShaderResourceView* vsSRVs_[kSavedSrvSlots]{};
 	ID3D11ShaderResourceView* psSRVs_[kSavedSrvSlots]{};
 };
+
+// Returns the EditorID of the worldspace that owns land data for the active exterior
+// (walking parentWorld when kUseLandData is set, matching TerrainShadows::GetLandWorldspace()).
+[[nodiscard]] inline std::string GetLandWorldspaceEditorId()
+{
+	const auto* tes = globals::game::tes ? globals::game::tes : RE::TES::GetSingleton();
+	if (!tes) {
+		return {};
+	}
+	const RE::TESWorldSpace* ws = tes->GetRuntimeData2().worldSpace;
+	int depth = 0;
+	while (ws && ws->parentWorld &&
+	       ws->parentUseFlags.any(RE::TESWorldSpace::ParentUseFlag::kUseLandData) &&
+	       depth++ < 8) {
+		ws = ws->parentWorld;
+	}
+	if (!ws) {
+		return {};
+	}
+	const char* edid = ws->GetFormEditorID();
+	return (edid && edid[0]) ? std::string(edid) : std::string{};
+}
+
+// Feeds StreamLOD M2's live 16-bit R16_UNORM (North-at-top) heightmap directly into the host's
+// TerrainShadows feature when supported (e.g. Bottled-Shaders), enabling real-time mountain
+// terrain shadows on EVERY worldspace without any offline .dds heightmaps.
+[[nodiscard]] inline bool FeedTerrainShadowsLiveHeightmap(
+	const std::string& worldspaceEditorId,
+	ID3D11Texture2D* heightTexR16Unorm,
+	float minX,
+	float minY,
+	float maxX,
+	float maxY,
+	float minZ,
+	float maxZ,
+	bool preferOverDisk = false)
+{
+	auto& ts = globals::features::terrainShadows;
+	if constexpr (requires { ts.SetLiveHeightmap(worldspaceEditorId, heightTexR16Unorm, minX, minY, maxX, maxY, minZ, maxZ, preferOverDisk); }) {
+		return ts.SetLiveHeightmap(worldspaceEditorId, heightTexR16Unorm, minX, minY, maxX, maxY, minZ, maxZ, preferOverDisk);
+	} else {
+		(void)worldspaceEditorId;
+		(void)heightTexR16Unorm;
+		(void)minX;
+		(void)minY;
+		(void)maxX;
+		(void)maxY;
+		(void)minZ;
+		(void)maxZ;
+		(void)preferOverDisk;
+		return false;
+	}
+}
+
+inline void ClearTerrainShadowsLiveHeightmap()
+{
+	auto& ts = globals::features::terrainShadows;
+	if constexpr (requires { ts.ClearLiveHeightmap(); }) {
+		ts.ClearLiveHeightmap();
+	}
+}
+
+// Returns current Skyrim in-game calendar month [0..11] (Morning Star = 0 .. Evening Star = 11),
+// or -1 if RE::Calendar is unavailable.
+[[nodiscard]] inline int QuerySkyrimCalendarMonth() noexcept
+{
+	if (auto* cal = RE::Calendar::GetSingleton()) {
+		return static_cast<int>(cal->GetMonth());
+	}
+	return -1;
+}
+
+// Queries the active grass maximum draw distance from GrassOptimizations or Skyrim INI so
+// M7 Distant Grass LOD smoothly cross-fades right past the active-cell grass edge.
+[[nodiscard]] inline float QueryActiveGrassFadeDistance() noexcept
+{
+	float startFade = 6000.0f;
+	float fadeRange = 2000.0f;
+	if (auto* ini = RE::INIPrefSettingCollection::GetSingleton()) {
+		if (auto* s = ini->GetSetting("fGrassStartFadeDistance:Grass")) {
+			const float v = s->GetFloat();
+			if (std::isfinite(v) && v >= 500.0f && v <= 40000.0f) {
+				startFade = v;
+			}
+		}
+	}
+	if (auto* s = RE::GetINISetting("fGrassFadeRange:Grass")) {
+		const float v = s->GetFloat();
+		if (std::isfinite(v) && v >= 0.0f && v <= 20000.0f) {
+			fadeRange = v;
+		}
+	}
+	float dist = startFade + fadeRange * 0.5f;
+#if STREAMLOD_HOST_HAS_GRASS_OPTIMIZATIONS
+	if (globals::features::grassOptimizations.loaded) {
+		const float ov = globals::features::grassOptimizations.settings.RenderDistanceOverride;
+		if (ov > 500.0f) {
+			dist = std::min(ov, 100000.0f);
+		}
+	}
+#endif
+	return std::clamp(dist, 2048.0f, 100000.0f);
+}
+
+// Returns true when Skyrim is rendering the 3D perspective World Map (never the 2D ortho local map).
+[[nodiscard]] inline bool IsWorldMapPerspectiveActive(const RE::NiCamera* cam) noexcept
+{
+	if (!globals::state || !globals::state->isMapMenuOpen || !cam) {
+		return false;
+	}
+	return !cam->GetRuntimeData2().viewFrustum.bOrtho;
+}
 
 } // namespace streamlod::host

@@ -38,7 +38,11 @@ struct IndexedLandTexture
     std::uint8_t friction = 0u;               // HNAM
     std::uint8_t restitution = 0u;            // HNAM
     std::uint8_t specularExponent = 0u;       // SNAM (or HNAM fallback)
+    std::vector<FormId> grassFormIds{};       // M7: LTEX::GNAM -> GRAS FormIds
+    std::string editorId{};                   // M6: LTEX::EDID (used by SeasonSwapCatalog)
 };
+
+using LandTextureRecord = IndexedLandTexture;
 
 // Single alpha-blended texture layer in one quadrant of a LAND cell (ATXT + VTXT).
 struct LandQuadLayer
@@ -187,6 +191,18 @@ struct WorldTerrainAtlas
 
     // Bilinearly samples decoded world height at (worldX, worldY).
     [[nodiscard]] float SampleHeightWorld(float worldX, float worldY) const noexcept;
+
+    // Returns true if the exterior cell (cellX, cellY) contains valid LAND data
+    // (checked at the cell's interior center vertex via vertexColorRgba8 alpha >= 128).
+    [[nodiscard]] bool HasLandAtCell(std::int32_t cellX, std::int32_t cellY) const noexcept;
+
+    // Returns [0..1] fraction of exterior cells overlapping [minX..maxX, minY..maxY]
+    // that contain valid LAND data (used for coverage-aware vanilla LOD suppression).
+    [[nodiscard]] float ComputeLandCoverageFraction(
+        float minX,
+        float minY,
+        float maxX,
+        float maxY) const noexcept;
 };
 
 } // namespace streamlod

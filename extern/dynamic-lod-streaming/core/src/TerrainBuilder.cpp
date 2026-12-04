@@ -317,6 +317,108 @@ float WorldTerrainAtlas::SampleHeightWorld(float worldX, float worldY) const noe
     return h0 + (h1 - h0) * ty;
 }
 
+bool WorldTerrainAtlas::HasLandAtCell(std::int32_t cellX, std::int32_t cellY) const noexcept
+{
+    if (!IsValid() || samplesPerCell == 0u)
+    {
+        return false;
+    }
+    if (cellX < minCell.x || cellX > maxCell.x || cellY < minCell.y || cellY > maxCell.y)
+    {
+        return false;
+    }
+
+    const std::uint32_t baseX = static_cast<std::uint32_t>(cellX - minCell.x) * samplesPerCell;
+    const std::uint32_t baseY = static_cast<std::uint32_t>(cellY - minCell.y) * samplesPerCell;
+    if (samplesPerCell >= 2u)
+    {
+        const std::uint32_t gx = baseX + (samplesPerCell / 2u);
+        const std::uint32_t gy = baseY + (samplesPerCell / 2u);
+        if (gx >= width || gy >= height)
+        {
+            return false;
+        }
+        const std::size_t idx = static_cast<std::size_t>(gy) * width + gx;
+        return vertexColorRgba8[idx * 4u + 3u] >= 128u;
+    }
+
+    if (baseX + 1u >= width || baseY + 1u >= height)
+    {
+        return false;
+    }
+    const auto cornerValid = [&](std::uint32_t gx, std::uint32_t gy) noexcept -> bool {
+        const std::size_t idx = static_cast<std::size_t>(gy) * width + gx;
+        return vertexColorRgba8[idx * 4u + 3u] >= 128u;
+    };
+    return cornerValid(baseX, baseY) &&
+           cornerValid(baseX + 1u, baseY) &&
+           cornerValid(baseX, baseY + 1u) &&
+           cornerValid(baseX + 1u, baseY + 1u);
+}
+
+float WorldTerrainAtlas::ComputeLandCoverageFraction(
+    float minX,
+    float minY,
+    float maxX,
+    float maxY) const noexcept
+{
+    if (!IsValid() || samplesPerCell == 0u ||
+        !std::isfinite(minX) || !std::isfinite(minY) ||
+        !std::isfinite(maxX) || !std::isfinite(maxY))
+    {
+        return 0.0f;
+    }
+
+    const float x0 = std::min(minX, maxX);
+    const float x1 = std::max(minX, maxX);
+    const float y0 = std::min(minY, maxY);
+    const float y1 = std::max(minY, maxY);
+
+    constexpr double kInvCell = 1.0 / static_cast<double>(kCellSize);
+    const double dx0 = std::floor(static_cast<double>(x0) * kInvCell);
+    const double dx1 = (x1 - x0 <= 1e-4f)
+        ? dx0
+        : std::max(dx0, std::ceil(static_cast<double>(x1) * kInvCell) - 1.0);
+    const double dy0 = std::floor(static_cast<double>(y0) * kInvCell);
+    const double dy1 = (y1 - y0 <= 1e-4f)
+        ? dy0
+        : std::max(dy0, std::ceil(static_cast<double>(y1) * kInvCell) - 1.0);
+
+    const double totalCellsD = (dx1 - dx0 + 1.0) * (dy1 - dy0 + 1.0);
+    if (!std::isfinite(totalCellsD) || totalCellsD <= 0.0)
+    {
+        return 0.0f;
+    }
+
+    const double ovX0D = std::max(dx0, static_cast<double>(minCell.x));
+    const double ovX1D = std::min(dx1, static_cast<double>(maxCell.x));
+    const double ovY0D = std::max(dy0, static_cast<double>(minCell.y));
+    const double ovY1D = std::min(dy1, static_cast<double>(maxCell.y));
+    if (ovX0D > ovX1D || ovY0D > ovY1D)
+    {
+        return 0.0f;
+    }
+
+    const std::int32_t ovX0 = static_cast<std::int32_t>(ovX0D);
+    const std::int32_t ovX1 = static_cast<std::int32_t>(ovX1D);
+    const std::int32_t ovY0 = static_cast<std::int32_t>(ovY0D);
+    const std::int32_t ovY1 = static_cast<std::int32_t>(ovY1D);
+
+    std::uint64_t covered = 0u;
+    for (std::int32_t cy = ovY0; cy <= ovY1; ++cy)
+    {
+        for (std::int32_t cx = ovX0; cx <= ovX1; ++cx)
+        {
+            if (HasLandAtCell(cx, cy))
+            {
+                ++covered;
+            }
+        }
+    }
+
+    return static_cast<float>(std::clamp(static_cast<double>(covered) / totalCellsD, 0.0, 1.0));
+}
+
 bool TerrainBuilder::DecodeVhgtHeights(
     std::span<const std::uint8_t> vhgtPayload,
     std::array<float, kLandVertCount>& outHeights) noexcept
@@ -908,6 +1010,22 @@ std::optional<WorldTerrainAtlas> TerrainBuilder::BuildWorldTerrain(
     const TruePbrCatalog* pbrCatalog,
     const TerrainBuildOptions& options)
 {
+    if (index.NeedsParentCompositing(worldspaceId))
+    {
+        const auto composited = index.BuildCompositedWorldspace(worldspaceId);
+        if (!composited || composited->landCells.empty())
+        {
+            return std::nullopt;
+        }
+        WorldTerrainAtlas atlas =
+            BuildWorldTerrain(*composited, index.landTextures, index.textureSets, pbrCatalog, options);
+        if (!atlas.IsValid())
+        {
+            return std::nullopt;
+        }
+        return atlas;
+    }
+
     const WorldspaceSection* ws = index.FindWorldspace(worldspaceId);
     if (!ws || ws->landCells.empty())
     {

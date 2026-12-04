@@ -26,6 +26,7 @@
 #include "streamlod/NifLoader.h"
 #include "streamlod/PbrCatalog.h"
 #include "streamlod/RuleCatalog.h"
+#include "streamlod/SeasonSwapCatalog.h"
 #include "streamlod/StaticObjectTypes.h"
 #include "streamlod/WorldIndex.h"
 
@@ -381,7 +382,10 @@ public:
 		const StaticObjectConfig& config,
 		const BosWorldspaceEvaluator* bosEval = nullptr,
 		BosApplyStats* outBosStats = nullptr,
-		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr);
+		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr,
+		const WorldspaceSection* worldspaceOverride = nullptr,
+		const SeasonSwapCatalog* seasonCatalog = nullptr,
+		Season activeSeason = Season::Default);
 
 	// Alternative overload accepting pre-built GpuStaticInstanceData directly (no internal EnableParent polling).
 	bool BeginWorldspaceInstances(

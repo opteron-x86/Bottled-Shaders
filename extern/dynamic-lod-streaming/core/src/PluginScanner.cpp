@@ -1,6 +1,7 @@
 #include "streamlod/PluginScanner.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -350,6 +351,15 @@ struct ParsedMatoRecord
     bool deleted = false;
 };
 
+struct ParsedGrassRecord
+{
+    GrassFormRecord data{};
+    bool hasEditorId = false;
+    bool hasModel = false;
+    bool hasData = false;
+    bool deleted = false;
+};
+
 struct ParsedWorldRecord
 {
     WorldspaceId worldspaceId = kInvalidFormId;
@@ -359,6 +369,11 @@ struct ParsedWorldRecord
     float defaultWaterHeight = 0.0f;
     WorldspaceId parentWorldspaceId = kInvalidFormId;
     std::uint16_t parentUseFlags = 0u;
+    bool hasParentWorldspace = false;
+    bool hasParentUseFlags = false;
+    bool hasParentOffset = false;
+    float parentMapScale = 1.0f;
+    Vec3 parentOffset{ 0.0f, 0.0f, 0.0f };
 };
 
 struct Pass1PluginOutput
@@ -371,6 +386,7 @@ struct Pass1PluginOutput
     std::vector<ParsedTxstRecord> txsts;
     std::vector<ParsedLtexRecord> ltexs;
     std::vector<ParsedMatoRecord> matos;
+    std::vector<ParsedGrassRecord> grasses;
     std::vector<ParsedWorldRecord> worlds;
     std::size_t wrldGrupOffset = 0u;
     std::size_t wrldGrupEnd = 0u;
@@ -526,10 +542,32 @@ void ParseWrldTopGrupHeaders(
                         std::uint32_t rawParent = 0u;
                         std::memcpy(&rawParent, subData.data(), 4u);
                         wr.parentWorldspaceId = ResolvePluginFormId(rawParent, selfSlot, masterSlots);
+                        wr.hasParentWorldspace = true;
                     }
                     else if (subTag == kTagPNAM && subData.size() >= 2u)
                     {
                         std::memcpy(&wr.parentUseFlags, subData.data(), 2u);
+                        wr.hasParentUseFlags = true;
+                    }
+                    else if (subTag == kTagONAM && subData.size() >= 16u)
+                    {
+                        float mapScale = 1.0f;
+                        float ox = 0.0f;
+                        float oy = 0.0f;
+                        float oz = 0.0f;
+                        std::memcpy(&mapScale, subData.data() + 0u, 4u);
+                        std::memcpy(&ox, subData.data() + 4u, 4u);
+                        std::memcpy(&oy, subData.data() + 8u, 4u);
+                        std::memcpy(&oz, subData.data() + 12u, 4u);
+                        if (std::isfinite(mapScale) && mapScale > 0.0f)
+                        {
+                            wr.parentMapScale = mapScale;
+                        }
+                        if (std::isfinite(ox) && std::isfinite(oy) && std::isfinite(oz))
+                        {
+                            wr.parentOffset = { ox, oy, oz };
+                            wr.hasParentOffset = true;
+                        }
                     }
                     return true;
                 });
@@ -834,7 +872,7 @@ Pass1PluginOutput RunPass1OnPlugin(
                         }
                     });
             }
-            else if (gh.label == kTagLTEX && options.scanLandscape)
+            else if (gh.label == kTagLTEX && (options.scanLandscape || options.scanGrass))
             {
                 WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagLTEX,
                     [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
@@ -847,7 +885,11 @@ Pass1PluginOutput RunPass1OnPlugin(
                             if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
                             {
                                 ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
-                                    if (subTag == kTagTNAM && subData.size() >= 4u)
+                                    if (subTag == kTagEDID)
+                                    {
+                                        lr.data.editorId = ReadZString(subData);
+                                    }
+                                    else if (subTag == kTagTNAM && subData.size() >= 4u)
                                     {
                                         std::uint32_t rawTxst = 0u;
                                         std::memcpy(&rawTxst, subData.data(), 4u);
@@ -870,13 +912,78 @@ Pass1PluginOutput RunPass1OnPlugin(
                                     {
                                         lr.data.specularExponent = subData[0];
                                     }
+                                    else if (subTag == kTagGNAM && subData.size() >= 4u)
+                                    {
+                                        std::uint32_t rawGrass = 0u;
+                                        std::memcpy(&rawGrass, subData.data(), 4u);
+                                        const FormId grassId = ResolvePluginFormId(rawGrass, selfSlot, out.masterSlots);
+                                        if (grassId != kInvalidFormId)
+                                        {
+                                            lr.data.grassFormIds.push_back(grassId);
+                                        }
+                                    }
                                     return true;
                                 });
                             }
                         }
                         if (lr.data.formId != kInvalidFormId)
                         {
-                            out.ltexs.push_back(lr);
+                            out.ltexs.push_back(std::move(lr));
+                        }
+                    });
+            }
+            else if (gh.label == kTagGRAS && options.scanGrass)
+            {
+                WalkTopLevelGrupRecords(fileBytes, grupStart, grupEnd, kTagGRAS,
+                    [&](const RecordHeader& rh, std::span<const std::uint8_t> rawBody) {
+                        if ((rh.flags & kRecFlagIgnored) != 0u) return;
+                        ParsedGrassRecord gr{};
+                        gr.data.formId = ResolvePluginFormId(rh.formId, selfSlot, out.masterSlots);
+                        gr.deleted = (rh.flags & kRecFlagDeleted) != 0u;
+                        if (!gr.deleted)
+                        {
+                            if (const auto payload = ResolveRecordPayload(rh, rawBody, scratch))
+                            {
+                                ForEachSubrecord(*payload, [&](FourCC subTag, std::span<const std::uint8_t> subData) {
+                                    if (subTag == kTagEDID)
+                                    {
+                                        gr.data.editorId = ReadZString(subData);
+                                        gr.hasEditorId = !gr.data.editorId.empty();
+                                    }
+                                    else if (subTag == kTagMODL)
+                                    {
+                                        gr.data.modelPath = NormalizeModelPath(ReadZString(subData));
+                                        gr.hasModel = !gr.data.modelPath.empty();
+                                    }
+                                    else if (subTag == kTagDATA && subData.size() >= 29u)
+                                    {
+                                        gr.data.density = subData[0];
+                                        gr.data.minSlope = subData[1];
+                                        gr.data.maxSlope = subData[2];
+                                        std::memcpy(&gr.data.unitsFromWater, subData.data() + 4u, 2u);
+                                        std::memcpy(&gr.data.unitsFromWaterType, subData.data() + 8u, 4u);
+                                        float posRange = 0.0f;
+                                        float heightRange = 0.0f;
+                                        float colorRange = 0.0f;
+                                        float wavePeriod = 0.0f;
+                                        std::memcpy(&posRange, subData.data() + 12u, 4u);
+                                        std::memcpy(&heightRange, subData.data() + 16u, 4u);
+                                        std::memcpy(&colorRange, subData.data() + 20u, 4u);
+                                        std::memcpy(&wavePeriod, subData.data() + 24u, 4u);
+                                        if (std::isfinite(posRange)) gr.data.posRange = posRange;
+                                        if (std::isfinite(heightRange)) gr.data.heightRange = heightRange;
+                                        if (std::isfinite(colorRange)) gr.data.colorRange = colorRange;
+                                        if (std::isfinite(wavePeriod)) gr.data.wavePeriod = wavePeriod;
+                                        gr.data.flags = subData[28];
+                                        gr.hasData = true;
+                                    }
+                                    return true;
+                                });
+                            }
+                        }
+                        if (gr.data.formId != kInvalidFormId)
+                        {
+                            out.grasses.push_back(std::move(gr));
                         }
                     });
             }
@@ -1666,6 +1773,8 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         float defaultWaterHeight = 0.0f;
         WorldspaceId parentWorldspaceId = kInvalidFormId;
         std::uint16_t parentUseFlags = 0u;
+        float parentMapScale = 1.0f;
+        Vec3 parentOffset{ 0.0f, 0.0f, 0.0f };
     };
 
     struct MergedStaticEntry
@@ -1688,6 +1797,7 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     std::unordered_map<FormId, MergedLightEntry> mergedLights;
     std::unordered_map<FormId, MergedStaticEntry> mergedStatics;
     std::unordered_map<FormId, std::string> mergedMatoEdids;
+    std::unordered_map<FormId, GrassFormRecord> mergedGrasses;
     std::unordered_map<WorldspaceId, MergedWorldMeta> mergedWorlds;
 
     for (std::size_t i = 0; i < loadOrder.size(); ++i)
@@ -1712,13 +1822,18 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                 wm.defaultWaterHeight = wr.defaultWaterHeight;
                 wm.hasDefaultHeights = true;
             }
-            if (wr.parentWorldspaceId != kInvalidFormId)
+            if (wr.hasParentWorldspace && wr.parentWorldspaceId != kInvalidFormId)
             {
                 wm.parentWorldspaceId = wr.parentWorldspaceId;
             }
-            if (wr.parentUseFlags != 0u)
+            if (wr.hasParentUseFlags)
             {
                 wm.parentUseFlags = wr.parentUseFlags;
+            }
+            if (wr.hasParentOffset)
+            {
+                wm.parentMapScale = wr.parentMapScale;
+                wm.parentOffset = wr.parentOffset;
             }
         }
 
@@ -1755,6 +1870,38 @@ PluginScanResult PluginScanner::ScanLoadOrder(
             else if (!mr.editorIdLower.empty())
             {
                 mergedMatoEdids[mr.formId] = mr.editorIdLower;
+            }
+        }
+
+        for (const ParsedGrassRecord& gr : pass1[i].grasses)
+        {
+            if (gr.deleted)
+            {
+                mergedGrasses.erase(gr.data.formId);
+                continue;
+            }
+            GrassFormRecord& dst = mergedGrasses[gr.data.formId];
+            dst.formId = gr.data.formId;
+            if (gr.hasEditorId)
+            {
+                dst.editorId = gr.data.editorId;
+            }
+            if (gr.hasModel)
+            {
+                dst.modelPath = gr.data.modelPath;
+            }
+            if (gr.hasData)
+            {
+                dst.density = gr.data.density;
+                dst.minSlope = gr.data.minSlope;
+                dst.maxSlope = gr.data.maxSlope;
+                dst.unitsFromWater = gr.data.unitsFromWater;
+                dst.unitsFromWaterType = gr.data.unitsFromWaterType;
+                dst.posRange = gr.data.posRange;
+                dst.heightRange = gr.data.heightRange;
+                dst.colorRange = gr.data.colorRange;
+                dst.wavePeriod = gr.data.wavePeriod;
+                dst.flags = gr.data.flags;
             }
         }
 
@@ -1844,19 +1991,79 @@ PluginScanResult PluginScanner::ScanLoadOrder(
         }
     }
 
-    // Resolve parent worldspace default heights when PNAM bit 0 (UseLandData) is set.
+    // Populate sorted M7 GRAS base forms on WorldIndex.
+    result.index.grassForms.reserve(mergedGrasses.size());
+    for (auto& [fid, gr] : mergedGrasses)
+    {
+        (void)fid;
+        result.index.grassForms.push_back(std::move(gr));
+    }
+    std::sort(
+        result.index.grassForms.begin(),
+        result.index.grassForms.end(),
+        [](const GrassFormRecord& a, const GrassFormRecord& b) {
+            return a.formId < b.formId;
+        });
+    result.stats.grassFormsFound = result.index.grassForms.size();
+
+    // Resolve parent worldspace default heights when UseLandData/UseWaterData is set or child DNAM was absent.
     for (auto& [wsId, wm] : mergedWorlds)
     {
-        (void)wsId;
-        if (!wm.hasDefaultHeights &&
-            wm.parentWorldspaceId != kInvalidFormId &&
-            (wm.parentUseFlags & 0x0001u) != 0u)
+        if (wm.parentWorldspaceId == kInvalidFormId)
         {
-            if (const auto pIt = mergedWorlds.find(wm.parentWorldspaceId); pIt != mergedWorlds.end())
+            continue;
+        }
+        const bool inheritLand = !wm.hasDefaultHeights ||
+                                 (wm.parentUseFlags & ParentUseFlags::UseLandData) != 0u;
+        const bool inheritWater = !wm.hasDefaultHeights ||
+                                  (wm.parentUseFlags & ParentUseFlags::UseWaterData) != 0u;
+        if (!inheritLand && !inheritWater)
+        {
+            continue;
+        }
+        // Walk parent chain safely with cycle guard.
+        WorldspaceId curParent = wm.parentWorldspaceId;
+        float accumZ = wm.parentOffset.z;
+        std::array<WorldspaceId, 16> visited{};
+        std::size_t visitedCount = 0u;
+        visited[visitedCount++] = wsId;
+        const MergedWorldMeta* resolvedParent = nullptr;
+        while (curParent != kInvalidFormId && visitedCount < visited.size())
+        {
+            bool cycle = false;
+            for (std::size_t k = 0u; k < visitedCount; ++k)
             {
-                wm.defaultLandHeight = pIt->second.defaultLandHeight;
-                wm.defaultWaterHeight = pIt->second.defaultWaterHeight;
+                if (visited[k] == curParent)
+                {
+                    cycle = true;
+                    break;
+                }
             }
+            if (cycle)
+            {
+                resolvedParent = nullptr;
+                break;
+            }
+            const auto pIt = mergedWorlds.find(curParent);
+            if (pIt == mergedWorlds.end())
+            {
+                break;
+            }
+            visited[visitedCount++] = curParent;
+            resolvedParent = &pIt->second;
+            if (pIt->second.hasDefaultHeights ||
+                pIt->second.parentWorldspaceId == kInvalidFormId ||
+                (pIt->second.parentUseFlags & (ParentUseFlags::UseLandData | ParentUseFlags::UseLodData)) == 0u)
+            {
+                break;
+            }
+            accumZ += pIt->second.parentOffset.z;
+            curParent = pIt->second.parentWorldspaceId;
+        }
+        if (resolvedParent)
+        {
+            if (inheritLand) wm.defaultLandHeight = resolvedParent->defaultLandHeight - accumZ;
+            if (inheritWater) wm.defaultWaterHeight = resolvedParent->defaultWaterHeight - accumZ;
         }
     }
 
@@ -2312,6 +2519,11 @@ PluginScanResult PluginScanner::ScanLoadOrder(
                 sec.editorId = mIt->second.editorId;
                 sec.defaultLandHeight = mIt->second.defaultLandHeight;
                 sec.defaultWaterHeight = mIt->second.defaultWaterHeight;
+                sec.parentWorldspaceId = mIt->second.parentWorldspaceId;
+                sec.parentUseFlags = mIt->second.parentUseFlags;
+                sec.hasDefaultHeights = mIt->second.hasDefaultHeights;
+                sec.parentMapScale = mIt->second.parentMapScale;
+                sec.parentOffset = mIt->second.parentOffset;
             }
             result.index.worldspaces.push_back(std::move(sec));
         }
@@ -2345,6 +2557,22 @@ PluginScanResult PluginScanner::ScanLoadOrder(
     for (auto& [key, lc] : winningLands)
     {
         getOrCreateWs(key.worldspaceId).landCells.push_back(std::move(lc));
+    }
+
+    // Ensure child worldspaces that defer to a parent via UseLandData/UseLodData are always
+    // represented in `worldspaces` (even if they carry zero child-only cells/placements),
+    // along with their referenced parent chain.
+    for (const auto& [wsId, wm] : mergedWorlds)
+    {
+        if (wm.parentWorldspaceId != kInvalidFormId &&
+            (wm.parentUseFlags & (ParentUseFlags::UseLandData | ParentUseFlags::UseLodData)) != 0u)
+        {
+            (void)getOrCreateWs(wsId);
+            if (mergedWorlds.contains(wm.parentWorldspaceId))
+            {
+                (void)getOrCreateWs(wm.parentWorldspaceId);
+            }
+        }
     }
 
     std::sort(

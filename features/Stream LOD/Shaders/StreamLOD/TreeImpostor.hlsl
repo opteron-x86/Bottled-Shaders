@@ -293,10 +293,19 @@ float main(VS_OUTPUT input) : SV_Depth
 #			include "IBL/IBL.hlsli"
 #		endif
 
+#		if !defined(SampColorSampler)
+#			define SampColorSampler LinearSampler
+#		endif
+
+#		if defined(SNOW_COVER)
+#			define BASIC_SNOW_COVER
+#			include "SnowCover/SnowCover.hlsli"
+#			define STREAMLOD_USE_SNOW_COVER 1
+#		endif
+
 #		include "StreamLOD/HostBridge.hlsli"
 
 #		if defined(EXP_HEIGHT_FOG)
-#			define SampColorSampler LinearSampler
 #			include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
 #		endif
 
@@ -448,7 +457,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float3 normalOS = (dot(rawNormalOS, rawNormalOS) > 1e-6f)
 		? normalize(rawNormalOS)
 		: float3(0.0f, 0.0f, 1.0f);
-	const float roughness = saturate(accumRoughness * invCw);
+	float roughness = saturate(accumRoughness * invCw);
 	const float depth01 = saturate(accumDepth01 * invCw);
 
 	// Reconstruct true 3D surface position along view ray inside the framing sphere.
@@ -460,7 +469,18 @@ PS_OUTPUT main(VS_OUTPUT input)
 	psout.Depth = saturate(pixelClip.z / max(pixelClip.w, 1e-4f));
 
 	const float3 normalWS = normalize(StreamLODRotateZ(normalOS, rotZ));
-	const float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo);
+	float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo);
+
+	// M6 host parity: seasonal foliage tint & SnowCover canopy accumulation matching Tree3D & DistantTree.hlsl.
+	if (FogFarColorAndDebug.w <= 0.5f) {
+		const float viewDist = length(pixelWorldPos);
+		StreamLODHost::ApplyDistantTreeSnowCover(
+			pixelWorldPos,
+			normalWS,
+			viewDist,
+			baseAlbedo,
+			roughness);
+	}
 
 	// Soft wrapped Lambert for foliage canopies + TerrainShadows / CloudShadows.
 	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);

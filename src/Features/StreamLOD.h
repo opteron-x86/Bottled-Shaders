@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "StreamLOD/GpuCullPipeline.h"
+#include "StreamLOD/GpuDistantGrassManager.h"
 #include "StreamLOD/GpuDistantLightManager.h"
 #include "StreamLOD/GpuDistantVfxManager.h"
 #include "StreamLOD/GpuImpostorBaker.h"
@@ -27,9 +28,12 @@
 #include "StreamLOD/HostBridge.h"
 #include "streamlod/BosSwapCatalog.h"
 #include "streamlod/BsaArchive.h"
+#include "streamlod/GrassCacheReader.h"
+#include "streamlod/GrassTypes.h"
 #include "streamlod/PbrCatalog.h"
 #include "streamlod/PluginScanner.h"
 #include "streamlod/RuleCatalog.h"
+#include "streamlod/SeasonSwapCatalog.h"
 #include "streamlod/TestSceneGenerator.h"
 #include "streamlod/Types.h"
 #include "streamlod/WorldIndex.h"
@@ -144,6 +148,24 @@ public:
 		bool EnableDistantVfx = true;
 		float DistantVfxMaxDistance = 160000.0f;
 		float DistantVfxAlpha = 1.0f;
+
+		// Milestone 6 — Cities, Partial-LAND Borderlands, TerrainShadows, Seasons & 3D World Map
+		bool EnableChildWorldspaceParentLOD = true;       // Composite parent worldspace LOD inside walled cities (Solitude/Whiterun/etc.)
+		bool EnableCoverageAwareVanillaSuppression = true;// Preserve borderland .btr/.bto/.btt outside StreamLOD LAND (Beyond Skyrim: Bruma)
+		bool EnableLiveTerrainShadowsFeed = true;         // Feed M2 16-bit heightmap directly into TerrainShadows (zero .dds files!)
+		bool PreferLiveTerrainShadowsOverDisk = false;    // Override existing disk heightmaps with StreamLOD live heightmap
+		bool EnableSeasonsOfSkyrim = true;                // Apply runtime po3_SeasonsOfSkyrim tree/static/terrain swaps
+		uint32_t SeasonOverride = 0u;                     // 0=Auto (Calendar), 1=Spring, 2=Summer, 3=Autumn, 4=Winter
+		bool EnableWorldMapLOD = true;                    // Render M2 CDLOD + 4K Macro Atlas in 3D World Map
+
+		// Milestone 7 — Hybrid Distant Grass LOD (GPU Procedural + Optional NGIO .cgid)
+		bool EnableDistantGrassLOD = true;
+		bool PreferGrassCacheCgid = true;                 // Auto-stream Data/Grass/*.cgid cells when installed, procedural fallback otherwise
+		float DistantGrassMaxDistance = 28000.0f;
+		float DistantGrassMinDistanceOverride = 0.0f;     // 0 = Auto-align with GrassOptimizations / INI fGrassStartFadeDistance
+		float DistantGrassDensity = 1.0f;
+		float DistantGrassHeightScale = 1.0f;
+		float DistantGrassWindStrength = 1.0f;
 
 		// Milestone 0 — Rendering Proof-of-Concept mode (diagnostic test scene)
 		bool EnableTestScene = false;
@@ -278,6 +300,7 @@ private:
 		std::shared_ptr<const streamlod::TruePbrCatalog> pbrCatalog;
 		std::shared_ptr<const streamlod::BosSwapCatalog> bosCatalog;
 		std::shared_ptr<const streamlod::RuleCatalog> ruleCatalog;
+		std::shared_ptr<const streamlod::SeasonSwapCatalog> seasonCatalog;
 		double loadMilliseconds = 0.0;
 		bool loadedFromCache = false;
 		uint32_t pluginsScanned = 0u;
@@ -287,6 +310,8 @@ private:
 		uint32_t bosRulesLoaded = 0u;
 		uint32_t customRuleFiles = 0u;
 		uint32_t customRulesLoaded = 0u;
+		uint32_t seasonRuleFiles = 0u;
+		uint32_t seasonRulesLoaded = 0u;
 	};
 
 	struct EnableParentLink
@@ -327,6 +352,8 @@ private:
 	{
 		std::string name;
 		std::string loadSave;
+		std::vector<std::string> consoleCommands;
+		std::string waitWorldspace;
 		json settingsPatch = json::object();
 		uint32_t settleFrames = 45u;
 		bool screenshot = true;
@@ -360,6 +387,7 @@ private:
 		std::chrono::steady_clock::time_point mainMenuSeenTime{};
 		bool saveLoadRequested = false;
 		bool stepLoadSawLoadingMenu = false;
+		bool stepConsoleSent = false;
 		streamlod::Vec3 stepLoadStartCam{};
 		uint32_t stepLoadReadyFrames = 0u;
 		std::chrono::steady_clock::time_point phaseStartTime{};
@@ -436,6 +464,7 @@ private:
 	streamlod::adapter::GpuStaticObjectManager staticObjectManager_{};
 	streamlod::adapter::GpuDistantLightManager distantLightManager_{};
 	streamlod::adapter::GpuDistantVfxManager distantVfxManager_{};
+	streamlod::adapter::GpuDistantGrassManager distantGrassManager_{};
 	HiZPyramid localHiZ_{};
 
 	// Shared D3D11 resources
@@ -565,7 +594,21 @@ private:
 	uint32_t lastImpostorDraws_ = 0u;
 	uint32_t lastVfxDraws_ = 0u;
 	uint32_t lastLightDraws_ = 0u;
+	uint32_t lastGrassDraws_ = 0u;
 	uint32_t lastDrawCountFrame_ = UINT32_MAX;
+
+	// M6 & M7 runtime state (child-parent compositing, live TerrainShadows feed, Seasons, 3D World Map, Grass LOD)
+	bool activeWorldspaceCompositedParent_ = false;
+	std::string activeLandWorldspaceEdid_;
+	streamlod::Season activeSeason_ = streamlod::Season::Default;
+	uint64_t terrainShadowsFedAtlasGen_ = 0u;
+	bool terrainShadowsLiveActive_ = false;
+	uint64_t grassInitializedAtlasGen_ = 0u;
+	std::vector<streamlod::adapter::GrassBuildingFootprint> activeBuildingFootprints_;
+
+	void SyncTerrainShadowsAndGrassAfterAtlasReady(ID3D11Device* device);
+	[[nodiscard]] streamlod::Season ComputeDesiredSeason() const noexcept;
+	void RenderWorldMapPass(ID3D11Device* device, ID3D11DeviceContext* ctx, RE::NiCamera* cam, bool reverseZ);
 
 	// M5 animation previous-frame timer (exact zero-ghosting TAA/DLSS motion vectors)
 	// & primary-frame snapshot for RenderPostDeferred()
