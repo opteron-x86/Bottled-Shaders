@@ -30,6 +30,21 @@
 
 namespace streamlod::adapter
 {
+// Compact 24-byte GPU static vertex (50% VRAM & vertex-pull bandwidth reduction vs. 48-byte NifVertex).
+// Byte layout MUST match `PackedStaticVertex` in `adapter/Shaders/StreamLOD/StaticObject3D.hlsl`.
+struct PackedStaticVertex
+{
+	float posX = 0.0f;
+	float posY = 0.0f;
+	float posZ = 0.0f;
+	std::uint32_t packedNormal = 0u; // Octahedral snorm16x2 (low 16 = octX, high 16 = octY)
+	std::uint32_t packedUv = 0u;     // Unorm16x2 decoded via StaticDrawParamsCB.uvMinAndRange
+	std::uint32_t packedColor = 0xFFFFFFFFu; // RGBA8_UNORM (rgb = vertex color, a = snow mask)
+};
+static_assert(sizeof(PackedStaticVertex) == 24);
+
+inline constexpr std::uint32_t kStaticLodTierCount = 3u; // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
+
 // Material bit flags shared byte-for-byte with `adapter/Shaders/StreamLOD/StaticObject3D.hlsl`.
 namespace StaticMeshMaterialFlags
 {
@@ -95,8 +110,8 @@ struct alignas(16) GpuStaticCullParamsCB
 
 	std::uint32_t bucketCount = 0u;
 	std::uint32_t modelCount = 0u;
-	float farLodDistSq = 0.0f; // 0 = disabled (all instances routed to Near LOD0)
-	std::uint32_t reserved = 0u;
+	float farLodDistSq = 0.0f;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
+	float ultraFarLodDistSq = 0.0f; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
 };
 static_assert(sizeof(GpuStaticCullParamsCB) == 192);
 STATIC_ASSERT_ALIGNAS_16(GpuStaticCullParamsCB);
@@ -105,7 +120,7 @@ STATIC_ASSERT_ALIGNAS_16(GpuStaticCullParamsCB);
 // 100% static per submesh draw; packed at 256-byte (16 float4) stride in `submeshDrawParamsBuf_` for zero-Map D3D11.1 binding.
 struct alignas(16) StaticDrawParamsCB
 {
-	std::uint32_t instanceOffset = 0u;
+	std::uint32_t instanceOffset = 0u; // Start offset for this tier inside StaticVisibleIndices (strictly forward)
 	std::uint32_t materialFlags = 0u;
 	float readyTime = 0.0f;
 	float alphaTestThreshold = 0.5f;
@@ -113,10 +128,12 @@ struct alignas(16) StaticDrawParamsCB
 	float colorScale[4]{ 1.0f, 1.0f, 1.0f, 0.04f };          // rgb = PBR colorScale, w = specularLevel
 	float roughnessParams[4]{ 1.0f, 0.0f, 0.0f, 0.5f };      // x = scale, y = offset, z = hasRmaos, w = snowCosThreshold
 	float emissiveColorAndMult[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // rgb = emissiveColor (sRGB), w = emissiveMultiple
-	std::int32_t instanceStep = 1;                           // +1 = Near LOD0 (forward), -1 = Far LOD1 (backward)
-	std::uint32_t pad[3]{};
+	float uvMinAndRange[4]{ 0.0f, 0.0f, 1.0f, 1.0f };        // xy = uvMin, zw = uvRange for unorm16x2 UV decode
+	std::uint32_t baseVertex = 0u;                           // Vertex base offset inside Mega-VB slab
+	std::uint32_t tierIndex = 0u;                            // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
+	std::uint32_t pad[2]{};
 };
-static_assert(sizeof(StaticDrawParamsCB) == 80);
+static_assert(sizeof(StaticDrawParamsCB) == 96);
 STATIC_ASSERT_ALIGNAS_16(StaticDrawParamsCB);
 
 // 256-byte (16 x float4) D3D11.1 constant-buffer slot wrapper for VSSetConstantBuffers1 / PSSetConstantBuffers1.
@@ -138,17 +155,21 @@ STATIC_ASSERT_ALIGNAS_16(StaticFrameParamsCB);
 
 struct StaticObjectConfig
 {
-	std::uint32_t maxModels = 1024u;            // Resident spatial LRU pool cap; 0 = Unlimited (up to 4096 variants)
-	std::uint32_t maxUploadsPerFrame = 4u;      // Budgeted render-thread GPU upload cap
-	std::uint32_t workerThreads = 4u;           // Async background worker thread pool size (1..8)
-	float targetTriangleRatio = 1.0f;           // 100% full geometry default (0.10..1.0)
-	std::uint32_t maxSubmeshTriangles = 65536u; // Only simplify giant >65k-tri submeshes when ratio == 1.0
-	float minStaticSpan = 128.0f;               // Minimum model bounding span (units)
-	std::uint32_t maxTextureDim = 512u;         // Mip-clamp diffuse/normal/RMAOS/glow textures to cap VRAM
-	bool preferAuthoredLodMesh = false;         // Full geometry default; toggleable in UI for lower VRAM
-	float farLodDistance = 36000.0f;            // Distance beyond which Far LOD1 index buffer is used (0 = disabled)
-	float farLodTriangleRatio = 0.25f;          // Far LOD1 triangle budget ratio (0.10..1.0)
-	std::uint32_t farLodMinTriangles = 384u;    // Only generate Far LOD1 indices when LOD0 submesh has > 384 triangles
+	std::uint32_t maxModels = 1024u;                // Resident spatial LRU pool cap; 0 = Unlimited (up to 4096 variants)
+	std::uint32_t maxUploadsPerFrame = 4u;          // Budgeted render-thread GPU upload cap
+	std::uint32_t workerThreads = 4u;               // Async background worker thread pool size (1..8)
+	float targetTriangleRatio = 1.0f;               // Near LOD0 triangle budget (0.10..1.0)
+	std::uint32_t maxSubmeshTriangles = 16384u;     // Cap extreme >16k-tri hero submeshes beyond active 5x5 grid
+	float minStaticSpan = 128.0f;                   // Minimum model bounding span (units)
+	std::uint32_t maxTextureDim = 512u;             // Mip-clamp diffuse/normal/RMAOS/glow textures to cap VRAM
+	bool preferAuthoredLodMesh = false;             // Full geometry default; toggleable in UI for lower VRAM
+	float farLodDistance = 22000.0f;                // Distance beyond which Mid LOD1 index buffer is used (0 = disabled)
+	float farLodTriangleRatio = 0.30f;              // Mid LOD1 triangle budget ratio (0.10..1.0)
+	std::uint32_t farLodMinTriangles = 384u;        // Only generate Mid LOD1 indices when LOD0 submesh has > 384 tris
+	float ultraFarLodDistance = 65000.0f;           // Distance beyond which Ultra-Far LOD2 index buffer is used (0 = disabled)
+	float ultraFarLodTriangleRatio = 0.12f;         // Ultra-Far LOD2 triangle budget ratio (0.05..0.60)
+	std::uint32_t ultraFarLodMinTriangles = 192u;   // Only generate Ultra-Far LOD2 indices when LOD0 submesh has > 192 tris
+	float occluderMinRadius = 384.0f;               // Minimum world boundRadius to qualify as DepthPrepass occluder
 	std::filesystem::path ddcRoot = "Data\\SKSE\\Plugins\\StreamLOD\\DDC";
 };
 
@@ -168,9 +189,10 @@ struct StaticCullDispatchInput
 	bool enableFrustumCull = true;
 	bool enableActiveCellCull = true;
 	bool reverseZ = false;
-	bool updateReadback = true; // Snapshot zero-stall 2-frame async visible count (true on primary pass, false in reflections)
-	float farLodDistance = 36000.0f; // Distance beyond which instances route to Far LOD1 (0 = disabled / LOD0 everywhere)
-	bool forceFarLod = false;        // Force all visible instances to Far LOD1 (e.g., water reflections)
+	bool updateReadback = true;             // Snapshot zero-stall 2-frame async visible count (true on primary pass, false in reflections)
+	float farLodDistance = 28000.0f;        // Distance beyond which instances route to Mid LOD1 (0 = disabled)
+	float ultraFarLodDistance = 85000.0f;   // Distance beyond which instances route to Ultra-Far LOD2 (0 = disabled)
+	bool forceFarLod = false;               // Force all visible instances to coarsest tier (Tier 2, e.g., water reflections)
 };
 
 enum class StaticPassKind : std::uint8_t
@@ -202,8 +224,11 @@ struct StaticRenderInput
 	float maxRenderDistance = 0.0f;
 	float projScale = 0.0f;
 	float minPixelSize = 0.0f;
-	float farLodDistance = 36000.0f;
+	float farLodDistance = 28000.0f;
+	float ultraFarLodDistance = 85000.0f;
 	bool forceFarLod = false;
+	bool depthOccluderOnly = false;    // When true in DepthPrepass, only render large solid occluders (NullPS)
+	float occluderMinRadius = 384.0f;  // Dynamic occluder threshold for DepthPrepass occluder-only mode
 	ActiveCellGrid activeCells{};
 	bool enableActiveCellCull = false;
 };
@@ -226,7 +251,7 @@ struct StaticObjectStats
 	std::uint32_t lastVisibleInstances = 0u;
 	bool visibleReadbackValid = false;
 
-	// Camera-proximity spatial LRU streaming & texture diagnostic counters
+	// Camera-proximity spatial LRU streaming, mega-pool VRAM & draw diagnostics
 	std::uint32_t totalWorldspaceVariants = 0u;
 	std::uint32_t inRangeVariants = 0u;
 	std::uint32_t activeSubmeshes = 0u;
@@ -234,15 +259,28 @@ struct StaticObjectStats
 	std::uint32_t missingDiffuseTextures = 0u;
 	std::uint32_t lastSubmittedDraws = 0u;
 	std::uint32_t lastEmptyDrawsSkipped = 0u;
+	std::uint32_t megaVertSlabs = 0u;
+	std::uint32_t megaIdxSlabs = 0u;
+	std::uint64_t megaVertBytesUsed = 0u;
+	std::uint64_t megaIdxBytesUsed = 0u;
 };
 
 struct ResidentStaticSubmesh
 {
-	std::unique_ptr<Buffer> vertBuf;
-	winrt::com_ptr<ID3D11Buffer> idxBuf;
-	std::uint32_t indexCount = 0u;
-	winrt::com_ptr<ID3D11Buffer> farIdxBuf;
-	std::uint32_t farIndexCount = 0u;
+	// Shared Mega-VB & 3-tier Mega-IB slab allocations (zero per-submesh ID3D11Buffer churn)
+	std::uint32_t vertSlabIdx = 0xFFFFFFFFu;
+	std::uint32_t baseVertex = 0u;
+	std::uint32_t vertexCount = 0u;
+	std::array<float, 2> uvMin{ 0.0f, 0.0f };
+	std::array<float, 2> uvRange{ 1.0f, 1.0f };
+
+	// Per-tier index spans: 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2.
+	// Fallback tiers alias a finer tier's slice with `ownsIdxSlice[t] == false` (zero duplicate index VRAM).
+	std::array<std::uint32_t, kStaticLodTierCount> idxSlabIdx{ 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	std::array<std::uint32_t, kStaticLodTierCount> startIndex{ 0u, 0u, 0u };
+	std::array<std::uint32_t, kStaticLodTierCount> indexCount{ 0u, 0u, 0u };
+	std::array<bool, kStaticLodTierCount> ownsIdxSlice{ false, false, false };
+
 	std::uint32_t variantId = 0xFFFFFFFFu;
 	std::uint32_t bucketIndex = 0u;
 	std::uint32_t instanceOffset = 0u;
@@ -264,9 +302,8 @@ struct ResidentStaticSubmesh
 	std::uint32_t materialFlags = StaticMeshMaterialFlags::None;
 };
 
-// Serialized DDC blob (`StreamLOD/DDC/statics/<hh>/<hash>.s3d`) storing merged full, authored, or
-// QEM-simplified static submeshes including optional shared-vertex Far LOD1 indices, diffuse/normal/RMAOS/glow
-// paths, and snow/emissive flags.
+// Serialized DDC v4 blob (`StreamLOD/DDC/statics/<hh>/<hash>.s3d`) storing merged 24-byte packed
+// vertices plus 3-tier shared-vertex indices (Near LOD0, Mid LOD1, Ultra-Far LOD2).
 struct SimplifiedStaticSubmeshAsset
 {
 	std::string diffusePath;
@@ -282,16 +319,19 @@ struct SimplifiedStaticSubmeshAsset
 	std::array<float, 3> emissiveColor{ 0.0f, 0.0f, 0.0f };
 	float emissiveMultiple = 0.0f;
 	std::uint32_t materialFlags = StaticMeshMaterialFlags::None;
+	std::array<float, 2> uvMin{ 0.0f, 0.0f };
+	std::array<float, 2> uvRange{ 1.0f, 1.0f };
 
-	std::vector<NifVertex> vertices;
+	std::vector<PackedStaticVertex> vertices;
 	std::vector<std::uint32_t> indices;
-	std::vector<std::uint32_t> farIndices;
+	std::vector<std::uint32_t> midIndices;
+	std::vector<std::uint32_t> ultraFarIndices;
 };
 
 struct StaticMeshAssetBlob
 {
 	static constexpr std::uint32_t kMagic = 0x44335353u; // "SS3D"
-	static constexpr std::uint32_t kVersion = 3u;
+	static constexpr std::uint32_t kVersion = 4u;
 
 	BoundingSphere framingSphere{};
 	bool isTruePbr = false;
@@ -419,6 +459,16 @@ private:
 	static constexpr std::uint32_t kReadbackRingSize = 3u;
 	static constexpr std::uint32_t kInvalidBucketIndex = 0xFFFFFFFFu;
 	static constexpr std::uint32_t kInvalidVariantId = 0xFFFFFFFFu;
+	static constexpr std::uint32_t kMegaVertSlabCapacity = 2097152u; // 48 MB per slab (2,097,152 x 24B PackedStaticVertex)
+	static constexpr std::uint32_t kMegaIdxSlabCapacity = 8388608u;  // 32 MB per slab (8,388,608 x 4B uint32 indices)
+
+	enum class StaticVsKind : std::uint8_t
+	{
+		Forward = 0,
+		Deferred = 1,
+		DepthAlpha = 2,
+		DepthNull = 3,
+	};
 
 	enum class VariantResidency : std::uint8_t
 	{
@@ -445,6 +495,7 @@ private:
 		std::uint32_t placementCount = 0u;
 		std::uint32_t desiredCapacity = 4u;
 		bool hasDistantLod = false;
+		bool isOccluder = false; // True when maxBoundRadius >= config_.occluderMinRadius
 
 		// Render-thread spatial LRU tracking & conservative in-range AABB
 		VariantResidency state = VariantResidency::NotLoaded;
@@ -465,6 +516,8 @@ private:
 		std::uint32_t triangleCount = 0u;
 		float readyTime = 0.0f;
 		std::uint64_t uploadRenderFrame = 0u;
+		bool hasMidLod = false;
+		bool hasUltraFarLod = false;
 		std::vector<std::uint32_t> submeshSlots;
 	};
 
@@ -504,12 +557,28 @@ private:
 		std::uint32_t count = 0u;
 	};
 
+	struct MegaVertSlab
+	{
+		std::unique_ptr<Buffer> buf;
+		std::uint32_t capacity = 0u;
+		std::uint32_t usedCount = 0u;
+		std::vector<FreeVisibleSpan> freeSpans;
+	};
+
+	struct MegaIdxSlab
+	{
+		winrt::com_ptr<ID3D11Buffer> buf;
+		std::uint32_t capacity = 0u;
+		std::uint32_t usedCount = 0u;
+		std::vector<FreeVisibleSpan> freeSpans;
+	};
+
 	struct alignas(16) SubmeshArgDesc
 	{
 		std::uint32_t bucketIndex = 0u;
 		std::uint32_t indexCount = 0u;
 		std::uint32_t instanceCapacity = 0u;
-		std::uint32_t reserved = 0u;
+		std::uint32_t startIndexLocation = 0u;
 	};
 	STATIC_ASSERT_ALIGNAS_16(SubmeshArgDesc);
 
@@ -607,7 +676,27 @@ private:
 	void FreeVisibleRange(std::uint32_t offset, std::uint32_t count);
 	void CompactVisibleRanges();
 
-	bool UploadReadyModel(ID3D11Device* device, const ReadyUploadJob& job, float currentTimer);
+	bool AllocateMegaVerts(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		std::span<const PackedStaticVertex> verts,
+		std::uint32_t& outSlabIdx,
+		std::uint32_t& outBaseVertex);
+	void FreeMegaVerts(std::uint32_t slabIdx, std::uint32_t baseVertex, std::uint32_t count);
+	bool AllocateMegaIndices(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		std::span<const std::uint32_t> indices,
+		std::uint32_t& outSlabIdx,
+		std::uint32_t& outStartIndex);
+	void FreeMegaIndices(std::uint32_t slabIdx, std::uint32_t startIndex, std::uint32_t count);
+	void ClearMegaPools();
+
+	bool UploadReadyModel(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		const ReadyUploadJob& job,
+		float currentTimer);
 	bool FinalizeIndirectArgs(ID3D11DeviceContext* ctx);
 	void UpdateVisibilityReadback(
 		ID3D11DeviceContext* ctx,
@@ -624,7 +713,7 @@ private:
 	void ClearPixelShaderCache();
 	ID3D11ComputeShader* GetCullCS(bool reverseZ);
 	ID3D11ComputeShader* GetFinalizeCS();
-	ID3D11VertexShader* GetStaticVS();
+	ID3D11VertexShader* GetStaticVS(StaticVsKind kind);
 	ID3D11PixelShader* GetStaticPS(bool deferredPass, bool reverseZ);
 	ID3D11PixelShader* GetStaticDepthPS(bool reverseZ);
 
@@ -659,9 +748,13 @@ private:
 	std::vector<std::uint32_t> residentVariantIds_;
 	std::array<std::vector<std::uint32_t>, 4> drawBuckets_;
 
-	// Reusable bucket & visible-indices pool allocators (render-thread owned)
+	// Reusable bucket, visible-indices, and Mega-VB/Mega-IB slab pool allocators (render-thread owned)
 	std::vector<std::uint32_t> freeBuckets_;
 	std::vector<FreeVisibleSpan> freeVisibleSpans_;
+	std::vector<MegaVertSlab> megaVertSlabs_;
+	std::vector<MegaIdxSlab> megaIdxSlabs_;
+	std::uint64_t megaVertBytesUsed_ = 0u;
+	std::uint64_t megaIdxBytesUsed_ = 0u;
 
 	// Camera spatial scan tracking
 	std::uint64_t tickFrame_ = 0u;
@@ -719,7 +812,10 @@ private:
 	ID3D11ComputeShader* cullCSStandardZ_ = nullptr;
 	ID3D11ComputeShader* cullCSReverseZ_ = nullptr;
 	ID3D11ComputeShader* finalizeCS_ = nullptr;
-	ID3D11VertexShader* staticVS_ = nullptr;
+	ID3D11VertexShader* staticVSForward_ = nullptr;
+	ID3D11VertexShader* staticVSDeferred_ = nullptr;
+	ID3D11VertexShader* staticVSDepthAlpha_ = nullptr;
+	ID3D11VertexShader* staticVSDepthNull_ = nullptr;
 	ID3D11PixelShader* staticPSDeferred_ = nullptr;
 	ID3D11PixelShader* staticPSForward_ = nullptr;
 	ID3D11PixelShader* staticPSDepth_ = nullptr;

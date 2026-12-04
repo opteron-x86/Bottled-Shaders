@@ -37,13 +37,18 @@ public:
         const MeshSimplifyOptions& options = {});
 
     // Simplifies `submesh.indices` directly against `submesh.vertices` WITHOUT compacting
-    // or mutating the vertex buffer, returning a valid border-locked reduced index buffer
-    // referencing the original vertex indices (for shared-vertex dual-tier Near/Far LODs).
+    // or mutating the vertex buffer, returning a valid reduced index buffer referencing
+    // the original vertex indices (for shared-vertex multi-tier Near/Mid/Ultra-Far LODs).
+    // When `allowUnlockedFallback` is true and border-locked QEM stalls on seam-heavy NIFs,
+    // falls back to unlocked attribute-preserving QEM (and optionally `meshopt_simplifySloppy`
+    // for horizon Ultra-Far tiers when `allowSloppyFallback` is true).
     [[nodiscard]] static std::vector<std::uint32_t> SimplifyIndicesInPlace(
         const NifSubmesh& submesh,
         float targetRatio,
         std::uint32_t minTriangles = 16u,
-        std::uint32_t maxTriangles = 65536u);
+        std::uint32_t maxTriangles = 65536u,
+        bool allowUnlockedFallback = false,
+        bool allowSloppyFallback = false);
 };
 
 } // namespace streamlod

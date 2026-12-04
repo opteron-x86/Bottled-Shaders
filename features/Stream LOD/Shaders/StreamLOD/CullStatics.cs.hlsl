@@ -18,19 +18,20 @@
 #include "StreamLOD/Common.hlsli"
 
 // Byte-for-byte match with `streamlod::GpuStaticInstanceData` (64 bytes, 16-byte aligned).
+// `rotQuat` is precomputed on CPU from exact Skyrim NiMatrix3::SetEulerAnglesXYZ (zero sincos on GPU).
 struct GpuStaticInstanceData
 {
-	float4 posAndScale;     // xyz = absolute world pos, w = uniform scale
-	float4 rotXyzAndRadius; // xyz = Euler XYZ radians (TESObjectREFR::data.angle), w = unscaled boundRadius
-	uint4 meta;             // x = modelIndex, y = flags, z = extraIndex, w = reserved
-	float4 colorAndFade;    // rgb = tint, w = fadeParam
+	float4 posAndScale;  // xyz = absolute world pos, w = uniform scale
+	float4 rotQuat;      // xyzw = unit quaternion matching NiMatrix3::SetEulerAnglesXYZ
+	uint4 meta;          // x = modelIndex, y = flags, z = extraIndex, w = reserved
+	float4 colorAndFade; // rgb = tint, w = fadeParam
 };
 
 // Byte-for-byte match with `streamlod::adapter::GpuStaticModelBucket` (32 bytes, 16-byte aligned).
 struct GpuStaticModelBucket
 {
 	float4 boundCenterAndRadius; // xyz = local tight framing sphere center, w = local tight framing sphere radius
-	uint bucketIndex;            // 0..BucketCount-1, or STREAMLOD_INVALID_BUCKET if not resident
+	uint bucketIndex;            // bits 0..23 = bucketIdx, bit 24 = hasMidLod, bit 25 = hasUltraFarLod (or STREAMLOD_INVALID_BUCKET)
 	uint instanceOffset;         // Start slot in shared StaticVisibleIndices buffer
 	uint instanceCapacity;       // Max visible instances reserved for this bucket
 	float readyTime;             // SharedData::Timer when static model became resident
@@ -65,8 +66,8 @@ cbuffer StaticCullParams : register(b0)
 
 	uint BucketCount;
 	uint ModelCount;
-	float FarLodDistSq; // 0 = disabled (all instances routed to Near LOD0)
-	uint Reserved;
+	float FarLodDistSq;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
+	float UltraFarLodDistSq; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
 };
 
 StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t0);
@@ -83,25 +84,15 @@ static const uint kStaticCullFlagReverseZ = 1u << 1;
 static const uint kStaticCullFlagCheckVisibilityBits = 1u << 2;
 static const uint kStaticCullFlagForceFarLod = 1u << 3;
 
-// Exact Skyrim NiMatrix3::SetEulerAnglesXYZ(eulerRad.x, eulerRad.y, eulerRad.z)
-// Equivalent to column-vector rotation R = Rx(-x) * Ry(-y) * Rz(-z).
-// Verified against CommonLibSSE-NG NiMatrix3.cpp and PenguLOD Transforms.cs.
-float3x3 StreamLODRotationMatrixXYZ(float3 eulerRad)
-{
-	float sx, cx, sy, cy, sz, cz;
-	sincos(eulerRad.x, sx, cx);
-	sincos(eulerRad.y, sy, cy);
-	sincos(eulerRad.z, sz, cz);
+static const uint kStaticBucketIndexMask = 0x00FFFFFFu;
+static const uint kStaticBucketHasMid    = 1u << 24;
+static const uint kStaticBucketHasUltra  = 1u << 25;
 
-	return float3x3(
-		cy * cz,                cy * sz,               -sy,
-		sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy,
-		cx * sy * cz + sx * sz, cx * sy * sz - sx * cz, cx * cy);
-}
-
-float3 StreamLODRotateXYZ(float3 v, float3 eulerRad)
+// 6-FMA unit quaternion rotation matching exact Skyrim NiMatrix3::SetEulerAnglesXYZ (zero sincos!).
+float3 StreamLODRotateQuat(float3 v, float4 q)
 {
-	return mul(StreamLODRotationMatrixXYZ(eulerRad), v);
+	const float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
 }
 
 groupshared uint sGroupVisibleCount;
@@ -134,14 +125,24 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 	}
 
 	// 0b. Model residency lookup via GpuStaticModelBucket.
+	uint bucketIdx = 0u;
+	bool hasMidLod = false;
+	bool hasUltraFarLod = false;
 	if (visible) {
 		const uint modelIndex = inst.meta.x;
 		if (modelIndex >= ModelCount) {
 			visible = false;
 		} else {
 			bucket = StaticBuckets[modelIndex];
-			if (bucket.bucketIndex == STREAMLOD_INVALID_BUCKET || bucket.bucketIndex >= BucketCount) {
+			if (bucket.bucketIndex == STREAMLOD_INVALID_BUCKET) {
 				visible = false;
+			} else {
+				bucketIdx = bucket.bucketIndex & kStaticBucketIndexMask;
+				hasMidLod = (bucket.bucketIndex & kStaticBucketHasMid) != 0u;
+				hasUltraFarLod = (bucket.bucketIndex & kStaticBucketHasUltra) != 0u;
+				if (bucketIdx >= BucketCount) {
+					visible = false;
+				}
 			}
 		}
 	}
@@ -154,7 +155,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 		}
 	}
 
-	// Compute exact world-space framing sphere using Skyrim 3D Euler XYZ rotation.
+	// Compute exact world-space framing sphere using precomputed unit quaternion.
 	float3 sphereCenterWorld = float3(0.0f, 0.0f, 0.0f);
 	float boundRadius = 1.0f;
 	float3 dv = float3(0.0f, 0.0f, 0.0f);
@@ -163,8 +164,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 	// 2. Camera-relative distance culling.
 	if (visible) {
 		const float scale = max(inst.posAndScale.w, 0.01f);
-		const float3 eulerRad = inst.rotXyzAndRadius.xyz;
-		sphereCenterWorld = inst.posAndScale.xyz + StreamLODRotateXYZ(bucket.boundCenterAndRadius.xyz * scale, eulerRad);
+		sphereCenterWorld = inst.posAndScale.xyz + StreamLODRotateQuat(bucket.boundCenterAndRadius.xyz * scale, inst.rotQuat);
 		boundRadius = max(bucket.boundCenterAndRadius.w * scale, 1.0f);
 
 		dv = sphereCenterWorld - FrameBuffer::CameraPosAdjust.xyz;
@@ -256,20 +256,23 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 		}
 	}
 
-	// 6. Compact surviving static instance into its per-model dual-tier indirect bucket:
-	//    Near LOD0 writes forward from front (counter = bucketIndex * 2 + 0);
-	//    Far  LOD1 writes backward from back (counter = bucketIndex * 2 + 1).
-	//    Mutually exclusive tiers guarantee nearCount + farCount <= instanceCapacity with zero extra VRAM.
+	// 6. Compact surviving static instance into its per-model 3-tier indirect bucket,
+	//    coalescing absent Mid/Ultra-Far tiers identically to CPU Render() to eliminate split draws.
 	if (visible) {
 		const bool forceFar = (CullFlags & kStaticCullFlagForceFarLod) != 0u;
-		const bool isFar = forceFar || (FarLodDistSq > 1.0f && distSq > FarLodDistSq);
-		const uint counterByteOffset = (bucket.bucketIndex * 2u + (isFar ? 1u : 0u)) * 4u;
+		uint tier = 0u;
+		if (forceFar) {
+			tier = hasUltraFarLod ? 2u : (hasMidLod ? 1u : 0u);
+		} else if (UltraFarLodDistSq > 1.0f && distSq > UltraFarLodDistSq) {
+			tier = hasUltraFarLod ? 2u : (hasMidLod ? 1u : 0u);
+		} else if (FarLodDistSq > 1.0f && distSq > FarLodDistSq) {
+			tier = hasMidLod ? 1u : 0u;
+		}
+		const uint counterByteOffset = (bucketIdx * 3u + tier) * 4u;
 		uint localSlot = 0u;
 		StaticModelCounts.InterlockedAdd(counterByteOffset, 1u, localSlot);
 		if (localSlot < bucket.instanceCapacity) {
-			const uint writeIdx = isFar
-				? (bucket.instanceOffset + bucket.instanceCapacity - 1u - localSlot)
-				: (bucket.instanceOffset + localSlot);
+			const uint writeIdx = bucket.instanceOffset + tier * bucket.instanceCapacity + localSlot;
 			StaticVisibleIndices[writeIdx] = idx;
 			InterlockedAdd(sGroupVisibleCount, 1u);
 		}

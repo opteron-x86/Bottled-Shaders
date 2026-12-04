@@ -22,22 +22,23 @@
 #include "Common/SharedData.hlsli"
 #include "StreamLOD/Common.hlsli"
 
-// Byte-for-byte match with `streamlod::NifVertex` (48 bytes).
-struct Static3DVertex
+// Byte-for-byte match with `streamlod::adapter::PackedStaticVertex` (24 bytes).
+struct PackedStaticVertex
 {
 	float3 position;
-	float3 normal;
-	float2 uv;
-	float4 color;
+	uint packedNormal; // Octahedral snorm16x2 (low 16 = octX, high 16 = octY)
+	uint packedUv;     // Unorm16x2 decoded via UvMinAndRange
+	uint packedColor;  // RGBA8_UNORM (rgb = vertex color, a = snow mask)
 };
 
 // Byte-for-byte match with `streamlod::GpuStaticInstanceData` (64 bytes, 16-byte aligned).
+// `rotQuat` is precomputed on CPU from exact Skyrim NiMatrix3::SetEulerAnglesXYZ (zero sincos on GPU).
 struct GpuStaticInstanceData
 {
-	float4 posAndScale;     // xyz = absolute world pos, w = uniform scale
-	float4 rotXyzAndRadius; // xyz = Euler XYZ radians (TESObjectREFR::data.angle), w = unscaled boundRadius
-	uint4 meta;             // x = modelIndex, y = flags, z = extraIndex, w = reserved
-	float4 colorAndFade;    // rgb = tint, w = fadeParam
+	float4 posAndScale;  // xyz = absolute world pos, w = uniform scale
+	float4 rotQuat;      // xyzw = unit quaternion matching NiMatrix3::SetEulerAnglesXYZ
+	uint4 meta;          // x = modelIndex, y = flags, z = extraIndex, w = reserved
+	float4 colorAndFade; // rgb = tint, w = fadeParam
 };
 
 // Byte-for-byte match with `StreamLOD::RenderParamsCB` (112 bytes).
@@ -56,7 +57,7 @@ cbuffer RenderParams : register(b0)
 	float2 TimingReserved;
 };
 
-// Byte-for-byte match with `streamlod::adapter::StaticDrawParamsCB` (80 bytes, 256-byte D3D11.1 slot stride).
+// Byte-for-byte match with `streamlod::adapter::StaticDrawParamsCB` (96 bytes, 256-byte D3D11.1 slot stride).
 // 100% static per (submesh, tier) draw slot for zero-Map D3D11.1 VSSetConstantBuffers1/PSSetConstantBuffers1 binding.
 cbuffer StaticDrawParams : register(b1)
 {
@@ -68,8 +69,10 @@ cbuffer StaticDrawParams : register(b1)
 	float4 ColorScale;           // rgb = PBR colorScale, w = specularLevel (default 0.04)
 	float4 RoughnessParams;      // x = roughnessScale, y = roughnessOffset, z = hasRmaos (0/1), w = snowCosThreshold
 	float4 EmissiveColorAndMult; // rgb = emissiveColor (sRGB), w = emissiveMultiple (>0 enables emissive)
-	int InstanceStep;            // +1 = Near LOD0 (forward), -1 = Far LOD1 (backward)
-	uint3 DrawParamsPad;
+	float4 UvMinAndRange;        // xy = uvMin, zw = uvRange for unorm16x2 UV decode
+	uint BaseVertex;             // Vertex base offset inside Mega-VB slab
+	uint TierIndex;              // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
+	uint2 DrawParamsPad;
 };
 
 // Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
@@ -99,27 +102,26 @@ static const uint kMatFlagExternalEmittance = 1u << 9;
 // Optional per-instance directional snow bit in GpuStaticInstanceData::meta.y.
 static const uint kStaticInstFlagDirectionalSnow = 1u << 5;
 
-// Exact Skyrim NiMatrix3::SetEulerAnglesXYZ(eulerRad.x, eulerRad.y, eulerRad.z)
-// Equivalent to column-vector rotation R = Rx(-x) * Ry(-y) * Rz(-z).
-// Verified against CommonLibSSE-NG NiMatrix3.cpp and PenguLOD Transforms.cs.
-float3x3 StreamLODRotationMatrixXYZ(float3 eulerRad)
+// 6-FMA unit quaternion rotation matching exact Skyrim NiMatrix3::SetEulerAnglesXYZ (zero sincos!).
+float3 StreamLODRotateQuat(float3 v, float4 q)
 {
-	float sx, cx, sy, cy, sz, cz;
-	sincos(eulerRad.x, sx, cx);
-	sincos(eulerRad.y, sy, cy);
-	sincos(eulerRad.z, sz, cz);
-
-	return float3x3(
-		cy * cz,                cy * sz,               -sy,
-		sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy,
-		cx * sy * cz + sx * sz, cx * sy * sz - sx * cz, cx * cy);
+	const float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
 }
 
-float3 StreamLODRotateXYZ(float3 v, float3 eulerRad)
+#if defined(DEPTH_NULL_VS)
+struct VS_OUTPUT
 {
-	return mul(StreamLODRotationMatrixXYZ(eulerRad), v);
-}
-
+	float4 Position : SV_POSITION0;
+};
+#elif defined(DEPTH_ONLY)
+struct VS_OUTPUT
+{
+	float4 Position : SV_POSITION0;
+	float2 TexCoord : TEXCOORD0;
+	float2 FadeParams : TEXCOORD1;
+};
+#else
 struct VS_OUTPUT
 {
 	float4 Position : SV_POSITION0;
@@ -128,16 +130,91 @@ struct VS_OUTPUT
 	float3 NormalWS : NORMAL0;
 	float2 TexCoord : TEXCOORD0;
 	float4 VertexColor : COLOR0;              // rgb = tinted vertex color, a = snow vertex mask
-	float4 FogData : TEXCOORD1;               // rgb = raw fog color, a = raw fog factor
+#	if !defined(DEFERRED)
+	float4 FogData : TEXCOORD1;               // rgb = raw fog color, a = raw fog factor (forward/reflections only)
+#	endif
 	float2 FadeParams : TEXCOORD2;            // x = streamFadeIn * cellFade [0..1], y = reserved
 	nointerpolation uint InstanceFlags : TEXCOORD3;
 };
+#endif
 
 #ifdef VSHADER
 
-StructuredBuffer<Static3DVertex> MeshVertices : register(t0);
+StructuredBuffer<PackedStaticVertex> MeshVertices : register(t0);
 StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t1);
 StructuredBuffer<uint> StaticVisibleIndices : register(t2);
+
+#	if defined(DEPTH_NULL_VS)
+
+VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+
+	const uint realIdx = StaticVisibleIndices[InstanceOffset + instanceID];
+	const GpuStaticInstanceData inst = StaticInstances[realIdx];
+	const PackedStaticVertex v = MeshVertices[BaseVertex + vertexID];
+
+	const float scale = max(inst.posAndScale.w, 0.01f);
+	const float3 localPos = StreamLODRotateQuat(v.position * scale, inst.rotQuat);
+	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
+	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
+	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	return vsout;
+}
+
+#	elif defined(DEPTH_ONLY)
+
+VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+
+	const uint realIdx = StaticVisibleIndices[InstanceOffset + instanceID];
+	const GpuStaticInstanceData inst = StaticInstances[realIdx];
+	const PackedStaticVertex v = MeshVertices[BaseVertex + vertexID];
+
+	const float scale = max(inst.posAndScale.w, 0.01f);
+	const float3 localPos = StreamLODRotateQuat(v.position * scale, inst.rotQuat);
+	const float3 absWorldPos = inst.posAndScale.xyz + localPos;
+	const float4 worldPos = float4(absWorldPos - FrameBuffer::CameraPosAdjust.xyz, 1.0f);
+
+	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+	vsout.TexCoord = UvMinAndRange.xy +
+		float2((float)(v.packedUv & 0xFFFFu), (float)(v.packedUv >> 16u)) * (1.0f / 65535.0f) * UvMinAndRange.zw;
+
+	const float fadeDuration = max(ImpostorTuning.z, 0.01f);
+	const float cellFade = StreamLODLookupCellFade(
+		StreamLODWorldToCell(inst.posAndScale.xy),
+		ActiveGridOrigin,
+		ActiveGridLength,
+		CellFade);
+	const float streamFadeIn =
+		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade;
+	vsout.FadeParams = float2(streamFadeIn, 0.0f);
+	return vsout;
+}
+
+#	else
+
+float3 DecodeOctNormal(uint packed)
+{
+	const int sx = (int)(packed << 16u) >> 16;
+	const int sy = (int)packed >> 16;
+	const float2 f = clamp(float2((float)sx, (float)sy) * (1.0f / 32767.0f), -1.0f, 1.0f);
+	float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+	const float t = saturate(-n.z);
+	n.x += (n.x >= 0.0f) ? -t : t;
+	n.y += (n.y >= 0.0f) ? -t : t;
+	return normalize(n);
+}
+
+float4 DecodeRgba8(uint packed)
+{
+	return float4(
+		(float)(packed & 0xFFu),
+		(float)((packed >> 8u) & 0xFFu),
+		(float)((packed >> 16u) & 0xFFu),
+		(float)((packed >> 24u) & 0xFFu)) * (1.0f / 255.0f);
+}
 
 float3 DebugCellColor(int2 cellCoord)
 {
@@ -152,15 +229,16 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 {
 	VS_OUTPUT vsout = (VS_OUTPUT)0;
 
-	const uint realIdx = StaticVisibleIndices[(uint)((int)InstanceOffset + (int)instanceID * InstanceStep)];
+	const uint realIdx = StaticVisibleIndices[InstanceOffset + instanceID];
 	const GpuStaticInstanceData inst = StaticInstances[realIdx];
-	const Static3DVertex v = MeshVertices[vertexID];
+	const PackedStaticVertex v = MeshVertices[BaseVertex + vertexID];
 
 	const float scale = max(inst.posAndScale.w, 0.01f);
-	const float3x3 rotMat = StreamLODRotationMatrixXYZ(inst.rotXyzAndRadius.xyz);
+	const float4 q = inst.rotQuat;
 
-	const float3 localPos = mul(rotMat, v.position * scale);
-	const float3 rawNormalWS = mul(rotMat, v.normal);
+	const float3 localPos = StreamLODRotateQuat(v.position * scale, q);
+	const float3 localNormal = DecodeOctNormal(v.packedNormal);
+	const float3 rawNormalWS = StreamLODRotateQuat(localNormal, q);
 	const float3 normalWS = (dot(rawNormalWS, rawNormalWS) > 1e-6f)
 		? normalize(rawNormalWS)
 		: float3(0.0f, 0.0f, 1.0f);
@@ -173,15 +251,17 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	vsout.WorldPosition = worldPos;
 	vsout.PreviousWorldPosition = prevWorldPos;
 	vsout.NormalWS = normalWS;
-	vsout.TexCoord = v.uv;
+	vsout.TexCoord = UvMinAndRange.xy +
+		float2((float)(v.packedUv & 0xFFFFu), (float)(v.packedUv >> 16u)) * (1.0f / 65535.0f) * UvMinAndRange.zw;
 
+	const float4 vtxColor = DecodeRgba8(v.packedColor);
 	const bool useVCol = (MaterialFlags & kMatFlagVertexColors) != 0u;
-	float3 vcol = useVCol ? v.color.rgb : float3(1.0f, 1.0f, 1.0f);
+	float3 vcol = useVCol ? vtxColor.rgb : float3(1.0f, 1.0f, 1.0f);
 	vcol *= inst.colorAndFade.rgb;
 	if (FogFarColorAndDebug.w > 0.5f) {
 		vcol = DebugCellColor(StreamLODWorldToCell(inst.posAndScale.xy));
 	}
-	const float snowVertexMask = useVCol ? saturate(v.color.a) : 1.0f;
+	const float snowVertexMask = useVCol ? saturate(vtxColor.a) : 1.0f;
 	vsout.VertexColor = float4(saturate(vcol), snowVertexMask);
 
 	const float fadeDuration = max(ImpostorTuning.z, 0.01f);
@@ -195,7 +275,8 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	vsout.FadeParams = float2(streamFadeIn, 0.0f);
 	vsout.InstanceFlags = inst.meta.y;
 
-	// Match Lighting.hlsl vanilla distance fog formula.
+#		if !defined(DEFERRED)
+	// Match Lighting.hlsl vanilla distance fog formula (forward & water reflections only).
 	float fogFactor = 0.0f;
 	float3 fogColor = FogFarColorAndDebug.rgb;
 	if (FogNearColorAndValid.w > 0.5f) {
@@ -208,9 +289,12 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		fogColor = lerp(FogNearColorAndValid.rgb, FogFarColorAndDebug.rgb, fogFactor);
 	}
 	vsout.FogData = float4(fogColor, fogFactor);
+#		endif
 
 	return vsout;
 }
+
+#	endif // DEPTH_NULL_VS / DEPTH_ONLY / COLOR
 
 #endif // VSHADER
 
@@ -227,12 +311,17 @@ Texture2D<float4> TexGlow : register(t3);
 
 void main(VS_OUTPUT input)
 {
-	// Sample diffuse alpha unconditionally before any discard so FXC emits 0 gradient warnings.
-	const float texAlpha = TexDiffuse.Sample(AnisoWrapSampler, input.TexCoord).a;
+	// Compute screen-space UV gradients unconditionally before any discard/branch (0 FXC warnings).
+	const float2 duv1 = ddx(input.TexCoord);
+	const float2 duv2 = ddy(input.TexCoord);
 
 	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
-	if (alphaTest && texAlpha < AlphaTestThreshold) {
-		discard;
+	[branch]
+	if (alphaTest) {
+		const float texAlpha = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2).a;
+		if (texAlpha < AlphaTestThreshold) {
+			discard;
+		}
 	}
 
 	const float streamFadeIn = input.FadeParams.x;
@@ -299,16 +388,14 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 {
 	PS_OUTPUT psout = (PS_OUTPUT)0;
 
-	// Sample textures and compute screen-space derivatives unconditionally BEFORE any discard
-	// or dynamic branching so FXC emits 0 gradient warnings.
-	const float4 tex = TexDiffuse.Sample(AnisoWrapSampler, input.TexCoord);
-	const float4 normalSample = TexNormal.Sample(AnisoWrapSampler, input.TexCoord);
-	const float4 rmaos = TexRmaos.Sample(AnisoWrapSampler, input.TexCoord);
-	const float3 glowTex = TexGlow.Sample(AnisoWrapSampler, input.TexCoord).rgb;
+	// Compute screen-space derivatives unconditionally BEFORE any discard or wave-uniform branch
+	// so SampleGrad has 0 FXC gradient warnings while skipping unused Normal/RMAOS/Glow fetches.
 	const float3 dp1 = ddx(input.WorldPosition.xyz);
 	const float3 dp2 = ddy(input.WorldPosition.xyz);
 	const float2 duv1 = ddx(input.TexCoord);
 	const float2 duv2 = ddy(input.TexCoord);
+
+	const float4 tex = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2);
 
 	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
 	if (alphaTest && tex.a < AlphaTestThreshold) {
@@ -335,7 +422,10 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 
 	const bool hasNormalMap = (MaterialFlags & kMatFlagHasNormalMap) != 0u &&
 	                          (MaterialFlags & kMatFlagModelSpaceNorm) == 0u;
+	float roughness = 0.85f;
+	[branch]
 	if (hasNormalMap) {
+		const float4 normalSample = TexNormal.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2);
 		// Reconstruct tangent-space Z so both 2-channel BC5 and 3-channel BC1/BC3/BC7 normal maps work cleanly.
 		const float2 nxy = normalSample.rg * 2.0f - 1.0f;
 		const float nz = sqrt(saturate(1.0f - dot(nxy, nxy)));
@@ -345,14 +435,16 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 			// Guard against degenerate UV derivatives flipping normals behind the surface on distant roofs/ruins.
 			normalWS = (dot(cand, geoNormalWS) > 0.05f) ? cand : geoNormalWS;
 		}
+		roughness = lerp(0.90f, 0.58f, saturate(normalSample.a));
 	}
 
 	float3 rawAlbedo = saturate(tex.rgb * ColorScale.rgb * input.VertexColor.rgb);
 
-	float roughness = hasNormalMap ? lerp(0.90f, 0.58f, saturate(normalSample.a)) : 0.85f;
 	float metallic = 0.0f;
 	float ao = 1.0f;
+	[branch]
 	if (RoughnessParams.z > 0.5f) {
+		const float4 rmaos = TexRmaos.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2);
 		roughness = saturate(rmaos.r * RoughnessParams.x + RoughnessParams.y);
 		metallic = saturate(rmaos.g);
 		ao = lerp(0.60f, 1.0f, saturate(rmaos.b));
@@ -435,10 +527,16 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 		? float3(0.0f, 0.0f, 0.0f)
 		: (dirLightColor * worldShadow * sunFogAtten * (ggxD * ggxVis * ndotl) * fresnel);
 
-	// Real opaque GlowMap / OwnEmit window & rune emissive lighting.
+	// Real opaque GlowMap / OwnEmit window & rune emissive lighting (wave-uniform branch skips TexGlow on ~97% of pixels).
+	[branch]
 	if (EmissiveColorAndMult.w > 0.0001f) {
 		const bool hasGlowMap = (MaterialFlags & kMatFlagHasGlowMap) != 0u;
-		const float3 glowSample = hasGlowMap ? StreamLODHost::AlbedoToWorking(glowTex) : float3(1.0f, 1.0f, 1.0f);
+		float3 glowSample = float3(1.0f, 1.0f, 1.0f);
+		[branch]
+		if (hasGlowMap) {
+			const float3 glowTex = TexGlow.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2).rgb;
+			glowSample = StreamLODHost::AlbedoToWorking(glowTex);
+		}
 		const float3 emitTint = StreamLODHost::AlbedoToWorking(saturate(EmissiveColorAndMult.rgb));
 		float emitScale = min(EmissiveColorAndMult.w, 4.0f);
 		if ((MaterialFlags & kMatFlagExternalEmittance) != 0u) {

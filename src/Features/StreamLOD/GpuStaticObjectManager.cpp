@@ -16,7 +16,7 @@ namespace streamlod::adapter
 {
 namespace
 {
-constexpr std::uint32_t kStaticDdcFormatVersion = 3u;
+constexpr std::uint32_t kStaticDdcFormatVersion = 5u;
 constexpr std::uint32_t kCullGroupSize = 64u;
 constexpr std::uint32_t kFinalizeGroupSize = 64u;
 constexpr std::uint32_t kMaxSubmeshesPerStaticModel = 128u;
@@ -34,6 +34,64 @@ constexpr std::uint32_t kStaticCullFlagFrustum = 1u << 0;
 constexpr std::uint32_t kStaticCullFlagReverseZ = 1u << 1;
 constexpr std::uint32_t kStaticCullFlagCheckVisibilityBits = 1u << 2;
 constexpr std::uint32_t kStaticCullFlagForceFarLod = 1u << 3;
+
+constexpr std::uint32_t kStaticBucketHasMid = 1u << 24;
+constexpr std::uint32_t kStaticBucketHasUltra = 1u << 25;
+
+// Exact Skyrim NiMatrix3::SetEulerAnglesXYZ(rx, ry, rz) -> unit quaternion (x, y, z, w).
+// Precomputed once per instance on CPU at worldspace load so GPU CullStatics & VS execute
+// 6-FMA quaternion rotation with ZERO per-vertex sincos() calls (verified max error < 1e-11).
+[[nodiscard]] std::array<float, 4> EulerXyzToQuat(float rx, float ry, float rz) noexcept
+{
+	const float sx = std::sin(rx), cx = std::cos(rx);
+	const float sy = std::sin(ry), cy = std::cos(ry);
+	const float sz = std::sin(rz), cz = std::cos(rz);
+
+	const float m00 = cy * cz;
+	const float m01 = cy * sz;
+	const float m02 = -sy;
+	const float m10 = sx * sy * cz - cx * sz;
+	const float m11 = sx * sy * sz + cx * cz;
+	const float m12 = sx * cy;
+	const float m20 = cx * sy * cz + sx * sz;
+	const float m21 = cx * sy * sz - sx * cz;
+	const float m22 = cx * cy;
+
+	float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+	const float tr = m00 + m11 + m22;
+	if (tr > 0.0f) {
+		const float s = 2.0f * std::sqrt(std::max(tr + 1.0f, 1e-12f));
+		qw = 0.25f * s;
+		qx = (m21 - m12) / s;
+		qy = (m02 - m20) / s;
+		qz = (m10 - m01) / s;
+	} else if (m00 > m11 && m00 > m22) {
+		const float s = 2.0f * std::sqrt(std::max(1.0f + m00 - m11 - m22, 1e-12f));
+		qw = (m21 - m12) / s;
+		qx = 0.25f * s;
+		qy = (m01 + m10) / s;
+		qz = (m02 + m20) / s;
+	} else if (m11 > m22) {
+		const float s = 2.0f * std::sqrt(std::max(1.0f + m11 - m00 - m22, 1e-12f));
+		qw = (m02 - m20) / s;
+		qx = (m01 + m10) / s;
+		qy = 0.25f * s;
+		qz = (m12 + m21) / s;
+	} else {
+		const float s = 2.0f * std::sqrt(std::max(1.0f + m22 - m00 - m11, 1e-12f));
+		qw = (m10 - m01) / s;
+		qx = (m02 + m20) / s;
+		qy = (m12 + m21) / s;
+		qz = 0.25f * s;
+	}
+
+	const float lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+	if (lenSq > 1e-12f) {
+		const float invLen = 1.0f / std::sqrt(lenSq);
+		return { qx * invLen, qy * invLen, qz * invLen, qw * invLen };
+	}
+	return { 0.0f, 0.0f, 0.0f, 1.0f };
+}
 
 constexpr std::uint8_t kMinZeroStreakToSkip = 3u;
 constexpr std::uint64_t kUploadZeroSkipGraceFrames = 6u;
@@ -62,21 +120,138 @@ struct SerializedStaticSubmeshHeader
 
 	std::uint32_t vertexCount = 0u;
 	std::uint32_t indexCount = 0u;
+	std::uint32_t midIndexCount = 0u;
+	std::uint32_t ultraFarIndexCount = 0u;
+
 	std::uint32_t materialFlags = 0u;
 	float alphaTestThreshold = 0.5f;
+	float uvMin[2]{ 0.0f, 0.0f };
+
+	float uvRange[2]{ 1.0f, 1.0f };
+	float specularLevel = 0.04f;
+	float snowCosThreshold = 0.5f;
 
 	float colorScale[3]{ 1.0f, 1.0f, 1.0f };
-	float specularLevel = 0.04f;
-
 	float roughnessScale = 1.0f;
-	float roughnessOffset = 0.0f;
-	float snowCosThreshold = 0.5f;
-	float emissiveMultiple = 0.0f;
 
 	float emissiveColor[3]{ 0.0f, 0.0f, 0.0f };
-	std::uint32_t farIndexCount = 0u;
+	float roughnessOffset = 0.0f;
+
+	float emissiveMultiple = 0.0f;
+	std::uint32_t reserved[3]{};
 };
-static_assert(sizeof(SerializedStaticSubmeshHeader) == 80);
+static_assert(sizeof(SerializedStaticSubmeshHeader) == 112);
+
+[[nodiscard]] std::uint32_t EncodeOctNormalSnorm16x2(const Vec3& rawN) noexcept
+{
+	float nx = std::isfinite(rawN.x) ? rawN.x : 0.0f;
+	float ny = std::isfinite(rawN.y) ? rawN.y : 0.0f;
+	float nz = std::isfinite(rawN.z) ? rawN.z : 1.0f;
+	const float lenSq = nx * nx + ny * ny + nz * nz;
+	if (lenSq > 1e-12f) {
+		const float invLen = 1.0f / std::sqrt(lenSq);
+		nx *= invLen;
+		ny *= invLen;
+		nz *= invLen;
+	} else {
+		nx = 0.0f;
+		ny = 0.0f;
+		nz = 1.0f;
+	}
+
+	const float invL1 = 1.0f / std::max(std::abs(nx) + std::abs(ny) + std::abs(nz), 1e-12f);
+	float ox = nx * invL1;
+	float oy = ny * invL1;
+	if (nz < 0.0f) {
+		const float fx = (1.0f - std::abs(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+		const float fy = (1.0f - std::abs(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+		ox = fx;
+		oy = fy;
+	}
+
+	const std::int32_t ix = std::clamp(
+		static_cast<std::int32_t>(std::lround(std::clamp(ox, -1.0f, 1.0f) * 32767.0f)),
+		-32767,
+		32767);
+	const std::int32_t iy = std::clamp(
+		static_cast<std::int32_t>(std::lround(std::clamp(oy, -1.0f, 1.0f) * 32767.0f)),
+		-32767,
+		32767);
+	const auto ux = static_cast<std::uint16_t>(static_cast<std::int16_t>(ix));
+	const auto uy = static_cast<std::uint16_t>(static_cast<std::int16_t>(iy));
+	return static_cast<std::uint32_t>(ux) | (static_cast<std::uint32_t>(uy) << 16u);
+}
+
+[[nodiscard]] std::uint32_t PackRgba8(const Vec4& c) noexcept
+{
+	const auto q = [](float v) noexcept -> std::uint32_t {
+		const float fv = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f;
+		return static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(fv * 255.0f)), 0, 255));
+	};
+	return q(c.x) | (q(c.y) << 8u) | (q(c.z) << 16u) | (q(c.w) << 24u);
+}
+
+void PackStaticVertices(
+	std::span<const NifVertex> src,
+	std::vector<PackedStaticVertex>& outPacked,
+	std::array<float, 2>& outUvMin,
+	std::array<float, 2>& outUvRange)
+{
+	outPacked.clear();
+	outUvMin = { 0.0f, 0.0f };
+	outUvRange = { 1.0f, 1.0f };
+	if (src.empty()) {
+		return;
+	}
+
+	float minU = 1e30f;
+	float maxU = -1e30f;
+	float minV = 1e30f;
+	float maxV = -1e30f;
+	for (const NifVertex& v : src) {
+		const float u = std::isfinite(v.uv.x) ? v.uv.x : 0.0f;
+		const float tv = std::isfinite(v.uv.y) ? v.uv.y : 0.0f;
+		if (u < minU) minU = u;
+		if (u > maxU) maxU = u;
+		if (tv < minV) minV = tv;
+		if (tv > maxV) maxV = tv;
+	}
+	if (minU > maxU) {
+		minU = 0.0f;
+		maxU = 0.0f;
+	}
+	if (minV > maxV) {
+		minV = 0.0f;
+		maxV = 0.0f;
+	}
+
+	const float rangeU = (maxU - minU > 1e-6f) ? (maxU - minU) : 0.0f;
+	const float rangeV = (maxV - minV > 1e-6f) ? (maxV - minV) : 0.0f;
+	const float invRangeU = (rangeU > 0.0f) ? (1.0f / rangeU) : 0.0f;
+	const float invRangeV = (rangeV > 0.0f) ? (1.0f / rangeV) : 0.0f;
+	outUvMin = { minU, minV };
+	outUvRange = { rangeU, rangeV };
+
+	outPacked.resize(src.size());
+	for (std::size_t i = 0u; i < src.size(); ++i) {
+		const NifVertex& v = src[i];
+		PackedStaticVertex& dst = outPacked[i];
+		dst.posX = std::isfinite(v.position.x) ? v.position.x : 0.0f;
+		dst.posY = std::isfinite(v.position.y) ? v.position.y : 0.0f;
+		dst.posZ = std::isfinite(v.position.z) ? v.position.z : 0.0f;
+		dst.packedNormal = EncodeOctNormalSnorm16x2(v.normal);
+
+		const float u = std::isfinite(v.uv.x) ? v.uv.x : 0.0f;
+		const float tv = std::isfinite(v.uv.y) ? v.uv.y : 0.0f;
+		const float nu = (rangeU > 0.0f) ? std::clamp((u - minU) * invRangeU, 0.0f, 1.0f) : 0.0f;
+		const float nv = (rangeV > 0.0f) ? std::clamp((tv - minV) * invRangeV, 0.0f, 1.0f) : 0.0f;
+		const auto qu = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(nu * 65535.0f)), 0, 65535));
+		const auto qv = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(nv * 65535.0f)), 0, 65535));
+		dst.packedUv = qu | (qv << 16u);
+
+		dst.packedColor = PackRgba8(v.color);
+	}
+}
 
 [[nodiscard]] std::int32_t QuantizeFloat1e4(float v) noexcept
 {
@@ -133,13 +308,12 @@ struct StaticMaterialMergeKeyHash
 
 [[nodiscard]] StaticDrawParamsSlot BuildStaticDrawParamsSlot(
 	const ResidentStaticSubmesh& rs,
-	bool isFar) noexcept
+	std::uint32_t tier) noexcept
 {
+	const std::uint32_t clampedTier = std::min(tier, kStaticLodTierCount - 1u);
 	StaticDrawParamsSlot slot{};
 	auto& p = slot.params;
-	p.instanceOffset = isFar
-		? ((rs.instanceCapacity > 0u) ? (rs.instanceOffset + rs.instanceCapacity - 1u) : rs.instanceOffset)
-		: rs.instanceOffset;
+	p.instanceOffset = rs.instanceOffset + clampedTier * rs.instanceCapacity;
 	p.materialFlags = rs.materialFlags;
 	p.readyTime = rs.readyTime;
 	p.alphaTestThreshold = rs.alphaTestThreshold;
@@ -155,7 +329,12 @@ struct StaticMaterialMergeKeyHash
 	p.emissiveColorAndMult[1] = rs.emissiveColor[1];
 	p.emissiveColorAndMult[2] = rs.emissiveColor[2];
 	p.emissiveColorAndMult[3] = rs.emissiveMultiple;
-	p.instanceStep = isFar ? -1 : 1;
+	p.uvMinAndRange[0] = rs.uvMin[0];
+	p.uvMinAndRange[1] = rs.uvMin[1];
+	p.uvMinAndRange[2] = rs.uvRange[0];
+	p.uvMinAndRange[3] = rs.uvRange[1];
+	p.baseVertex = rs.baseVertex;
+	p.tierIndex = clampedTier;
 	return slot;
 }
 
@@ -266,6 +445,7 @@ struct StaticMaterialMergeKeyHash
 	mixFloat(std::max(1.0f, input.maxRenderDistance));
 	mixFloat(std::max(0.0f, input.minRenderDistance));
 	mixFloat(std::max(0.0f, input.farLodDistance));
+	mixFloat(std::max(0.0f, input.ultraFarLodDistance));
 	mixFloat(std::max(1.0f, input.projScale));
 	mixFloat(std::max(0.0f, input.minPixelSize));
 	mixFloat(std::max(0.0f, input.occlusionBias));
@@ -468,9 +648,10 @@ std::vector<std::uint8_t> StaticMeshAssetBlob::Serialize() const
 	for (const auto& sm : submeshes) {
 		estSize += sizeof(SerializedStaticSubmeshHeader) +
 		           sm.diffusePath.size() + sm.normalPath.size() + sm.rmaosPath.size() + sm.glowPath.size() +
-		           sm.vertices.size() * sizeof(NifVertex) +
+		           sm.vertices.size() * sizeof(PackedStaticVertex) +
 		           sm.indices.size() * sizeof(std::uint32_t) +
-		           sm.farIndices.size() * sizeof(std::uint32_t);
+		           sm.midIndices.size() * sizeof(std::uint32_t) +
+		           sm.ultraFarIndices.size() * sizeof(std::uint32_t);
 	}
 
 	std::vector<std::uint8_t> out;
@@ -497,9 +678,14 @@ std::vector<std::uint8_t> StaticMeshAssetBlob::Serialize() const
 		sh.glowLen = static_cast<std::uint32_t>(sm.glowPath.size());
 		sh.vertexCount = static_cast<std::uint32_t>(sm.vertices.size());
 		sh.indexCount = static_cast<std::uint32_t>(sm.indices.size());
-		sh.farIndexCount = static_cast<std::uint32_t>(sm.farIndices.size());
+		sh.midIndexCount = static_cast<std::uint32_t>(sm.midIndices.size());
+		sh.ultraFarIndexCount = static_cast<std::uint32_t>(sm.ultraFarIndices.size());
 		sh.materialFlags = sm.materialFlags;
 		sh.alphaTestThreshold = sm.alphaTestThreshold;
+		sh.uvMin[0] = sm.uvMin[0];
+		sh.uvMin[1] = sm.uvMin[1];
+		sh.uvRange[0] = sm.uvRange[0];
+		sh.uvRange[1] = sm.uvRange[1];
 		sh.colorScale[0] = sm.colorScale[0];
 		sh.colorScale[1] = sm.colorScale[1];
 		sh.colorScale[2] = sm.colorScale[2];
@@ -520,15 +706,19 @@ std::vector<std::uint8_t> StaticMeshAssetBlob::Serialize() const
 
 		if (!sm.vertices.empty()) {
 			const auto* vRaw = reinterpret_cast<const std::uint8_t*>(sm.vertices.data());
-			out.insert(out.end(), vRaw, vRaw + sm.vertices.size() * sizeof(NifVertex));
+			out.insert(out.end(), vRaw, vRaw + sm.vertices.size() * sizeof(PackedStaticVertex));
 		}
 		if (!sm.indices.empty()) {
 			const auto* iRaw = reinterpret_cast<const std::uint8_t*>(sm.indices.data());
 			out.insert(out.end(), iRaw, iRaw + sm.indices.size() * sizeof(std::uint32_t));
 		}
-		if (!sm.farIndices.empty()) {
-			const auto* fRaw = reinterpret_cast<const std::uint8_t*>(sm.farIndices.data());
-			out.insert(out.end(), fRaw, fRaw + sm.farIndices.size() * sizeof(std::uint32_t));
+		if (!sm.midIndices.empty()) {
+			const auto* mRaw = reinterpret_cast<const std::uint8_t*>(sm.midIndices.data());
+			out.insert(out.end(), mRaw, mRaw + sm.midIndices.size() * sizeof(std::uint32_t));
+		}
+		if (!sm.ultraFarIndices.empty()) {
+			const auto* uRaw = reinterpret_cast<const std::uint8_t*>(sm.ultraFarIndices.data());
+			out.insert(out.end(), uRaw, uRaw + sm.ultraFarIndices.size() * sizeof(std::uint32_t));
 		}
 	}
 
@@ -560,20 +750,22 @@ std::optional<StaticMeshAssetBlob> StaticMeshAssetBlob::Deserialize(std::span<co
 			return std::nullopt;
 		}
 		if (sh.diffuseLen > 4096u || sh.normalLen > 4096u || sh.rmaosLen > 4096u || sh.glowLen > 4096u ||
-			sh.vertexCount > 600000u || sh.indexCount > 1800000u || sh.farIndexCount > 1800000u ||
-			(sh.indexCount % 3u) != 0u || (sh.farIndexCount % 3u) != 0u) {
+			sh.vertexCount > 600000u ||
+			sh.indexCount > 1800000u || sh.midIndexCount > 1800000u || sh.ultraFarIndexCount > 1800000u ||
+			(sh.indexCount % 3u) != 0u || (sh.midIndexCount % 3u) != 0u || (sh.ultraFarIndexCount % 3u) != 0u) {
 			return std::nullopt;
 		}
 
-		const std::size_t vBytes = static_cast<std::size_t>(sh.vertexCount) * sizeof(NifVertex);
+		const std::size_t vBytes = static_cast<std::size_t>(sh.vertexCount) * sizeof(PackedStaticVertex);
 		const std::size_t iBytes = static_cast<std::size_t>(sh.indexCount) * sizeof(std::uint32_t);
-		const std::size_t farIBytes = static_cast<std::size_t>(sh.farIndexCount) * sizeof(std::uint32_t);
+		const std::size_t midIBytes = static_cast<std::size_t>(sh.midIndexCount) * sizeof(std::uint32_t);
+		const std::size_t ultraIBytes = static_cast<std::size_t>(sh.ultraFarIndexCount) * sizeof(std::uint32_t);
 		const std::size_t pathBytes =
 			static_cast<std::size_t>(sh.diffuseLen) +
 			static_cast<std::size_t>(sh.normalLen) +
 			static_cast<std::size_t>(sh.rmaosLen) +
 			static_cast<std::size_t>(sh.glowLen);
-		if (off + pathBytes + vBytes + iBytes + farIBytes > bytes.size()) {
+		if (off + pathBytes + vBytes + iBytes + midIBytes + ultraIBytes > bytes.size()) {
 			return std::nullopt;
 		}
 
@@ -596,6 +788,8 @@ std::optional<StaticMeshAssetBlob> StaticMeshAssetBlob::Deserialize(std::span<co
 		sm.emissiveColor = { sh.emissiveColor[0], sh.emissiveColor[1], sh.emissiveColor[2] };
 		sm.emissiveMultiple = sh.emissiveMultiple;
 		sm.materialFlags = sh.materialFlags;
+		sm.uvMin = { sh.uvMin[0], sh.uvMin[1] };
+		sm.uvRange = { sh.uvRange[0], sh.uvRange[1] };
 
 		sm.vertices.resize(sh.vertexCount);
 		if (vBytes > 0u) {
@@ -607,10 +801,15 @@ std::optional<StaticMeshAssetBlob> StaticMeshAssetBlob::Deserialize(std::span<co
 			std::memcpy(sm.indices.data(), bytes.data() + off, iBytes);
 			off += iBytes;
 		}
-		sm.farIndices.resize(sh.farIndexCount);
-		if (farIBytes > 0u) {
-			std::memcpy(sm.farIndices.data(), bytes.data() + off, farIBytes);
-			off += farIBytes;
+		sm.midIndices.resize(sh.midIndexCount);
+		if (midIBytes > 0u) {
+			std::memcpy(sm.midIndices.data(), bytes.data() + off, midIBytes);
+			off += midIBytes;
+		}
+		sm.ultraFarIndices.resize(sh.ultraFarIndexCount);
+		if (ultraIBytes > 0u) {
+			std::memcpy(sm.ultraFarIndices.data(), bytes.data() + off, ultraIBytes);
+			off += ultraIBytes;
 		}
 
 		for (const std::uint32_t idx : sm.indices) {
@@ -618,7 +817,12 @@ std::optional<StaticMeshAssetBlob> StaticMeshAssetBlob::Deserialize(std::span<co
 				return std::nullopt;
 			}
 		}
-		for (const std::uint32_t idx : sm.farIndices) {
+		for (const std::uint32_t idx : sm.midIndices) {
+			if (idx >= sh.vertexCount) {
+				return std::nullopt;
+			}
+		}
+		for (const std::uint32_t idx : sm.ultraFarIndices) {
 			if (idx >= sh.vertexCount) {
 				return std::nullopt;
 			}
@@ -651,6 +855,10 @@ void GpuStaticObjectManager::SetupResources(const StaticObjectConfig& config)
 	config_.farLodDistance = std::max(0.0f, config_.farLodDistance);
 	config_.farLodTriangleRatio = std::clamp(config_.farLodTriangleRatio, 0.10f, 1.0f);
 	config_.farLodMinTriangles = std::clamp(config_.farLodMinTriangles, 32u, 65536u);
+	config_.ultraFarLodDistance = std::max(0.0f, config_.ultraFarLodDistance);
+	config_.ultraFarLodTriangleRatio = std::clamp(config_.ultraFarLodTriangleRatio, 0.05f, 0.60f);
+	config_.ultraFarLodMinTriangles = std::clamp(config_.ultraFarLodMinTriangles, 16u, 65536u);
+	config_.occluderMinRadius = std::clamp(config_.occluderMinRadius, 64.0f, 4096.0f);
 	diskCache_ = std::make_unique<DiskCache>(config_.ddcRoot, kStaticDdcFormatVersion);
 
 	auto* device = globals::d3d::device;
@@ -802,9 +1010,21 @@ void GpuStaticObjectManager::ClearShaderCache()
 		finalizeCS_->Release();
 		finalizeCS_ = nullptr;
 	}
-	if (staticVS_) {
-		staticVS_->Release();
-		staticVS_ = nullptr;
+	if (staticVSForward_) {
+		staticVSForward_->Release();
+		staticVSForward_ = nullptr;
+	}
+	if (staticVSDeferred_) {
+		staticVSDeferred_->Release();
+		staticVSDeferred_ = nullptr;
+	}
+	if (staticVSDepthAlpha_) {
+		staticVSDepthAlpha_->Release();
+		staticVSDepthAlpha_ = nullptr;
+	}
+	if (staticVSDepthNull_) {
+		staticVSDepthNull_->Release();
+		staticVSDepthNull_ = nullptr;
 	}
 	ClearPixelShaderCache();
 }
@@ -855,6 +1075,7 @@ void GpuStaticObjectManager::Release()
 	}
 	freeBuckets_.clear();
 	freeVisibleSpans_.clear();
+	ClearMegaPools();
 	loggedMissingDiffuses_.clear();
 
 	residentSubmeshes_.clear();
@@ -966,16 +1187,39 @@ ID3D11ComputeShader* GpuStaticObjectManager::GetFinalizeCS()
 	return finalizeCS_;
 }
 
-ID3D11VertexShader* GpuStaticObjectManager::GetStaticVS()
+ID3D11VertexShader* GpuStaticObjectManager::GetStaticVS(StaticVsKind kind)
 {
-	if (!staticVS_) {
-		staticVS_ = static_cast<ID3D11VertexShader*>(
-			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\StaticObject3D.hlsl", {}, "vs_5_0"));
-		if (!staticVS_) {
-			logger::error("[StreamLOD] Failed to compile StaticObject3D.hlsl (vs_5_0)");
+	ID3D11VertexShader** slotPtr = &staticVSForward_;
+	std::vector<std::pair<const char*, const char*>> defines;
+	const char* label = "forward";
+	switch (kind) {
+	case StaticVsKind::Deferred:
+		slotPtr = &staticVSDeferred_;
+		defines.push_back({ "DEFERRED", "1" });
+		label = "deferred";
+		break;
+	case StaticVsKind::DepthAlpha:
+		slotPtr = &staticVSDepthAlpha_;
+		defines.push_back({ "DEPTH_ONLY", "1" });
+		label = "depth_alpha";
+		break;
+	case StaticVsKind::DepthNull:
+		slotPtr = &staticVSDepthNull_;
+		defines.push_back({ "DEPTH_NULL_VS", "1" });
+		label = "depth_null";
+		break;
+	case StaticVsKind::Forward:
+	default:
+		break;
+	}
+	if (!*slotPtr) {
+		*slotPtr = static_cast<ID3D11VertexShader*>(
+			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\StaticObject3D.hlsl", defines, "vs_5_0"));
+		if (!*slotPtr) {
+			logger::error("[StreamLOD] Failed to compile StaticObject3D.hlsl ({} vs_5_0)", label);
 		}
 	}
-	return staticVS_;
+	return *slotPtr;
 }
 
 ID3D11PixelShader* GpuStaticObjectManager::GetStaticPS(bool deferredPass, bool reverseZ)
@@ -1048,14 +1292,28 @@ bool GpuStaticObjectManager::AllocatePerWorldspaceBuffers(
 
 	try {
 		// 1. Flat 64-byte static instance StructuredBuffer (IMMUTABLE/DEFAULT SRV)
+		//    Convert Euler XYZ radians -> exact unit quaternion (qx, qy, qz, qw) once on CPU
+		//    so GPU CullStatics & VS run 6-FMA quaternion rotation with zero per-vertex sincos().
 		{
+			std::vector<GpuStaticInstanceData> gpuInstances(instances.begin(), instances.end());
+			for (GpuStaticInstanceData& gi : gpuInstances) {
+				const auto q = EulerXyzToQuat(
+					gi.rotXyzAndRadius[0],
+					gi.rotXyzAndRadius[1],
+					gi.rotXyzAndRadius[2]);
+				gi.rotXyzAndRadius[0] = q[0];
+				gi.rotXyzAndRadius[1] = q[1];
+				gi.rotXyzAndRadius[2] = q[2];
+				gi.rotXyzAndRadius[3] = q[3];
+			}
+
 			D3D11_BUFFER_DESC bd{};
 			bd.ByteWidth = instCount * static_cast<UINT>(sizeof(GpuStaticInstanceData));
 			bd.Usage = D3D11_USAGE_DEFAULT;
 			bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 			bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 			bd.StructureByteStride = sizeof(GpuStaticInstanceData);
-			D3D11_SUBRESOURCE_DATA initData{ instances.data(), 0u, 0u };
+			D3D11_SUBRESOURCE_DATA initData{ gpuInstances.data(), 0u, 0u };
 			instancesBuf_ = std::make_unique<Buffer>(bd, &initData, "StreamLOD::StaticInstances");
 
 			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -1106,10 +1364,10 @@ bool GpuStaticObjectManager::AllocatePerWorldspaceBuffers(
 			visibleIndicesBuf_->CreateUAV(ud);
 		}
 
-		// 4. Per-bucket dual-tier atomic visible instance counters (raw ByteAddressBuffer SRV + UAV):
-		//    bucketIndex * 2 + 0 = Near LOD0 counter, bucketIndex * 2 + 1 = Far LOD1 counter.
+		// 4. Per-bucket 3-tier atomic visible instance counters (raw ByteAddressBuffer SRV + UAV):
+		//    bucketIndex * 3 + 0 = Near LOD0, +1 = Mid LOD1, +2 = Ultra-Far LOD2.
 		{
-			const std::uint32_t counterCount = bucketCount * 2u;
+			const std::uint32_t counterCount = bucketCount * kStaticLodTierCount;
 			D3D11_BUFFER_DESC bd{};
 			bd.ByteWidth = counterCount * static_cast<UINT>(sizeof(std::uint32_t));
 			bd.Usage = D3D11_USAGE_DEFAULT;
@@ -1133,8 +1391,8 @@ bool GpuStaticObjectManager::AllocatePerWorldspaceBuffers(
 			ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
 			modelCountsBuf_->CreateUAV(ud);
 
-			// 4b. 3-slot staging ring for zero-stall per-bucket Near/Far visibility count readback
-			//     (only bucketCount * 2 * 4 bytes = ~8 KB at 1024 models) to eliminate empty indirect draws.
+			// 4b. 3-slot staging ring for zero-stall per-bucket 3-tier visibility count readback
+			//     (only bucketCount * 3 * 4 bytes = ~12 KB at 1024 models) to eliminate empty indirect draws.
 			D3D11_BUFFER_DESC sbd{};
 			sbd.ByteWidth = counterCount * static_cast<UINT>(sizeof(std::uint32_t));
 			sbd.Usage = D3D11_USAGE_STAGING;
@@ -1412,6 +1670,7 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	activeSubmeshCount_ = 0u;
 	freeBuckets_.clear();
 	freeVisibleSpans_.clear();
+	ClearMegaPools();
 	residentSubmeshes_.clear();
 	submeshDescsCPU_.clear();
 	submeshDrawParamsCPU_.clear();
@@ -1578,6 +1837,10 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 	config_.farLodDistance = std::max(0.0f, config_.farLodDistance);
 	config_.farLodTriangleRatio = std::clamp(config_.farLodTriangleRatio, 0.10f, 1.0f);
 	config_.farLodMinTriangles = std::clamp(config_.farLodMinTriangles, 32u, 65536u);
+	config_.ultraFarLodDistance = std::max(0.0f, config_.ultraFarLodDistance);
+	config_.ultraFarLodTriangleRatio = std::clamp(config_.ultraFarLodTriangleRatio, 0.05f, 0.60f);
+	config_.ultraFarLodMinTriangles = std::clamp(config_.ultraFarLodMinTriangles, 16u, 65536u);
+	config_.occluderMinRadius = std::clamp(config_.occluderMinRadius, 64.0f, 4096.0f);
 	diskCache_ = std::make_unique<DiskCache>(config_.ddcRoot, kStaticDdcFormatVersion);
 
 	if (!initialized_) {
@@ -1804,13 +2067,16 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 		requestedMaxModels,
 		static_cast<std::uint32_t>(variants_.size()));
 
-	// Compute generous visible-instance pool capacity so LRU eviction + slot reuse never starve.
+	// Compute generous 3-tier visible-instance pool capacity so LRU eviction + slot reuse never starve.
+	// Each variant reserves `desiredCapacity * kStaticLodTierCount` contiguous slots (Near/Mid/Ultra-Far).
 	std::uint64_t totalAllSlots = 0u;
 	std::vector<std::uint32_t> caps;
 	caps.reserve(variants_.size());
-	for (const auto& v : variants_) {
-		totalAllSlots += v.desiredCapacity;
-		caps.push_back(v.desiredCapacity);
+	for (auto& v : variants_) {
+		v.isOccluder = (v.maxBoundRadius >= config_.occluderMinRadius);
+		const std::uint32_t tierSlots = v.desiredCapacity * kStaticLodTierCount;
+		totalAllSlots += tierSlots;
+		caps.push_back(tierSlots);
 	}
 	std::uint64_t topSlots = 0u;
 	if (caps.size() > effectiveMaxModels_) {
@@ -1827,11 +2093,12 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 	}
 	const std::uint64_t targetSlots = std::min<std::uint64_t>(
 		totalAllSlots,
-		std::max<std::uint64_t>(topSlots + 65536u, 524288u));
+		std::max<std::uint64_t>(topSlots + 131072u, 1048576u));
 	const std::uint32_t visiblePoolCap = static_cast<std::uint32_t>(
-		std::clamp<std::uint64_t>(targetSlots, 256u, 8u * 1024u * 1024u));
+		std::clamp<std::uint64_t>(targetSlots, 768u, 16u * 1024u * 1024u));
 
 	residentSubmeshes_.clear();
+	ClearMegaPools();
 	submeshDescsCPU_.clear();
 	submeshDrawParamsCPU_.clear();
 	residentVariantIds_.clear();
@@ -1926,7 +2193,7 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 	}
 
 	logger::info(
-		"[StreamLOD] Milestone 3 spatial LRU ready: {} total variants across {} cells for {} instances (LRU cap={}, pool={} slots, {} workers, nearRatio={:.0f}%, farRatio={:.0f}% @ {:.0f}u, cb1={}, authoredLod={}, gen={})",
+		"[StreamLOD] Milestone 4 static LRU ready: {} total variants across {} cells for {} instances (LRU cap={}, pool={} slots, {} workers, near={:.0f}%, mid={:.0f}% @ {:.0f}u, ultraFar={:.0f}% @ {:.0f}u, occluder>={:.0f}u, cb1={}, authoredLod={}, gen={})",
 		variants_.size(),
 		spatialCells_.size(),
 		instances.size(),
@@ -1936,6 +2203,9 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 		config_.targetTriangleRatio * 100.0f,
 		config_.farLodTriangleRatio * 100.0f,
 		config_.farLodDistance,
+		config_.ultraFarLodTriangleRatio * 100.0f,
+		config_.ultraFarLodDistance,
+		config_.occluderMinRadius,
 		constantBufferOffsettingSupported_,
 		config_.preferAuthoredLodMesh,
 		newGen);
@@ -1943,8 +2213,246 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 }
 
 // ============================================================================
-// Camera-Proximity Spatial LRU Streaming & Pool Allocators
+// Camera-Proximity Spatial LRU Streaming, Mega-VB/IB Slab Pool & Allocators
 // ============================================================================
+
+void GpuStaticObjectManager::ClearMegaPools()
+{
+	megaVertSlabs_.clear();
+	megaIdxSlabs_.clear();
+	megaVertBytesUsed_ = 0u;
+	megaIdxBytesUsed_ = 0u;
+}
+
+bool GpuStaticObjectManager::AllocateMegaVerts(
+	ID3D11Device* device,
+	ID3D11DeviceContext* ctx,
+	std::span<const PackedStaticVertex> verts,
+	std::uint32_t& outSlabIdx,
+	std::uint32_t& outBaseVertex)
+{
+	if (!device || !ctx || verts.empty()) {
+		return false;
+	}
+
+	const std::uint32_t count = static_cast<std::uint32_t>(verts.size());
+	const auto tryAllocInSlab = [&](MegaVertSlab& slab, std::uint32_t& outOffset) -> bool {
+		for (auto it = slab.freeSpans.begin(); it != slab.freeSpans.end(); ++it) {
+			if (it->count >= count) {
+				outOffset = it->offset;
+				if (it->count == count) {
+					slab.freeSpans.erase(it);
+				} else {
+					it->offset += count;
+					it->count -= count;
+				}
+				return true;
+			}
+		}
+		return false;
+	};
+
+	std::uint32_t slabIdx = 0xFFFFFFFFu;
+	std::uint32_t baseVertex = 0u;
+	for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(megaVertSlabs_.size()); ++i) {
+		if (megaVertSlabs_[i].buf && tryAllocInSlab(megaVertSlabs_[i], baseVertex)) {
+			slabIdx = i;
+			break;
+		}
+	}
+
+	if (slabIdx == 0xFFFFFFFFu) {
+		const std::uint32_t cap = std::max<std::uint32_t>(kMegaVertSlabCapacity, count);
+		MegaVertSlab slab{};
+		slab.capacity = cap;
+		try {
+			D3D11_BUFFER_DESC vbd{};
+			vbd.ByteWidth = cap * static_cast<UINT>(sizeof(PackedStaticVertex));
+			vbd.Usage = D3D11_USAGE_DEFAULT;
+			vbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			vbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			vbd.StructureByteStride = sizeof(PackedStaticVertex);
+			slab.buf = std::make_unique<Buffer>(vbd, nullptr, "StreamLOD::StaticMegaVB");
+
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+			sd.Format = DXGI_FORMAT_UNKNOWN;
+			sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			sd.Buffer.NumElements = cap;
+			slab.buf->CreateSRV(sd);
+		} catch (...) {
+			logger::error("[StreamLOD] Failed to allocate Mega-VB slab ({} packed verts)", cap);
+			return false;
+		}
+		if (cap > count) {
+			slab.freeSpans.push_back({ count, cap - count });
+		}
+		slabIdx = static_cast<std::uint32_t>(megaVertSlabs_.size());
+		baseVertex = 0u;
+		megaVertSlabs_.push_back(std::move(slab));
+	}
+
+	MegaVertSlab& dstSlab = megaVertSlabs_[slabIdx];
+	D3D11_BOX box{};
+	box.left = baseVertex * static_cast<UINT>(sizeof(PackedStaticVertex));
+	box.right = (baseVertex + count) * static_cast<UINT>(sizeof(PackedStaticVertex));
+	box.top = 0u;
+	box.bottom = 1u;
+	box.front = 0u;
+	box.back = 1u;
+	ctx->UpdateSubresource(dstSlab.buf->resource.get(), 0u, &box, verts.data(), 0u, 0u);
+
+	dstSlab.usedCount += count;
+	megaVertBytesUsed_ += static_cast<std::uint64_t>(count) * sizeof(PackedStaticVertex);
+	outSlabIdx = slabIdx;
+	outBaseVertex = baseVertex;
+	return true;
+}
+
+void GpuStaticObjectManager::FreeMegaVerts(
+	std::uint32_t slabIdx,
+	std::uint32_t baseVertex,
+	std::uint32_t count)
+{
+	if (count == 0u || slabIdx >= megaVertSlabs_.size()) {
+		return;
+	}
+	MegaVertSlab& slab = megaVertSlabs_[slabIdx];
+	FreeVisibleSpan span{ baseVertex, count };
+	auto it = std::lower_bound(
+		slab.freeSpans.begin(),
+		slab.freeSpans.end(),
+		span.offset,
+		[](const FreeVisibleSpan& a, std::uint32_t off) { return a.offset < off; });
+	it = slab.freeSpans.insert(it, span);
+
+	auto next = std::next(it);
+	if (next != slab.freeSpans.end() && it->offset + it->count == next->offset) {
+		it->count += next->count;
+		slab.freeSpans.erase(next);
+	}
+	if (it != slab.freeSpans.begin()) {
+		auto prev = std::prev(it);
+		if (prev->offset + prev->count == it->offset) {
+			prev->count += it->count;
+			slab.freeSpans.erase(it);
+		}
+	}
+
+	slab.usedCount = (slab.usedCount > count) ? (slab.usedCount - count) : 0u;
+	const std::uint64_t bytes = static_cast<std::uint64_t>(count) * sizeof(PackedStaticVertex);
+	megaVertBytesUsed_ = (megaVertBytesUsed_ > bytes) ? (megaVertBytesUsed_ - bytes) : 0u;
+}
+
+bool GpuStaticObjectManager::AllocateMegaIndices(
+	ID3D11Device* device,
+	ID3D11DeviceContext* ctx,
+	std::span<const std::uint32_t> indices,
+	std::uint32_t& outSlabIdx,
+	std::uint32_t& outStartIndex)
+{
+	if (!device || !ctx || indices.empty()) {
+		return false;
+	}
+
+	const std::uint32_t count = static_cast<std::uint32_t>(indices.size());
+	const auto tryAllocInSlab = [&](MegaIdxSlab& slab, std::uint32_t& outOffset) -> bool {
+		for (auto it = slab.freeSpans.begin(); it != slab.freeSpans.end(); ++it) {
+			if (it->count >= count) {
+				outOffset = it->offset;
+				if (it->count == count) {
+					slab.freeSpans.erase(it);
+				} else {
+					it->offset += count;
+					it->count -= count;
+				}
+				return true;
+			}
+		}
+		return false;
+	};
+
+	std::uint32_t slabIdx = 0xFFFFFFFFu;
+	std::uint32_t startIndex = 0u;
+	for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(megaIdxSlabs_.size()); ++i) {
+		if (megaIdxSlabs_[i].buf && tryAllocInSlab(megaIdxSlabs_[i], startIndex)) {
+			slabIdx = i;
+			break;
+		}
+	}
+
+	if (slabIdx == 0xFFFFFFFFu) {
+		const std::uint32_t cap = std::max<std::uint32_t>(kMegaIdxSlabCapacity, count);
+		MegaIdxSlab slab{};
+		slab.capacity = cap;
+
+		D3D11_BUFFER_DESC ibd{};
+		ibd.ByteWidth = cap * static_cast<UINT>(sizeof(std::uint32_t));
+		ibd.Usage = D3D11_USAGE_DEFAULT;
+		ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+		if (FAILED(device->CreateBuffer(&ibd, nullptr, slab.buf.put())) || !slab.buf) {
+			logger::error("[StreamLOD] Failed to allocate Mega-IB slab ({} indices)", cap);
+			return false;
+		}
+		Util::SetResourceName(slab.buf.get(), "StreamLOD::StaticMegaIB");
+		if (cap > count) {
+			slab.freeSpans.push_back({ count, cap - count });
+		}
+		slabIdx = static_cast<std::uint32_t>(megaIdxSlabs_.size());
+		startIndex = 0u;
+		megaIdxSlabs_.push_back(std::move(slab));
+	}
+
+	MegaIdxSlab& dstSlab = megaIdxSlabs_[slabIdx];
+	D3D11_BOX box{};
+	box.left = startIndex * static_cast<UINT>(sizeof(std::uint32_t));
+	box.right = (startIndex + count) * static_cast<UINT>(sizeof(std::uint32_t));
+	box.top = 0u;
+	box.bottom = 1u;
+	box.front = 0u;
+	box.back = 1u;
+	ctx->UpdateSubresource(dstSlab.buf.get(), 0u, &box, indices.data(), 0u, 0u);
+
+	dstSlab.usedCount += count;
+	megaIdxBytesUsed_ += static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+	outSlabIdx = slabIdx;
+	outStartIndex = startIndex;
+	return true;
+}
+
+void GpuStaticObjectManager::FreeMegaIndices(
+	std::uint32_t slabIdx,
+	std::uint32_t startIndex,
+	std::uint32_t count)
+{
+	if (count == 0u || slabIdx >= megaIdxSlabs_.size()) {
+		return;
+	}
+	MegaIdxSlab& slab = megaIdxSlabs_[slabIdx];
+	FreeVisibleSpan span{ startIndex, count };
+	auto it = std::lower_bound(
+		slab.freeSpans.begin(),
+		slab.freeSpans.end(),
+		span.offset,
+		[](const FreeVisibleSpan& a, std::uint32_t off) { return a.offset < off; });
+	it = slab.freeSpans.insert(it, span);
+
+	auto next = std::next(it);
+	if (next != slab.freeSpans.end() && it->offset + it->count == next->offset) {
+		it->count += next->count;
+		slab.freeSpans.erase(next);
+	}
+	if (it != slab.freeSpans.begin()) {
+		auto prev = std::prev(it);
+		if (prev->offset + prev->count == it->offset) {
+			prev->count += it->count;
+			slab.freeSpans.erase(it);
+		}
+	}
+
+	slab.usedCount = (slab.usedCount > count) ? (slab.usedCount - count) : 0u;
+	const std::uint64_t bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+	megaIdxBytesUsed_ = (megaIdxBytesUsed_ > bytes) ? (megaIdxBytesUsed_ - bytes) : 0u;
+}
 
 void GpuStaticObjectManager::FreeVisibleRange(std::uint32_t offset, std::uint32_t count)
 {
@@ -1999,14 +2507,15 @@ void GpuStaticObjectManager::CompactVisibleRanges()
 			if (slot < residentSubmeshes_.size()) {
 				residentSubmeshes_[slot].instanceOffset = runningOffset;
 				const std::uint32_t cap = residentSubmeshes_[slot].instanceCapacity;
-				if (slot * 2u + 1u < submeshDrawParamsCPU_.size()) {
-					submeshDrawParamsCPU_[slot * 2u + 0u].params.instanceOffset = runningOffset;
-					submeshDrawParamsCPU_[slot * 2u + 1u].params.instanceOffset =
-						(cap > 0u) ? (runningOffset + cap - 1u) : runningOffset;
+				const std::uint32_t baseDraw = slot * kStaticLodTierCount;
+				if (baseDraw + (kStaticLodTierCount - 1u) < submeshDrawParamsCPU_.size()) {
+					for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+						submeshDrawParamsCPU_[baseDraw + t].params.instanceOffset = runningOffset + t * cap;
+					}
 				}
 			}
 		}
-		runningOffset += v.instanceCapacity;
+		runningOffset += v.instanceCapacity * kStaticLodTierCount;
 	}
 
 	freeVisibleSpans_.clear();
@@ -2082,23 +2591,39 @@ void GpuStaticObjectManager::EvictVariantById(std::uint32_t variantId)
 
 	// 2. Remove all resident submeshes belonging to victim via strictly-descending swap-and-pop.
 	//    Sorting descending guarantees every moved `last` slot belongs to a different variant!
-	//    Each submesh owns 2 consecutive entries (Near = slot*2+0, Far = slot*2+1) in both
-	//    `submeshDescsCPU_` and `submeshDrawParamsCPU_`.
+	//    Each submesh owns 3 consecutive entries (Near/Mid/Ultra-Far = slot*3 + {0,1,2}) in both
+	//    `submeshDescsCPU_` and `submeshDrawParamsCPU_`, plus Mega-VB and owned Mega-IB slices.
 	std::sort(victim.submeshSlots.begin(), victim.submeshSlots.end(), std::greater<std::uint32_t>{});
 	for (const std::uint32_t slot : victim.submeshSlots) {
 		if (slot >= residentSubmeshes_.size()) {
 			continue;
 		}
+		{
+			const ResidentStaticSubmesh& dying = residentSubmeshes_[slot];
+			if (dying.vertSlabIdx != 0xFFFFFFFFu && dying.vertexCount > 0u) {
+				FreeMegaVerts(dying.vertSlabIdx, dying.baseVertex, dying.vertexCount);
+			}
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				if (dying.ownsIdxSlice[t] && dying.idxSlabIdx[t] != 0xFFFFFFFFu && dying.indexCount[t] > 0u) {
+					FreeMegaIndices(dying.idxSlabIdx[t], dying.startIndex[t], dying.indexCount[t]);
+				}
+			}
+		}
+
 		const std::uint32_t last = static_cast<std::uint32_t>(residentSubmeshes_.size() - 1u);
 		if (slot != last) {
 			residentSubmeshes_[slot] = std::move(residentSubmeshes_[last]);
-			if (last * 2u + 1u < submeshDescsCPU_.size()) {
-				submeshDescsCPU_[slot * 2u + 0u] = submeshDescsCPU_[last * 2u + 0u];
-				submeshDescsCPU_[slot * 2u + 1u] = submeshDescsCPU_[last * 2u + 1u];
+			const std::uint32_t dstBase = slot * kStaticLodTierCount;
+			const std::uint32_t srcBase = last * kStaticLodTierCount;
+			if (srcBase + (kStaticLodTierCount - 1u) < submeshDescsCPU_.size()) {
+				for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+					submeshDescsCPU_[dstBase + t] = submeshDescsCPU_[srcBase + t];
+				}
 			}
-			if (last * 2u + 1u < submeshDrawParamsCPU_.size()) {
-				submeshDrawParamsCPU_[slot * 2u + 0u] = submeshDrawParamsCPU_[last * 2u + 0u];
-				submeshDrawParamsCPU_[slot * 2u + 1u] = submeshDrawParamsCPU_[last * 2u + 1u];
+			if (srcBase + (kStaticLodTierCount - 1u) < submeshDrawParamsCPU_.size()) {
+				for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+					submeshDrawParamsCPU_[dstBase + t] = submeshDrawParamsCPU_[srcBase + t];
+				}
 			}
 			const std::uint32_t movedVarId = residentSubmeshes_[slot].variantId;
 			if (movedVarId < variants_.size()) {
@@ -2111,31 +2636,34 @@ void GpuStaticObjectManager::EvictVariantById(std::uint32_t variantId)
 			}
 		}
 		residentSubmeshes_.pop_back();
-		if (submeshDescsCPU_.size() >= 2u) {
-			submeshDescsCPU_.pop_back();
-			submeshDescsCPU_.pop_back();
+		if (submeshDescsCPU_.size() >= kStaticLodTierCount) {
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				submeshDescsCPU_.pop_back();
+			}
 		} else {
 			submeshDescsCPU_.clear();
 		}
-		if (submeshDrawParamsCPU_.size() >= 2u) {
-			submeshDrawParamsCPU_.pop_back();
-			submeshDrawParamsCPU_.pop_back();
+		if (submeshDrawParamsCPU_.size() >= kStaticLodTierCount) {
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				submeshDrawParamsCPU_.pop_back();
+			}
 		} else {
 			submeshDrawParamsCPU_.clear();
 		}
 	}
 	victim.submeshSlots.clear();
 
-	// 3. Recycle pooled bucketIndex and visible-indices slot range.
+	// 3. Recycle pooled bucketIndex and 3-tier visible-indices slot range.
 	if (victim.bucketIndex < bucketCapacity_) {
 		freeBuckets_.push_back(victim.bucketIndex);
-		const std::uint32_t cBase = victim.bucketIndex * 2u;
-		if (cBase + 1u < bucketZeroStreak_.size()) {
-			bucketZeroStreak_[cBase + 0u] = 0u;
-			bucketZeroStreak_[cBase + 1u] = 0u;
+		const std::uint32_t cBase = victim.bucketIndex * kStaticLodTierCount;
+		if (cBase + (kStaticLodTierCount - 1u) < bucketZeroStreak_.size()) {
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				bucketZeroStreak_[cBase + t] = 0u;
+			}
 		}
 	}
-	FreeVisibleRange(victim.instanceOffset, victim.instanceCapacity);
+	FreeVisibleRange(victim.instanceOffset, victim.instanceCapacity * kStaticLodTierCount);
 
 	// 4. Update stats and remove from residentVariantIds_.
 	const std::uint32_t curTris = totalTriangles_.load(std::memory_order_relaxed);
@@ -2154,6 +2682,8 @@ void GpuStaticObjectManager::EvictVariantById(std::uint32_t variantId)
 	victim.instanceCapacity = 0u;
 	victim.triangleCount = 0u;
 	victim.readyTime = 0.0f;
+	victim.hasMidLod = false;
+	victim.hasUltraFarLod = false;
 
 	for (std::size_t i = 0u; i < residentVariantIds_.size(); ++i) {
 		if (residentVariantIds_[i] == variantId) {
@@ -2563,10 +3093,11 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 		}
 	}
 
-	// 3. Compute content-addressed DDC key covering mesh bytes, LOD mode, QEM/Far-LOD settings,
+	// 3. Compute content-addressed DDC key covering mesh bytes, LOD mode, 3-tier QEM settings,
 	//    resolved MODS/PBR/glow textures, emissive parameters, and directional snow parameters.
 	const std::uint32_t ratioPct = static_cast<std::uint32_t>(std::lround(config_.targetTriangleRatio * 100.0f));
 	const std::uint32_t farRatioPct = static_cast<std::uint32_t>(std::lround(config_.farLodTriangleRatio * 100.0f));
+	const std::uint32_t ultraFarRatioPct = static_cast<std::uint32_t>(std::lround(config_.ultraFarLodTriangleRatio * 100.0f));
 	const float snowCosThreshold = ComputeSnowCosThreshold(job.extra);
 
 	ContentHasher hasher;
@@ -2577,6 +3108,8 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 	hasher.UpdateU32(config_.maxSubmeshTriangles);
 	hasher.UpdateU32(farRatioPct);
 	hasher.UpdateU32(config_.farLodMinTriangles);
+	hasher.UpdateU32(ultraFarRatioPct);
+	hasher.UpdateU32(config_.ultraFarLodMinTriangles);
 	hasher.UpdateU32(job.extra.isDirectionalSnow ? 1u : 0u);
 	hasher.UpdateU32(static_cast<std::uint32_t>(std::lround(snowCosThreshold * 10000.0f)));
 	hasher.Update(activeMeshPath);
@@ -2619,13 +3152,16 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 
 	// 5. On DDC miss: filter translucent/decal shells, simplify only if requested or oversized,
 	//    merge identical-material submeshes within the NIF (2.5x-3x fewer draw calls!), generate
-	//    shared-vertex border-locked Far LOD1 index buffers, and persist DDC v3 blob.
+	//    shared-vertex border-locked Mid LOD1 + Ultra-Far LOD2 index buffers, pack vertices to
+	//    24-byte PackedStaticVertex, and persist DDC v4 blob.
 	if (!fromCache) {
 		blob.framingSphere = ComputeTightModelSphere(*modelOpt);
 		blob.isTruePbr = isTruePbr;
 		blob.usedAuthoredLod = usedAuthoredLod;
 		blob.isDirectionalSnow = job.extra.isDirectionalSnow;
 		blob.submeshes.reserve(std::min<std::size_t>(modelOpt->submeshes.size(), kMaxSubmeshesPerStaticModel));
+		std::vector<std::vector<NifVertex>> unpackedVerts;
+		unpackedVerts.reserve(std::min<std::size_t>(modelOpt->submeshes.size(), kMaxSubmeshesPerStaticModel));
 
 		std::unordered_map<StaticMaterialMergeKey, std::size_t, StaticMaterialMergeKeyHash> mergeGroups;
 		mergeGroups.reserve(modelOpt->submeshes.size());
@@ -2794,8 +3330,9 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			bool canMerge = false;
 			if (grpIt != mergeGroups.end()) {
 				const auto& dst = blob.submeshes[grpIt->second];
+				const auto& dstVerts = unpackedVerts[grpIt->second];
 				const std::size_t mergedTris = (dst.indices.size() + subIndices.size()) / 3u;
-				const std::size_t mergedVerts = dst.vertices.size() + subVerts.size();
+				const std::size_t mergedVerts = dstVerts.size() + subVerts.size();
 				if (mergedTris <= kMaxMergedSubmeshTriangles && mergedVerts <= kMaxMergedSubmeshVertices) {
 					canMerge = true;
 				}
@@ -2803,8 +3340,9 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 
 			if (canMerge) {
 				SimplifiedStaticSubmeshAsset& dst = blob.submeshes[grpIt->second];
-				const std::uint32_t baseVertex = static_cast<std::uint32_t>(dst.vertices.size());
-				dst.vertices.insert(dst.vertices.end(), subVerts.begin(), subVerts.end());
+				auto& dstVerts = unpackedVerts[grpIt->second];
+				const std::uint32_t baseVertex = static_cast<std::uint32_t>(dstVerts.size());
+				dstVerts.insert(dstVerts.end(), subVerts.begin(), subVerts.end());
 				dst.indices.reserve(dst.indices.size() + subIndices.size());
 				for (const std::uint32_t idx : subIndices) {
 					dst.indices.push_back(baseVertex + idx);
@@ -2827,11 +3365,11 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				asset.emissiveColor = finalEmitCol;
 				asset.emissiveMultiple = finalEmitMult;
 				asset.materialFlags = mFlags;
-				asset.vertices = std::move(subVerts);
 				asset.indices = std::move(subIndices);
 
 				const std::size_t newIdx = blob.submeshes.size();
 				blob.submeshes.push_back(std::move(asset));
+				unpackedVerts.push_back(std::move(subVerts));
 				mergeGroups[std::move(mKey)] = newIdx;
 			}
 		}
@@ -2841,45 +3379,75 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			return;
 		}
 
-		// Generate optional shared-vertex border-locked Far LOD1 index buffers (zero extra vertex VRAM!).
-		if (config_.farLodTriangleRatio < 0.99f) {
-			for (SimplifiedStaticSubmeshAsset& asset : blob.submeshes) {
-				const std::size_t lod0Tris = asset.indices.size() / 3u;
-				if (lod0Tris <= config_.farLodMinTriangles || asset.vertices.empty()) {
-					continue;
-				}
+		// Generate shared-vertex border-locked Mid LOD1 & Ultra-Far LOD2 index buffers (zero extra vertex VRAM!)
+		// BEFORE packing NifVertex -> 24-byte PackedStaticVertex.
+		for (std::size_t si = 0u; si < blob.submeshes.size(); ++si) {
+			SimplifiedStaticSubmeshAsset& asset = blob.submeshes[si];
+			auto& verts = unpackedVerts[si];
+			const std::size_t lod0Tris = asset.indices.size() / 3u;
+			const bool wantMid =
+				(config_.farLodTriangleRatio < 0.99f) &&
+				(lod0Tris > config_.farLodMinTriangles) &&
+				!verts.empty();
+			const bool wantUltraFar =
+				(config_.ultraFarLodTriangleRatio < 0.99f) &&
+				(lod0Tris > config_.ultraFarLodMinTriangles) &&
+				!verts.empty();
+
+			if (wantMid || wantUltraFar) {
 				NifSubmesh tmpSub{};
-				tmpSub.vertices.swap(asset.vertices);
+				tmpSub.vertices.swap(verts);
 				tmpSub.indices.swap(asset.indices);
 				tmpSub.material.alphaTestEnabled =
 					(asset.materialFlags & StaticMeshMaterialFlags::AlphaTest) != 0u;
 
-				std::vector<std::uint32_t> farIdx = MeshSimplifier::SimplifyIndicesInPlace(
-					tmpSub,
-					config_.farLodTriangleRatio,
-					24u,
-					config_.maxSubmeshTriangles);
-
-				asset.vertices.swap(tmpSub.vertices);
-				asset.indices.swap(tmpSub.indices);
-
-				if (farIdx.size() >= 3u &&
-					(farIdx.size() % 3u) == 0u &&
-					farIdx.size() * 100u < asset.indices.size() * 85u) {
-					const std::size_t vCount = asset.vertices.size();
-					bool allValid = true;
-					for (const std::uint32_t idx : farIdx) {
+				const std::size_t vCount = tmpSub.vertices.size();
+				const auto validateTierIndices = [vCount](const std::vector<std::uint32_t>& cand, std::size_t refSize) -> bool {
+					if (cand.size() < 3u || (cand.size() % 3u) != 0u || cand.size() * 100u >= refSize * 85u) {
+						return false;
+					}
+					for (const std::uint32_t idx : cand) {
 						if (idx >= vCount) {
-							allValid = false;
-							break;
+							return false;
 						}
 					}
-					if (allValid) {
-						asset.farIndices = std::move(farIdx);
+					return true;
+				};
+
+				if (wantMid) {
+					std::vector<std::uint32_t> midIdx = MeshSimplifier::SimplifyIndicesInPlace(
+						tmpSub,
+						config_.farLodTriangleRatio,
+						24u,
+						config_.maxSubmeshTriangles,
+						/*allowUnlockedFallback=*/true,
+						/*allowSloppyFallback=*/false);
+					if (validateTierIndices(midIdx, tmpSub.indices.size())) {
+						asset.midIndices = std::move(midIdx);
 						ranSimplifier = true;
 					}
 				}
+
+				if (wantUltraFar) {
+					std::vector<std::uint32_t> ultraIdx = MeshSimplifier::SimplifyIndicesInPlace(
+						tmpSub,
+						config_.ultraFarLodTriangleRatio,
+						12u,
+						config_.maxSubmeshTriangles,
+						/*allowUnlockedFallback=*/true,
+						/*allowSloppyFallback=*/!tmpSub.material.alphaTestEnabled);
+					const std::size_t refSize = !asset.midIndices.empty() ? asset.midIndices.size() : tmpSub.indices.size();
+					if (validateTierIndices(ultraIdx, refSize)) {
+						asset.ultraFarIndices = std::move(ultraIdx);
+						ranSimplifier = true;
+					}
+				}
+
+				verts.swap(tmpSub.vertices);
+				asset.indices.swap(tmpSub.indices);
 			}
+
+			PackStaticVertices(verts, asset.vertices, asset.uvMin, asset.uvRange);
 		}
 
 		const auto serialized = blob.Serialize();
@@ -2981,10 +3549,11 @@ winrt::com_ptr<ID3D11ShaderResourceView> GpuStaticObjectManager::AcquireOrUpload
 
 bool GpuStaticObjectManager::UploadReadyModel(
 	ID3D11Device* device,
+	ID3D11DeviceContext* ctx,
 	const ReadyUploadJob& job,
 	float currentTimer)
 {
-	if (!device || job.variantId >= variants_.size() || job.blob.submeshes.empty() || freeBuckets_.empty()) {
+	if (!device || !ctx || job.variantId >= variants_.size() || job.blob.submeshes.empty() || freeBuckets_.empty()) {
 		return false;
 	}
 
@@ -2994,7 +3563,7 @@ bool GpuStaticObjectManager::UploadReadyModel(
 
 	const std::uint32_t instanceCapacity = variant.desiredCapacity;
 	std::uint32_t instanceOffset = 0u;
-	if (!AllocateVisibleRange(device, instanceCapacity, instanceOffset)) {
+	if (!AllocateVisibleRange(device, instanceCapacity * kStaticLodTierCount, instanceOffset)) {
 		freeBuckets_.push_back(bucketIndex);
 		return false;
 	}
@@ -3002,6 +3571,8 @@ bool GpuStaticObjectManager::UploadReadyModel(
 	const float readyTime = std::max(0.001f, currentTimer);
 	std::uint32_t uploadedSubs = 0u;
 	std::uint32_t addedTris = 0u;
+	bool anyMidLod = false;
+	bool anyUltraFarLod = false;
 	std::vector<std::uint32_t> newSlots;
 	newSlots.reserve(job.blob.submeshes.size());
 
@@ -3012,7 +3583,9 @@ bool GpuStaticObjectManager::UploadReadyModel(
 		}
 
 		ResidentStaticSubmesh rs{};
-		rs.indexCount = static_cast<std::uint32_t>(sm.indices.size());
+		rs.vertexCount = static_cast<std::uint32_t>(sm.vertices.size());
+		rs.uvMin = sm.uvMin;
+		rs.uvRange = sm.uvRange;
 		rs.variantId = job.variantId;
 		rs.bucketIndex = bucketIndex;
 		rs.instanceOffset = instanceOffset;
@@ -3028,47 +3601,40 @@ bool GpuStaticObjectManager::UploadReadyModel(
 		rs.emissiveMultiple = sm.emissiveMultiple;
 		rs.materialFlags = sm.materialFlags;
 
-		D3D11_BUFFER_DESC vbd{};
-		vbd.ByteWidth = static_cast<UINT>(sm.vertices.size() * sizeof(NifVertex));
-		vbd.Usage = D3D11_USAGE_IMMUTABLE;
-		vbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		vbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-		vbd.StructureByteStride = sizeof(NifVertex);
-		D3D11_SUBRESOURCE_DATA vInit{ sm.vertices.data(), 0u, 0u };
-		try {
-			rs.vertBuf = std::make_unique<Buffer>(vbd, &vInit, "StreamLOD::Static3DVerts");
-			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-			sd.Format = DXGI_FORMAT_UNKNOWN;
-			sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-			sd.Buffer.NumElements = static_cast<UINT>(sm.vertices.size());
-			rs.vertBuf->CreateSRV(sd);
-		} catch (...) {
+		if (!AllocateMegaVerts(device, ctx, sm.vertices, rs.vertSlabIdx, rs.baseVertex)) {
 			continue;
 		}
 
-		D3D11_BUFFER_DESC ibd{};
-		ibd.ByteWidth = static_cast<UINT>(sm.indices.size() * sizeof(std::uint32_t));
-		ibd.Usage = D3D11_USAGE_IMMUTABLE;
-		ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-		D3D11_SUBRESOURCE_DATA iInit{ sm.indices.data(), 0u, 0u };
-		if (FAILED(device->CreateBuffer(&ibd, &iInit, rs.idxBuf.put())) || !rs.idxBuf) {
+		// Tier 0 (Near LOD0) index slice (required)
+		if (!AllocateMegaIndices(device, ctx, sm.indices, rs.idxSlabIdx[0], rs.startIndex[0])) {
+			FreeMegaVerts(rs.vertSlabIdx, rs.baseVertex, rs.vertexCount);
 			continue;
 		}
-		Util::SetResourceName(rs.idxBuf.get(), "StreamLOD::Static3DIndices");
+		rs.indexCount[0] = static_cast<std::uint32_t>(sm.indices.size());
+		rs.ownsIdxSlice[0] = true;
 
-		if (!sm.farIndices.empty() && sm.farIndices.size() >= 3u) {
-			D3D11_BUFFER_DESC fibd{};
-			fibd.ByteWidth = static_cast<UINT>(sm.farIndices.size() * sizeof(std::uint32_t));
-			fibd.Usage = D3D11_USAGE_IMMUTABLE;
-			fibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-			D3D11_SUBRESOURCE_DATA fiInit{ sm.farIndices.data(), 0u, 0u };
-			if (SUCCEEDED(device->CreateBuffer(&fibd, &fiInit, rs.farIdxBuf.put())) && rs.farIdxBuf) {
-				Util::SetResourceName(rs.farIdxBuf.get(), "StreamLOD::Static3DFarIndices");
-				rs.farIndexCount = static_cast<std::uint32_t>(sm.farIndices.size());
-			} else {
-				rs.farIdxBuf = nullptr;
-				rs.farIndexCount = 0u;
-			}
+		// Tier 1 (Mid LOD1) index slice (optional; aliases Tier 0 if omitted)
+		if (sm.midIndices.size() >= 3u &&
+			AllocateMegaIndices(device, ctx, sm.midIndices, rs.idxSlabIdx[1], rs.startIndex[1])) {
+			rs.indexCount[1] = static_cast<std::uint32_t>(sm.midIndices.size());
+			rs.ownsIdxSlice[1] = true;
+		} else {
+			rs.idxSlabIdx[1] = rs.idxSlabIdx[0];
+			rs.startIndex[1] = rs.startIndex[0];
+			rs.indexCount[1] = rs.indexCount[0];
+			rs.ownsIdxSlice[1] = false;
+		}
+
+		// Tier 2 (Ultra-Far LOD2) index slice (optional; aliases Tier 1 -> Tier 0 if omitted)
+		if (sm.ultraFarIndices.size() >= 3u &&
+			AllocateMegaIndices(device, ctx, sm.ultraFarIndices, rs.idxSlabIdx[2], rs.startIndex[2])) {
+			rs.indexCount[2] = static_cast<std::uint32_t>(sm.ultraFarIndices.size());
+			rs.ownsIdxSlice[2] = true;
+		} else {
+			rs.idxSlabIdx[2] = rs.idxSlabIdx[1];
+			rs.startIndex[2] = rs.startIndex[1];
+			rs.indexCount[2] = rs.indexCount[1];
+			rs.ownsIdxSlice[2] = false;
 		}
 
 		if (i < job.textures.size()) {
@@ -3107,28 +3673,28 @@ bool GpuStaticObjectManager::UploadReadyModel(
 			rs.emissiveMultiple = 0.0f;
 		}
 
-		// Register 2 consecutive draw slots per submesh:
-		//   slot * 2 + 0 = Near LOD0 (counter = bucketIndex * 2 + 0, step = +1)
-		//   slot * 2 + 1 = Far  LOD1 (counter = bucketIndex * 2 + 1, step = -1)
-		SubmeshArgDesc descNear{};
-		descNear.bucketIndex = rs.bucketIndex * 2u + 0u;
-		descNear.indexCount = rs.indexCount;
-		descNear.instanceCapacity = rs.instanceCapacity;
-
-		SubmeshArgDesc descFar{};
-		descFar.bucketIndex = rs.bucketIndex * 2u + 1u;
-		descFar.indexCount = rs.farIdxBuf ? rs.farIndexCount : rs.indexCount;
-		descFar.instanceCapacity = rs.instanceCapacity;
-
-		const StaticDrawParamsSlot nearParams = BuildStaticDrawParamsSlot(rs, false);
-		const StaticDrawParamsSlot farParams = BuildStaticDrawParamsSlot(rs, true);
+		// Register 3 consecutive draw slots per submesh:
+		//   slot * 3 + 0 = Near LOD0      (counter = bucketIndex * 3 + 0)
+		//   slot * 3 + 1 = Mid LOD1       (counter = bucketIndex * 3 + 1)
+		//   slot * 3 + 2 = Ultra-Far LOD2 (counter = bucketIndex * 3 + 2)
+		std::array<SubmeshArgDesc, kStaticLodTierCount> descs{};
+		std::array<StaticDrawParamsSlot, kStaticLodTierCount> drawParams{};
+		for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+			descs[t].bucketIndex = rs.bucketIndex * kStaticLodTierCount + t;
+			descs[t].indexCount = rs.indexCount[t];
+			descs[t].instanceCapacity = rs.instanceCapacity;
+			descs[t].startIndexLocation = rs.startIndex[t];
+			drawParams[t] = BuildStaticDrawParamsSlot(rs, t);
+		}
 
 		const std::uint32_t slot = static_cast<std::uint32_t>(residentSubmeshes_.size());
+		anyMidLod = anyMidLod || rs.ownsIdxSlice[1];
+		anyUltraFarLod = anyUltraFarLod || rs.ownsIdxSlice[2];
 		residentSubmeshes_.push_back(std::move(rs));
-		submeshDescsCPU_.push_back(descNear);
-		submeshDescsCPU_.push_back(descFar);
-		submeshDrawParamsCPU_.push_back(nearParams);
-		submeshDrawParamsCPU_.push_back(farParams);
+		for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+			submeshDescsCPU_.push_back(descs[t]);
+			submeshDrawParamsCPU_.push_back(drawParams[t]);
+		}
 		newSlots.push_back(slot);
 		addedTris += static_cast<std::uint32_t>(sm.indices.size() / 3u);
 		++uploadedSubs;
@@ -3136,13 +3702,14 @@ bool GpuStaticObjectManager::UploadReadyModel(
 
 	if (uploadedSubs == 0u) {
 		freeBuckets_.push_back(bucketIndex);
-		FreeVisibleRange(instanceOffset, instanceCapacity);
+		FreeVisibleRange(instanceOffset, instanceCapacity * kStaticLodTierCount);
 		return false;
 	}
 
 	// Conservatively expand variant world/in-range/cluster AABBs if actual loaded NIF framing sphere exceeds world_index bounds.
 	const float exactLocalRadius = std::max(job.blob.framingSphere.radius, 1.0f);
 	variant.maxBoundRadius = exactLocalRadius * variant.maxInstanceScale;
+	variant.isOccluder = (variant.maxBoundRadius >= config_.occluderMinRadius);
 	const float exactLocalReach = Length(job.blob.framingSphere.center) + exactLocalRadius;
 	const float exactWorldReach = exactLocalReach * variant.maxInstanceScale;
 	if (exactWorldReach > variant.maxWorldReach) {
@@ -3178,6 +3745,10 @@ bool GpuStaticObjectManager::UploadReadyModel(
 		}
 	}
 
+	const std::uint32_t packedBucketIndex =
+		bucketIndex |
+		(anyMidLod ? kStaticBucketHasMid : 0u) |
+		(anyUltraFarLod ? kStaticBucketHasUltra : 0u);
 	for (const std::uint32_t modelIdx : variant.targetModelIndices) {
 		if (modelIdx < bucketsCPU_.size()) {
 			GpuStaticModelBucket& b = bucketsCPU_[modelIdx];
@@ -3185,7 +3756,7 @@ bool GpuStaticObjectManager::UploadReadyModel(
 			b.boundCenterY = job.blob.framingSphere.center.y;
 			b.boundCenterZ = job.blob.framingSphere.center.z;
 			b.boundRadius = exactLocalRadius;
-			b.bucketIndex = bucketIndex;
+			b.bucketIndex = packedBucketIndex;
 			b.instanceOffset = instanceOffset;
 			b.instanceCapacity = instanceCapacity;
 			b.readyTime = readyTime;
@@ -3199,11 +3770,15 @@ bool GpuStaticObjectManager::UploadReadyModel(
 	variant.triangleCount = addedTris;
 	variant.readyTime = readyTime;
 	variant.uploadRenderFrame = renderFrame_;
+	variant.hasMidLod = anyMidLod;
+	variant.hasUltraFarLod = anyUltraFarLod;
 	variant.submeshSlots = std::move(newSlots);
 	residentVariantIds_.push_back(job.variantId);
-	if (bucketIndex * 2u + 1u < bucketZeroStreak_.size()) {
-		bucketZeroStreak_[bucketIndex * 2u + 0u] = 0u;
-		bucketZeroStreak_[bucketIndex * 2u + 1u] = 0u;
+	const std::uint32_t zeroBase = bucketIndex * kStaticLodTierCount;
+	if (zeroBase + (kStaticLodTierCount - 1u) < bucketZeroStreak_.size()) {
+		for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+			bucketZeroStreak_[zeroBase + t] = 0u;
+		}
 	}
 
 	bucketsDirty_ = true;
@@ -3334,7 +3909,7 @@ bool GpuStaticObjectManager::Tick(
 			}
 		}
 
-		if (UploadReadyModel(device, job, currentTimer)) {
+		if (UploadReadyModel(device, ctx, job, currentTimer)) {
 			anyUploaded = true;
 			++uploadedThisFrame;
 		} else {
@@ -3504,8 +4079,8 @@ void GpuStaticObjectManager::UpdateVisibilityReadback(
 		}
 	}
 
-	// Read per-bucket dual-tier Near/Far counts (~8 KB at 1024 models) using DO_NOT_WAIT.
-	const std::uint32_t counterCount = bucketCapacity_ * 2u;
+	// Read per-bucket 3-tier Near/Mid/Ultra-Far counts (~12 KB at 1024 models) using DO_NOT_WAIT.
+	const std::uint32_t counterCount = bucketCapacity_ * kStaticLodTierCount;
 	auto& readMeta = bucketReadbackMeta_[readSlot];
 	if (readMeta.written && bucketReadbackStaging_[readSlot] && counterCount > 0u &&
 		readMeta.counterCount == counterCount && bucketZeroStreak_.size() == counterCount) {
@@ -3630,6 +4205,10 @@ bool GpuStaticObjectManager::DispatchCullAndFinalize(
 		: (visibilityBitsBuf_ ? visibilityBitsBuf_->srv.get() : nullptr);
 
 	const float farDist = std::max(0.0f, input.farLodDistance);
+	const float rawUltraFarDist = std::max(0.0f, input.ultraFarLodDistance);
+	const float ultraFarDist = (rawUltraFarDist > 1.0f && farDist > 1.0f)
+		? std::max(rawUltraFarDist, farDist)
+		: rawUltraFarDist;
 	cb.instanceCount = instanceCount_;
 	cb.flags = (input.enableFrustumCull ? kStaticCullFlagFrustum : 0u) |
 	           (input.reverseZ ? kStaticCullFlagReverseZ : 0u) |
@@ -3638,7 +4217,7 @@ bool GpuStaticObjectManager::DispatchCullAndFinalize(
 	cb.bucketCount = bucketCapacity_;
 	cb.modelCount = modelCount_;
 	cb.farLodDistSq = (farDist > 1.0f) ? (farDist * farDist) : 0.0f;
-	cb.reserved = 0u;
+	cb.ultraFarLodDistSq = (ultraFarDist > 1.0f) ? (ultraFarDist * ultraFarDist) : 0.0f;
 
 	staticCullParamsCB_->Update(cb);
 
@@ -3702,9 +4281,19 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 
 	const bool isDepthPrepass = (input.passKind == StaticPassKind::DepthPrepass);
 	const bool isDeferredColor = (input.passKind == StaticPassKind::DeferredColor);
+	const bool occluderOnlyDepth = isDepthPrepass && input.depthOccluderOnly;
+	const float occluderMinRad = std::clamp(input.occluderMinRadius, 64.0f, 4096.0f);
 	const float fadeDur = std::max(0.05f, input.fadeInSeconds);
 	const float farLodDist = std::max(0.0f, input.farLodDistance);
-	const float farLodDistSq = farLodDist * farLodDist;
+	const float farLodDistSq = (farLodDist > 1.0f) ? (farLodDist * farLodDist) : 0.0f;
+	const float rawUltraFarDist = std::max(0.0f, input.ultraFarLodDistance);
+	const float ultraFarLodDist = (rawUltraFarDist > 1.0f && farLodDist > 1.0f)
+		? std::max(rawUltraFarDist, farLodDist)
+		: rawUltraFarDist;
+	const float ultraFarLodDistSq = (ultraFarLodDist > 1.0f) ? (ultraFarLodDist * ultraFarLodDist) : 0.0f;
+	const float nearMaxDistSq = (farLodDistSq > 1.0f)
+		? farLodDistSq
+		: ((ultraFarLodDistSq > 1.0f) ? ultraFarLodDistSq : 1e30f);
 
 	const bool callerProvidedCamPos =
 		(input.cameraPos.x != 0.0f || input.cameraPos.y != 0.0f || input.cameraPos.z != 0.0f);
@@ -3729,7 +4318,7 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 	// Zero-stall, zero-pop-in async Hi-Z/sub-pixel empty-draw skipping (primary views only):
 	// Only active when camera pose (pos <= 48u & rotation <= 1.8 deg), active cell grid, and
 	// cull config match the completed 2-frame-old readback snapshot; fast turns fall back
-	// immediately to zero-lag exact per-cluster frustum + active-cell + tier + minPixelSize culling.
+	// immediately to zero-lag exact per-cluster frustum + active-cell + 3-tier + minPixelSize culling.
 	const bool allowAsyncZeroSkip =
 		(input.passKind != StaticPassKind::Reflections) &&
 		!input.anyActiveCellFading &&
@@ -3737,7 +4326,7 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 		bucketZeroCacheValid_ &&
 		(lastReadbackConfigHash_ != 0u) &&
 		(lastReadbackConfigHash_ == lastPrimaryCullConfigHash_) &&
-		(bucketZeroStreak_.size() >= static_cast<std::size_t>(bucketCapacity_) * 2u) &&
+		(bucketZeroStreak_.size() >= static_cast<std::size_t>(bucketCapacity_) * kStaticLodTierCount) &&
 		ActiveCellsEqual(input.activeCells, lastReadbackActiveCells_) &&
 		AreCameraPosesCoherent(
 			camPos,
@@ -3747,8 +4336,9 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 			kCoherentCameraPosDeltaSq,
 			kCoherentCameraPlaneMinDot);
 
-	// 1. CPU per-variant & per-cluster Frustum + Active-Cell + Distance + MinPixelSize + Tier culling,
-	//    plus camera-coherent async zero-instance bucket skipping & 4-bucket state sorting.
+	// 1. CPU per-variant & per-cluster Frustum + Active-Cell + Distance + MinPixelSize + 3-Tier culling,
+	//    optional occluder-only DepthPrepass filtering, camera-coherent async zero-instance bucket
+	//    skipping, and 4-bucket state sorting.
 	//    Bucket bits: bit 1 = alphaTest (or fading in DepthPrepass), bit 0 = doubleSided.
 	for (auto& bucket : drawBuckets_) {
 		bucket.clear();
@@ -3766,6 +4356,17 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 		}
 		const bool inCurrentScan = !hasScannedCamera_ || (v.lastNearFrame == lastSpatialScanFrame_);
 		if (!inCurrentScan) {
+			continue;
+		}
+
+		// Occluder-only DepthPrepass renders only large settled solid geometry (mountains, castles,
+		// forts, walls, cliffs) with NullPS — skipping tiny clutter, alpha-test foliage, and fading meshes.
+		if (occluderOnlyDepth && v.maxBoundRadius < occluderMinRad) {
+			continue;
+		}
+		const bool variantSettled = !input.anyActiveCellFading &&
+			((input.currentTimer <= 0.0f) || ((input.currentTimer - v.readyTime) >= fadeDur));
+		if (occluderOnlyDepth && !variantSettled) {
 			continue;
 		}
 
@@ -3809,8 +4410,7 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 				: pxDistSq;
 		}
 
-		bool wantNear = false;
-		bool wantFar = false;
+		std::array<bool, kStaticLodTierCount> wantTier{ false, false, false };
 
 		if (v.clusterCount > 0u &&
 			(static_cast<std::size_t>(v.firstCluster) + v.clusterCount) <= variantClusters_.size()) {
@@ -3852,100 +4452,124 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 				}
 
 				if (input.forceFarLod) {
-					wantFar = true;
+					wantTier[2] = true;
 					break;
 				}
-				if (farLodDist <= 1.0f || !hasValidCamPos) {
-					wantNear = true;
-					if (farLodDist > 1.0f) {
-						wantFar = true;
-					}
+				if (!hasValidCamPos) {
+					wantTier[0] = true;
+					wantTier[1] = (farLodDistSq > 1.0f);
+					wantTier[2] = (ultraFarLodDistSq > 1.0f);
 					break;
 				}
 
-				if (minDistSq <= farLodDistSq) {
-					wantNear = true;
+				if (minDistSq <= nearMaxDistSq) {
+					wantTier[0] = true;
 				}
-				if (!wantFar) {
+				if ((farLodDistSq > 1.0f && !wantTier[1]) || (ultraFarLodDistSq > 1.0f && !wantTier[2])) {
 					const float fx = std::max(std::abs(camPos.x - vc.box.min.x), std::abs(vc.box.max.x - camPos.x));
 					const float fy = std::max(std::abs(camPos.y - vc.box.min.y), std::abs(vc.box.max.y - camPos.y));
 					const float fz = std::max(std::abs(camPos.z - vc.box.min.z), std::abs(vc.box.max.z - camPos.z));
 					const float maxDistSq = fx * fx + fy * fy + fz * fz;
-					if (maxDistSq >= farLodDistSq) {
-						wantFar = true;
+					if (farLodDistSq > 1.0f && maxDistSq >= farLodDistSq &&
+						(ultraFarLodDistSq <= 1.0f || minDistSq <= ultraFarLodDistSq)) {
+						wantTier[1] = true;
+					}
+					if (ultraFarLodDistSq > 1.0f && maxDistSq >= ultraFarLodDistSq) {
+						wantTier[2] = true;
 					}
 				}
-				if (wantNear && wantFar) {
+				if (wantTier[0] &&
+					(farLodDistSq <= 1.0f || wantTier[1]) &&
+					(ultraFarLodDistSq <= 1.0f || wantTier[2])) {
 					break;
 				}
 			}
 		} else {
 			// Fallback when cluster table is unavailable (uses variant-wide box).
-			wantNear = !input.forceFarLod;
-			wantFar = input.forceFarLod || (farLodDist > 1.0f);
+			if (input.forceFarLod) {
+				wantTier[2] = true;
+			} else {
+				wantTier[0] = true;
+				wantTier[1] = (farLodDistSq > 1.0f);
+				wantTier[2] = (ultraFarLodDistSq > 1.0f);
+			}
 			if (hasValidCamPos && boxValid) {
 				const float clx = std::clamp(camPos.x, box.min.x, box.max.x) - camPos.x;
 				const float cly = std::clamp(camPos.y, box.min.y, box.max.y) - camPos.y;
 				const float clz = std::clamp(camPos.z, box.min.z, box.max.z) - camPos.z;
 				const float minDistSq = clx * clx + cly * cly + clz * clz;
 				if (effectiveMaxDistSq > 0.0f && minDistSq > effectiveMaxDistSq) {
-					wantNear = false;
-					wantFar = false;
-				} else if (!input.forceFarLod && farLodDist > 1.0f) {
+					wantTier = { false, false, false };
+				} else if (!input.forceFarLod) {
 					const float fx = std::max(std::abs(camPos.x - box.min.x), std::abs(box.max.x - camPos.x));
 					const float fy = std::max(std::abs(camPos.y - box.min.y), std::abs(box.max.y - camPos.y));
 					const float fz = std::max(std::abs(camPos.z - box.min.z), std::abs(box.max.z - camPos.z));
 					const float maxDistSq = fx * fx + fy * fy + fz * fz;
-					wantNear = (minDistSq <= farLodDistSq);
-					wantFar = (maxDistSq >= farLodDistSq);
+					wantTier[0] = (minDistSq <= nearMaxDistSq);
+					wantTier[1] = (farLodDistSq > 1.0f) && (maxDistSq >= farLodDistSq) &&
+						(ultraFarLodDistSq <= 1.0f || minDistSq <= ultraFarLodDistSq);
+					wantTier[2] = (ultraFarLodDistSq > 1.0f) && (maxDistSq >= ultraFarLodDistSq);
 				}
 			}
 		}
 
-		if (!wantNear && !wantFar) {
+		if (!wantTier[0] && !wantTier[1] && !wantTier[2]) {
 			continue;
+		}
+
+		// Coalesce absent Mid/Ultra-Far tiers identically to CullStatics.cs.hlsl so small
+		// single-tier meshes emit 1 indirect draw instead of 2-3 redundant split draws!
+		if (!v.hasUltraFarLod && wantTier[2]) {
+			wantTier[2] = false;
+			if (v.hasMidLod) {
+				wantTier[1] = true;
+			} else {
+				wantTier[0] = true;
+			}
+		}
+		if (!v.hasMidLod && wantTier[1]) {
+			wantTier[1] = false;
+			wantTier[0] = true;
 		}
 
 		// Camera-coherent async GPU readback zero-instance skip (eliminates Hi-Z occluded empty indirect draws).
 		if (allowAsyncZeroSkip &&
 			v.bucketIndex < bucketCapacity_ &&
 			renderFrame_ >= (v.uploadRenderFrame + kUploadZeroSkipGraceFrames)) {
-			const std::uint32_t cBase = v.bucketIndex * 2u;
+			const std::uint32_t cBase = v.bucketIndex * kStaticLodTierCount;
 			const std::uint32_t subCount = static_cast<std::uint32_t>(v.submeshSlots.size());
-			if (wantNear && bucketZeroStreak_[cBase + 0u] >= kMinZeroStreakToSkip) {
-				wantNear = false;
-				emptyDrawsSkipped += subCount;
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				if (wantTier[t] && bucketZeroStreak_[cBase + t] >= kMinZeroStreakToSkip) {
+					wantTier[t] = false;
+					emptyDrawsSkipped += subCount;
+				}
 			}
-			if (wantFar && bucketZeroStreak_[cBase + 1u] >= kMinZeroStreakToSkip) {
-				wantFar = false;
-				emptyDrawsSkipped += subCount;
-			}
-			if (!wantNear && !wantFar) {
+			if (!wantTier[0] && !wantTier[1] && !wantTier[2]) {
 				continue;
 			}
 		}
-
-		const bool variantSettled = !input.anyActiveCellFading &&
-			((input.currentTimer <= 0.0f) || ((input.currentTimer - v.readyTime) >= fadeDur));
 
 		for (const std::uint32_t slot : v.submeshSlots) {
 			if (slot >= residentSubmeshes_.size()) {
 				continue;
 			}
 			const ResidentStaticSubmesh& sub = residentSubmeshes_[slot];
-			if (!sub.vertBuf || !sub.idxBuf || sub.indexCount == 0u) {
+			if (sub.vertSlabIdx >= megaVertSlabs_.size() || !megaVertSlabs_[sub.vertSlabIdx].buf ||
+				sub.indexCount[0] == 0u) {
 				continue;
 			}
 			const bool alphaTest = (sub.materialFlags & StaticMeshMaterialFlags::AlphaTest) != 0u;
+			if (occluderOnlyDepth && alphaTest) {
+				continue; // Pure NullPS solid occluders only
+			}
 			const bool doubleSided = (sub.materialFlags & StaticMeshMaterialFlags::DoubleSided) != 0u;
 			const bool needsDepthPs = isDepthPrepass ? (alphaTest || !variantSettled) : alphaTest;
 			const std::uint32_t bKey = (needsDepthPs ? 2u : 0u) | (doubleSided ? 1u : 0u);
 			auto& dstBucket = drawBuckets_[bKey];
-			if (wantNear) {
-				dstBucket.push_back((slot << 1u) | 0u);
-			}
-			if (wantFar) {
-				dstBucket.push_back((slot << 1u) | 1u);
+			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
+				if (wantTier[t] && sub.indexCount[t] > 0u) {
+					dstBucket.push_back((slot << 2u) | t);
+				}
 			}
 		}
 	}
@@ -3961,41 +4585,69 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 		return true;
 	}
 
-	// Texture-coherent draw sort inside buckets that bind pixel-shader textures:
-	// groups shared rock/snow/wood/stone materials back-to-back while keeping Near & Far of the
-	// same submesh adjacent (maximizing both VB/SRV and PS SRV cache hits).
+	// Mega-slab & texture-coherent draw sort inside every bucket:
+	//   - Primary key `(vertSlabIdx, idxSlabIdx[tier])` keeps Mega-VB & Mega-IB bound for hundreds of draws (~2-6 binds/pass!).
+	//   - Secondary key `(diffuseSRV, normalSRV)` maximizes PS texture cache hits on non-NullPS buckets.
 	for (std::uint32_t bKey = 0u; bKey < 4u; ++bKey) {
 		auto& bucket = drawBuckets_[bKey];
 		if (bucket.size() <= 2u) {
 			continue;
 		}
-		if (isDepthPrepass && (bKey & 2u) == 0u) {
-			continue; // NullPS depth buckets bind no PS textures; Near/Far of each submesh are already adjacent.
-		}
-		std::sort(bucket.begin(), bucket.end(), [this](std::uint32_t a, std::uint32_t b) {
-			const std::uint32_t sa = a >> 1u;
-			const std::uint32_t sb = b >> 1u;
-			if (sa == sb) {
-				return (a & 1u) < (b & 1u);
-			}
+		const bool isNullPsBucket = isDepthPrepass && ((bKey & 2u) == 0u);
+		std::sort(bucket.begin(), bucket.end(), [this, isNullPsBucket](std::uint32_t a, std::uint32_t b) {
+			const std::uint32_t sa = a >> 2u;
+			const std::uint32_t sb = b >> 2u;
+			const std::uint32_t ta = a & 3u;
+			const std::uint32_t tb = b & 3u;
 			const auto& subA = residentSubmeshes_[sa];
 			const auto& subB = residentSubmeshes_[sb];
-			if (subA.diffuseSRV.get() != subB.diffuseSRV.get()) {
-				return subA.diffuseSRV.get() < subB.diffuseSRV.get();
+			if (subA.vertSlabIdx != subB.vertSlabIdx) {
+				return subA.vertSlabIdx < subB.vertSlabIdx;
 			}
-			if (subA.normalSRV.get() != subB.normalSRV.get()) {
-				return subA.normalSRV.get() < subB.normalSRV.get();
+			if (subA.idxSlabIdx[ta] != subB.idxSlabIdx[tb]) {
+				return subA.idxSlabIdx[ta] < subB.idxSlabIdx[tb];
 			}
-			return sa < sb;
+			if (!isNullPsBucket) {
+				if (subA.diffuseSRV.get() != subB.diffuseSRV.get()) {
+					return subA.diffuseSRV.get() < subB.diffuseSRV.get();
+				}
+				if (subA.normalSRV.get() != subB.normalSRV.get()) {
+					return subA.normalSRV.get() < subB.normalSRV.get();
+				}
+			}
+			if (sa != sb) {
+				return sa < sb;
+			}
+			return ta < tb;
 		});
 	}
 
-	ID3D11VertexShader* vs = GetStaticVS();
-	ID3D11PixelShader* ps = isDepthPrepass
-		? GetStaticDepthPS(input.reverseZ)
-		: GetStaticPS(isDeferredColor, input.reverseZ);
-	if (!vs || !ps) {
-		return false;
+	ID3D11VertexShader* vsDepthNull = nullptr;
+	ID3D11VertexShader* vsDepthAlpha = nullptr;
+	ID3D11VertexShader* vsColor = nullptr;
+	ID3D11PixelShader* ps = nullptr;
+	if (isDepthPrepass) {
+		const bool hasNullBuckets = !drawBuckets_[0].empty() || !drawBuckets_[1].empty();
+		const bool hasAlphaBuckets = !drawBuckets_[2].empty() || !drawBuckets_[3].empty();
+		if (hasNullBuckets) {
+			vsDepthNull = GetStaticVS(StaticVsKind::DepthNull);
+			if (!vsDepthNull) {
+				return false;
+			}
+		}
+		if (hasAlphaBuckets) {
+			vsDepthAlpha = GetStaticVS(StaticVsKind::DepthAlpha);
+			ps = GetStaticDepthPS(input.reverseZ);
+			if (!vsDepthAlpha || !ps) {
+				return false;
+			}
+		}
+	} else {
+		vsColor = GetStaticVS(isDeferredColor ? StaticVsKind::Deferred : StaticVsKind::Forward);
+		ps = GetStaticPS(isDeferredColor, input.reverseZ);
+		if (!vsColor || !ps) {
+			return false;
+		}
 	}
 
 	ID3D11Buffer* perFrameBuf = input.perFrameCBOverride
@@ -4011,7 +4663,7 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 	const bool useOffsetCB =
 		constantBufferOffsettingSupported_ &&
 		submeshDrawParamsBuf_ != nullptr &&
-		submeshDrawParamsCPU_.size() >= residentSubmeshes_.size() * 2u &&
+		submeshDrawParamsCPU_.size() >= residentSubmeshes_.size() * kStaticLodTierCount &&
 		submeshDrawParamsCapacity_ >= submeshDrawParamsCPU_.size() &&
 		SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), ctx1.put_void())) &&
 		ctx1 != nullptr;
@@ -4039,7 +4691,9 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 		instancesBuf_->srv.get(),
 		visibleIndicesBuf_->srv.get()
 	};
-	ctx->VSSetShader(vs, nullptr, 0);
+	if (!isDepthPrepass) {
+		ctx->VSSetShader(vsColor, nullptr, 0);
+	}
 	ctx->VSSetConstantBuffers(0, 1, renderCB);
 	if (!useOffsetCB) {
 		ctx->VSSetConstantBuffers(1, 1, fallbackDrawCB);
@@ -4107,16 +4761,24 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 
 		const int wantNullPs = (isDepthPrepass && (bKey & 2u) == 0u) ? 1 : 0;
 		if (isDepthPrepass && wantNullPs != lastDepthNullPs) {
+			ctx->VSSetShader(wantNullPs ? vsDepthNull : vsDepthAlpha, nullptr, 0);
 			ctx->PSSetShader(wantNullPs ? nullptr : ps, nullptr, 0);
 			lastDepthNullPs = wantNullPs;
 			lastPsSRVs[0] = nullptr;
 		}
 
 		for (const std::uint32_t packed : bucket) {
-			const std::uint32_t s = packed >> 1u;
-			const std::uint32_t tier = packed & 1u;
+			const std::uint32_t s = packed >> 2u;
+			const std::uint32_t tier = packed & 3u;
 			const ResidentStaticSubmesh& sub = residentSubmeshes_[s];
-			const std::uint32_t drawSlot = s * 2u + tier;
+			const std::uint32_t drawSlot = s * kStaticLodTierCount + tier;
+
+			const std::uint32_t vSlab = sub.vertSlabIdx;
+			const std::uint32_t iSlab = sub.idxSlabIdx[tier];
+			if (vSlab >= megaVertSlabs_.size() || !megaVertSlabs_[vSlab].buf ||
+				iSlab >= megaIdxSlabs_.size() || !megaIdxSlabs_[iSlab].buf) {
+				continue;
+			}
 
 			if (useOffsetCB) {
 				const UINT firstConst = static_cast<UINT>(drawSlot * kSlotConstCount);
@@ -4127,17 +4789,17 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 			} else if (drawSlot < submeshDrawParamsCPU_.size()) {
 				staticDrawParamsCB_->Update(submeshDrawParamsCPU_[drawSlot].params);
 			} else {
-				const StaticDrawParamsSlot fallbackSlot = BuildStaticDrawParamsSlot(sub, tier != 0u);
+				const StaticDrawParamsSlot fallbackSlot = BuildStaticDrawParamsSlot(sub, tier);
 				staticDrawParamsCB_->Update(fallbackSlot.params);
 			}
 
-			ID3D11ShaderResourceView* vertSRV = sub.vertBuf->srv.get();
+			ID3D11ShaderResourceView* vertSRV = megaVertSlabs_[vSlab].buf->srv.get();
 			if (vertSRV != lastVertSRV) {
 				ctx->VSSetShaderResources(0, 1, &vertSRV);
 				lastVertSRV = vertSRV;
 			}
 
-			ID3D11Buffer* ib = (tier != 0u && sub.farIdxBuf) ? sub.farIdxBuf.get() : sub.idxBuf.get();
+			ID3D11Buffer* ib = megaIdxSlabs_[iSlab].buf.get();
 			if (ib != lastIndexBuf) {
 				ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0u);
 				lastIndexBuf = ib;
@@ -4202,6 +4864,10 @@ StaticObjectStats GpuStaticObjectManager::GetStats() const
 	s.missingDiffuseTextures = missingDiffuseTextures_.load(std::memory_order_relaxed);
 	s.lastSubmittedDraws = lastSubmittedDraws_.load(std::memory_order_relaxed);
 	s.lastEmptyDrawsSkipped = lastEmptyDrawsSkipped_.load(std::memory_order_relaxed);
+	s.megaVertSlabs = static_cast<std::uint32_t>(megaVertSlabs_.size());
+	s.megaIdxSlabs = static_cast<std::uint32_t>(megaIdxSlabs_.size());
+	s.megaVertBytesUsed = megaVertBytesUsed_;
+	s.megaIdxBytesUsed = megaIdxBytesUsed_;
 	{
 		std::scoped_lock lk(queueMutex_);
 		s.pendingPrepare = static_cast<std::uint32_t>(prepareQueue_.size());

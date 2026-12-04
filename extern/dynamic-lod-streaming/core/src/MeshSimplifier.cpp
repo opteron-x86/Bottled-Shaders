@@ -436,7 +436,9 @@ std::vector<std::uint32_t> MeshSimplifier::SimplifyIndicesInPlace(
     const NifSubmesh& submesh,
     float targetRatio,
     std::uint32_t minTriangles,
-    std::uint32_t maxTriangles)
+    std::uint32_t maxTriangles,
+    bool allowUnlockedFallback,
+    bool allowSloppyFallback)
 {
     if (submesh.vertices.empty() || submesh.indices.size() < 3u)
     {
@@ -510,7 +512,7 @@ std::vector<std::uint32_t> MeshSimplifier::SimplifyIndicesInPlace(
     const float attrWeights[5] = { 0.5f, 0.5f, 0.5f, uvWeight, uvWeight };
 
     const std::size_t targetIndexCount = std::min(cleanIndices.size(), targetTris * 3u);
-    constexpr unsigned int kSimplifyOptions = meshopt_SimplifyLockBorder;
+    constexpr unsigned int kLockedOptions = meshopt_SimplifyLockBorder;
 
     // 3. Attribute-preserving border-locked pass first.
     constexpr float kAttrTargetError = 0.08f;
@@ -530,35 +532,127 @@ std::vector<std::uint32_t> MeshSimplifier::SimplifyIndicesInPlace(
         nullptr,
         targetIndexCount,
         kAttrTargetError,
-        kSimplifyOptions,
+        kLockedOptions,
         &attrError);
     bestIndices.resize(attrOutCount);
 
-    // 4. Fallback to border-locked `meshopt_simplify` if the attribute pass stalled well above target.
     const std::size_t stallThreshold = std::min(
         cleanIndices.size(),
         targetIndexCount + std::max<std::size_t>(targetIndexCount / 2u, 30u));
-    if (bestIndices.size() < 3u || bestIndices.size() > stallThreshold)
+
+    if (!allowUnlockedFallback)
     {
-        constexpr float kFallbackTargetError = 0.15f;
-        std::vector<std::uint32_t> posIndices(cleanIndices.size());
-        float posError = 0.0f;
-        const std::size_t posOutCount = meshopt_simplify(
-            posIndices.data(),
-            cleanIndices.data(),
-            cleanIndices.size(),
-            positions[0].data(),
-            cleanVerts.size(),
-            sizeof(positions[0]),
-            targetIndexCount,
-            kFallbackTargetError,
-            kSimplifyOptions,
-            &posError);
-        posIndices.resize(posOutCount);
-        if (posIndices.size() >= 3u &&
-            (bestIndices.size() < 3u || posIndices.size() < bestIndices.size()))
+        // 4a. Legacy border-locked fallback when the attribute pass stalled well above target.
+        if (bestIndices.size() < 3u || bestIndices.size() > stallThreshold)
         {
-            bestIndices = std::move(posIndices);
+            constexpr float kFallbackTargetError = 0.15f;
+            std::vector<std::uint32_t> posIndices(cleanIndices.size());
+            float posError = 0.0f;
+            const std::size_t posOutCount = meshopt_simplify(
+                posIndices.data(),
+                cleanIndices.data(),
+                cleanIndices.size(),
+                positions[0].data(),
+                cleanVerts.size(),
+                sizeof(positions[0]),
+                targetIndexCount,
+                kFallbackTargetError,
+                kLockedOptions,
+                &posError);
+            posIndices.resize(posOutCount);
+            if (posIndices.size() >= 3u &&
+                (bestIndices.size() < 3u || posIndices.size() < bestIndices.size()))
+            {
+                bestIndices = std::move(posIndices);
+            }
+        }
+    }
+    else
+    {
+        // 4b. Seam-heavy modded NIFs (bricks, modular kits, UV-split rocks) stall under LockBorder.
+        //     Run unlocked attribute-preserving QEM first so seams collapse cleanly without UV scrambling.
+        if (bestIndices.size() < 3u || bestIndices.size() > stallThreshold)
+        {
+            const float unlockedAttrErr = allowSloppyFallback ? 0.16f : 0.10f;
+            std::vector<std::uint32_t> unlockedAttr(cleanIndices.size());
+            float uAttrErr = 0.0f;
+            const std::size_t uAttrCount = meshopt_simplifyWithAttributes(
+                unlockedAttr.data(),
+                cleanIndices.data(),
+                cleanIndices.size(),
+                positions[0].data(),
+                cleanVerts.size(),
+                sizeof(positions[0]),
+                attributes[0].data(),
+                sizeof(attributes[0]),
+                attrWeights,
+                5u,
+                nullptr,
+                targetIndexCount,
+                unlockedAttrErr,
+                0u,
+                &uAttrErr);
+            unlockedAttr.resize(uAttrCount);
+            if (unlockedAttr.size() >= 3u &&
+                (bestIndices.size() < 3u || unlockedAttr.size() < bestIndices.size()))
+            {
+                bestIndices = std::move(unlockedAttr);
+            }
+        }
+
+        // 4c. Unlocked position-only QEM if still well above target.
+        if (bestIndices.size() < 3u || bestIndices.size() > stallThreshold)
+        {
+            const float unlockedPosErr = allowSloppyFallback ? 0.22f : 0.14f;
+            std::vector<std::uint32_t> posIndices(cleanIndices.size());
+            float posError = 0.0f;
+            const std::size_t posOutCount = meshopt_simplify(
+                posIndices.data(),
+                cleanIndices.data(),
+                cleanIndices.size(),
+                positions[0].data(),
+                cleanVerts.size(),
+                sizeof(positions[0]),
+                targetIndexCount,
+                unlockedPosErr,
+                0u,
+                &posError);
+            posIndices.resize(posOutCount);
+            if (posIndices.size() >= 3u &&
+                (bestIndices.size() < 3u || posIndices.size() < bestIndices.size()))
+            {
+                bestIndices = std::move(posIndices);
+            }
+        }
+
+        // 4d. Horizon Ultra-Far sloppy fallback for disconnected multi-part 50k-100k tri solid kits.
+        const std::size_t sloppyThreshold = std::min(
+            cleanIndices.size(),
+            targetIndexCount + std::max<std::size_t>((targetIndexCount * 3u) / 4u, 60u));
+        if (allowSloppyFallback &&
+            !submesh.material.alphaTestEnabled &&
+            srcTris >= 256u &&
+            (bestIndices.size() < 3u || bestIndices.size() > sloppyThreshold))
+        {
+            std::vector<std::uint32_t> sloppyIndices(cleanIndices.size());
+            float sloppyErr = 0.0f;
+            const std::size_t sloppyCount = meshopt_simplifySloppy(
+                sloppyIndices.data(),
+                cleanIndices.data(),
+                cleanIndices.size(),
+                positions[0].data(),
+                cleanVerts.size(),
+                sizeof(positions[0]),
+                nullptr,
+                targetIndexCount,
+                0.25f,
+                &sloppyErr);
+            sloppyIndices.resize(sloppyCount);
+            if (sloppyIndices.size() >= 3u &&
+                (bestIndices.size() < 3u || sloppyIndices.size() < bestIndices.size()))
+            {
+                bestIndices = std::move(sloppyIndices);
+            }
         }
     }
 

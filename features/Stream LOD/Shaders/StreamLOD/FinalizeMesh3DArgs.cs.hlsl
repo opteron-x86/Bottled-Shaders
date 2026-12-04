@@ -11,7 +11,7 @@ struct SubmeshArgDesc
 	uint bucketIndex;
 	uint indexCount;
 	uint instanceCapacity;
-	uint reserved;
+	uint startIndexLocation;
 };
 
 cbuffer FinalizeParams : register(b0)
@@ -39,7 +39,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 	const uint baseByte = s * 20u;
 	IndirectArgs.Store(baseByte + 0u, desc.indexCount);
 	IndirectArgs.Store(baseByte + 4u, clampedCount);
-	IndirectArgs.Store(baseByte + 8u, 0u);
+	IndirectArgs.Store(baseByte + 8u, desc.startIndexLocation);
 	IndirectArgs.Store(baseByte + 12u, 0u);
 	IndirectArgs.Store(baseByte + 16u, 0u);
 }

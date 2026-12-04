@@ -84,7 +84,7 @@ public:
 		bool SuppressVanillaTreeLOD = true;
 		bool EnableBosSwaps = true;
 		bool EnableDepthPrepass = true;
-		uint32_t DepthPrepassMode = 1u; // 0 = Off, 1 = Terrain & Trees Only (~0.2 ms), 2 = Full (Terrain + Trees + Statics)
+		uint32_t DepthPrepassMode = 1u; // 0 = Off, 1 = Terrain & Trees, 2 = Terrain + Trees + Large Occluders, 3 = Full (All Statics)
 		uint32_t ImpostorQualityPreset = static_cast<uint32_t>(ImpostorQuality::Balanced);
 		uint32_t MaxImpostorSlices = 512u; // 0 = Unlimited (up to 2048)
 		uint32_t MaxBakesPerFrame = 2u;
@@ -117,14 +117,17 @@ public:
 		uint32_t TerrainNearRvtPageCount = 128u;
 		float TerrainMicroDetailStrength = 0.55f;
 
-		// Milestone 3 — GPU-Instanced Static Object LOD (Mountains, Rocks, Architecture)
+		// Milestone 3/4 — GPU-Instanced Static Object LOD (Mountains, Rocks, Architecture)
 		bool EnableStaticObjectLOD = true;
 		bool SuppressVanillaObjectLOD = true;
-		uint32_t MaxStaticModels = 1024u; // 0 = Unlimited (up to 4096 unique static variants in LRU pool)
-		float StaticTriangleRatio = 1.0f; // 100% full geometry by default (meshoptimizer used when dialed down)
-		float StaticFarLodDistance = 36000.0f; // Distance beyond which static meshes use border-locked far LOD1 (0 = Off)
-		float StaticFarLodRatio = 0.25f;       // Triangle budget for far LOD1 index buffer (0.10..1.0)
-		float StaticMaxDistance = 0.0f;   // 0 = Unlimited (full MaxRenderDistance)
+		uint32_t MaxStaticModels = 1024u;          // 0 = Unlimited (up to 4096 unique static variants in LRU pool)
+		float StaticTriangleRatio = 1.0f;          // 100% full Near LOD0 geometry by default
+		float StaticFarLodDistance = 22000.0f;     // Distance beyond which static meshes use Mid LOD1 (0 = Off)
+		float StaticFarLodRatio = 0.30f;           // Triangle budget for Mid LOD1 index buffer (0.10..1.0)
+		float StaticUltraFarLodDistance = 65000.0f;// Distance beyond which static meshes use Ultra-Far LOD2 (0 = Off)
+		float StaticUltraFarLodRatio = 0.12f;      // Triangle budget for Ultra-Far LOD2 index buffer (0.05..0.60)
+		float StaticOccluderMinRadius = 384.0f;    // Min world boundRadius (units) for Occluder-Only StaticDepth (Mode 2)
+		float StaticMaxDistance = 0.0f;            // 0 = Unlimited (full MaxRenderDistance)
 		float StaticMinPixelSize = 3.5f;
 		bool PreferAuthoredStaticLod = false;
 		bool RenderStaticsInReflections = false;
@@ -171,10 +174,10 @@ public:
 	/** @brief Renders StreamLOD into water reflection cubemaps using the forward pixel shader permutation. */
 	void RenderReflections(RE::NiCamera* reflectionCamera);
 
-	/** @brief Effective depth prepass mode (0 = Off, 1 = Terrain & Trees Only, 2 = Full incl. Statics). */
+	/** @brief Effective depth prepass mode (0 = Off, 1 = Terrain & Trees, 2 = + Large Occluders, 3 = Full All Statics). */
 	[[nodiscard]] uint32_t GetEffectiveDepthPrepassMode() const noexcept
 	{
-		return settings.EnableDepthPrepass ? std::min(settings.DepthPrepassMode, 2u) : 0u;
+		return settings.EnableDepthPrepass ? std::min(settings.DepthPrepassMode, 3u) : 0u;
 	}
 
 	/** @brief Returns true when StreamLOD GPU Terrain LOD is actively replacing vanilla .btr terrain

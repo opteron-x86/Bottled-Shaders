@@ -56,6 +56,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	StaticTriangleRatio,
 	StaticFarLodDistance,
 	StaticFarLodRatio,
+	StaticUltraFarLodDistance,
+	StaticUltraFarLodRatio,
+	StaticOccluderMinRadius,
 	StaticMaxDistance,
 	StaticMinPixelSize,
 	PreferAuthoredStaticLod,
@@ -88,7 +91,7 @@ void ClampStreamLODSettings(StreamLOD::Settings& s)
 		s.MaxImpostorSlices = std::clamp(s.MaxImpostorSlices, 64u, 2048u);
 	}
 	s.MaxBakesPerFrame = std::clamp(s.MaxBakesPerFrame, 1u, 8u);
-	s.DepthPrepassMode = std::min(s.DepthPrepassMode, 2u);
+	s.DepthPrepassMode = std::min(s.DepthPrepassMode, 3u);
 	s.ImpostorQualityPreset = std::min(s.ImpostorQualityPreset, 2u);
 	s.ActiveCellFadeSeconds = std::clamp(s.ActiveCellFadeSeconds, 0.0f, 1.5f);
 	if (s.Tree3DMaxDistance > 0.0f) {
@@ -120,6 +123,13 @@ void ClampStreamLODSettings(StreamLOD::Settings& s)
 		s.StaticFarLodDistance = 0.0f;
 	}
 	s.StaticFarLodRatio = std::clamp(s.StaticFarLodRatio, 0.10f, 1.0f);
+	if (s.StaticUltraFarLodDistance > 0.0f) {
+		s.StaticUltraFarLodDistance = std::clamp(s.StaticUltraFarLodDistance, 16384.0f, 262144.0f);
+	} else {
+		s.StaticUltraFarLodDistance = 0.0f;
+	}
+	s.StaticUltraFarLodRatio = std::clamp(s.StaticUltraFarLodRatio, 0.05f, 0.60f);
+	s.StaticOccluderMinRadius = std::clamp(s.StaticOccluderMinRadius, 64.0f, 4096.0f);
 	if (s.StaticMaxDistance > 0.0f) {
 		s.StaticMaxDistance = std::clamp(s.StaticMaxDistance, 8192.0f, 524288.0f);
 	} else {
@@ -402,10 +412,10 @@ void StreamLOD::Hooks::BSBatchRenderer__RenderPassImmediately<N>::thunk(
 void StreamLOD::LoadSettings(json& o_json)
 {
 	settings = o_json;
-	// Keep legacy EnableDepthPrepass and new 3-mode DepthPrepassMode in sync across old/new configs.
+	// Keep legacy EnableDepthPrepass and 4-mode DepthPrepassMode in sync across old/new configs.
 	if (o_json.is_object()) {
 		if (o_json.contains("DepthPrepassMode")) {
-			settings.DepthPrepassMode = std::min(settings.DepthPrepassMode, 2u);
+			settings.DepthPrepassMode = std::min(settings.DepthPrepassMode, 3u);
 			settings.EnableDepthPrepass = (settings.DepthPrepassMode > 0u);
 		} else if (o_json.contains("EnableDepthPrepass")) {
 			settings.DepthPrepassMode = settings.EnableDepthPrepass ? 1u : 0u;
@@ -503,6 +513,11 @@ streamlod::adapter::StaticObjectConfig StreamLOD::BuildStaticObjectConfig() cons
 		? std::clamp(settings.StaticFarLodDistance, 8192.0f, 160000.0f)
 		: 0.0f;
 	cfg.farLodTriangleRatio = std::clamp(settings.StaticFarLodRatio, 0.10f, 1.0f);
+	cfg.ultraFarLodDistance = (settings.StaticUltraFarLodDistance > 0.0f)
+		? std::clamp(settings.StaticUltraFarLodDistance, 16384.0f, 262144.0f)
+		: 0.0f;
+	cfg.ultraFarLodTriangleRatio = std::clamp(settings.StaticUltraFarLodRatio, 0.05f, 0.60f);
+	cfg.occluderMinRadius = std::clamp(settings.StaticOccluderMinRadius, 64.0f, 4096.0f);
 	cfg.preferAuthoredLodMesh = settings.PreferAuthoredStaticLod;
 	cfg.ddcRoot = streamlod::host::GetStreamLODCacheDir() / "DDC";
 	return cfg;
@@ -531,20 +546,22 @@ void StreamLOD::DrawSettings()
 	}
 	static constexpr const char* kDepthPrepassLabels[] = {
 		"Off (Fastest)",
-		"Terrain & Trees Only (Recommended)",
-		"Full (Terrain + Trees + Statics)"
+		"Terrain & Trees Only (~0.2 ms)",
+		"Terrain + Trees + Large Occluders (Recommended)",
+		"Full (Terrain + Trees + All Statics)"
 	};
 	int depthPrepassIdx = static_cast<int>(GetEffectiveDepthPrepassMode());
-	if (ImGui::Combo(T(TKEY("depth_prepass_mode"), "Depth Prepass Mode"), &depthPrepassIdx, kDepthPrepassLabels, 3)) {
-		settings.DepthPrepassMode = static_cast<uint32_t>(std::clamp(depthPrepassIdx, 0, 2));
+	if (ImGui::Combo(T(TKEY("depth_prepass_mode"), "Depth Prepass Mode"), &depthPrepassIdx, kDepthPrepassLabels, 4)) {
+		settings.DepthPrepassMode = static_cast<uint32_t>(std::clamp(depthPrepassIdx, 0, 3));
 		settings.EnableDepthPrepass = (settings.DepthPrepassMode > 0u);
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("depth_prepass_mode_tooltip"),
 							  "Controls what StreamLOD writes during Skyrim's Main_RenderDepth prepass before volumetric mist, godrays, clouds, and SSGI.\n"
 							  "Off: skips prepass (StreamLOD still writes full hardware depth in PostDeferred).\n"
-							  "Terrain & Trees Only (Recommended): occludes volumetric effects behind distant mountains and forests for ~0.2 ms while avoiding double static draws.\n"
-							  "Full: also pre-writes static object depth (heaviest, doubles static draw cost)."));
+							  "Terrain & Trees Only: occludes volumetric effects behind distant terrain and forests for ~0.2 ms.\n"
+							  "Large Occluders (Recommended): also writes large solid mountains/castles/forts with NullPS for full mist/SSGI occlusion and Early-Z.\n"
+							  "Full: writes every static object including small clutter and alpha-tested foliage."));
 	}
 
 	static constexpr const char* kQualityLabels[] = {
@@ -719,9 +736,9 @@ void StreamLOD::DrawSettings()
 	if (ImGui::IsItemDeactivatedAfterEdit()) {
 		staticConfigDirty_ = true;
 	}
-	const char* farLodDistFmt = (settings.StaticFarLodDistance <= 0.0f) ? "Off (Near LOD0 Everywhere)" : "%.0f units";
+	const char* farLodDistFmt = (settings.StaticFarLodDistance <= 0.0f) ? "Off (Near LOD0)" : "%.0f units";
 	float farLodDist = settings.StaticFarLodDistance;
-	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Static Far LOD1 Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
+	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Static Mid LOD1 Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
 		if (farLodDist > 0.0f && farLodDist < 8192.0f) {
 			farLodDist = (settings.StaticFarLodDistance <= 0.0f) ? 8192.0f : 0.0f;
 		}
@@ -729,14 +746,38 @@ void StreamLOD::DrawSettings()
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("static_far_lod_dist_tooltip"),
-							  "Static meshes closer than this render at full Near LOD0 detail; farther instances seamlessly use the border-locked meshoptimizer LOD1 index buffer (3-4x faster)."));
+							  "Static meshes closer than this render at full Near LOD0 detail; mid-distance instances seamlessly use the border-locked Mid LOD1 index buffer."));
 	}
 	float staticFarTriPct = settings.StaticFarLodRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Static Far LOD1 Triangle Budget"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
+	if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Static Mid LOD1 Triangle Budget"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
 		settings.StaticFarLodRatio = std::clamp(staticFarTriPct / 100.0f, 0.10f, 1.0f);
 	}
 	if (ImGui::IsItemDeactivatedAfterEdit()) {
 		staticConfigDirty_ = true;
+	}
+	const char* ultraFarDistFmt = (settings.StaticUltraFarLodDistance <= 0.0f) ? "Off" : "%.0f units";
+	float ultraFarDist = settings.StaticUltraFarLodDistance;
+	if (ImGui::SliderFloat(T(TKEY("static_ultrafar_lod_dist"), "Static Ultra-Far LOD2 Distance (0 = Off)"), &ultraFarDist, 0.0f, 262144.0f, ultraFarDistFmt)) {
+		if (ultraFarDist > 0.0f && ultraFarDist < 16384.0f) {
+			ultraFarDist = (settings.StaticUltraFarLodDistance <= 0.0f) ? 16384.0f : 0.0f;
+		}
+		settings.StaticUltraFarLodDistance = ultraFarDist;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("static_ultrafar_lod_dist_tooltip"),
+							  "Horizon-distance static meshes (distant skyline mountains & castles beyond this range) switch to Ultra-Far LOD2 indices, sharing the same 24-byte packed vertex buffer."));
+	}
+	float staticUltraFarTriPct = settings.StaticUltraFarLodRatio * 100.0f;
+	if (ImGui::SliderFloat(T(TKEY("static_ultrafar_tri_ratio"), "Static Ultra-Far LOD2 Triangle Budget"), &staticUltraFarTriPct, 5.0f, 60.0f, "%.0f%%")) {
+		settings.StaticUltraFarLodRatio = std::clamp(staticUltraFarTriPct / 100.0f, 0.05f, 0.60f);
+	}
+	if (ImGui::IsItemDeactivatedAfterEdit()) {
+		staticConfigDirty_ = true;
+	}
+	ImGui::SliderFloat(T(TKEY("static_occluder_min_rad"), "Depth Occluder Min Radius"), &settings.StaticOccluderMinRadius, 64.0f, 2048.0f, "%.0f units");
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("static_occluder_min_rad_tooltip"),
+							  "Minimum world-space bounding radius for static meshes included in Occluder-Only Depth Prepass (Mode 2). Larger values keep only mountains, cliffs, and castles."));
 	}
 	const char* staticDistFmt = (settings.StaticMaxDistance <= 0.0f) ? "Unlimited (Full Distance)" : "%.0f units";
 	float staticDist = settings.StaticMaxDistance;
@@ -852,14 +893,17 @@ void StreamLOD::DrawSettings()
 			ImGui::TableNextColumn();
 			drawTimeCell(staticGpuMs);
 			ImGui::TableNextColumn();
-			ImGui::Text("%u/%u models (%u subs, -%u empty) | %u vis / %u inst | %uk tris",
+			const float staticMeshMb = static_cast<float>(sStats.megaVertBytesUsed + sStats.megaIdxBytesUsed) / (1024.0f * 1024.0f);
+			ImGui::Text("%u/%u models (%u subs, -%u empty) | %u vis | %uk tris | %.1f MB (%u VB/%u IB)",
 				sStats.residentModels,
 				sStats.totalWorldspaceVariants,
 				sStats.activeSubmeshes,
 				sStats.lastEmptyDrawsSkipped,
 				sStats.visibleReadbackValid ? sStats.lastVisibleInstances : 0u,
-				sStats.totalInstances,
-				sStats.totalTriangles / 1000u);
+				sStats.totalTriangles / 1000u,
+				staticMeshMb,
+				sStats.megaVertSlabs,
+				sStats.megaIdxSlabs);
 
 			// 3D Trees (M1b)
 			ImGui::TableNextRow();
@@ -972,7 +1016,9 @@ void StreamLOD::DrawSettings()
 			ImGui::TextDisabled("Pipeline State");
 			ImGui::TableNextColumn();
 			const uint32_t prepassMode = GetEffectiveDepthPrepassMode();
-			const char* prepassModeStr = (prepassMode == 0u) ? "Off" : (prepassMode == 1u ? "Terrain+Trees" : "Full");
+			const char* prepassModeStr = (prepassMode == 0u)
+				? "Off"
+				: (prepassMode == 1u ? "Terrain+Trees" : (prepassMode == 2u ? "Terrain+Trees+Occluders" : "Full"));
 			const char* prepassStateStr = lastDepthPrepassActive_
 				? (lastPrepassUsedFallbackPerFrame_ ? "Active (fallback)" : "Active")
 				: "Idle";
@@ -2605,12 +2651,78 @@ void StreamLOD::RenderWorldPass(
 	if (isPrimaryView && !settings.EnableHiZCulling) {
 		lastHiZValid_ = false;
 	}
+
+	if (hasPrepassDepthThisFrame && !needTreeCull && !needStaticCull) {
+		frustum = prepassFrustum_;
+	} else if (needTreeCull || needStaticCull || drawTerrain || drawStatics || draw3DMeshes) {
+		frustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
+	}
+
+	ID3D11Buffer* activePerFrame = perFrameOverride
+		? perFrameOverride
+		: (globals::game::perFrame.get() ? *globals::game::perFrame.get() : nullptr);
+
+	// Hoist TerrainDepth BEFORE Hi-Z pyramid construction during DepthPrepass (~0.06 ms) so BOTH
+	// StaticCull and TreeCull immediately gain free Hi-Z occlusion against distant mountain ridges
+	// (including in DepthPrepassMode 2/3 where DeferredColor reuses DepthPrepass's StaticCull!).
+	bool drewTerrainInPrepass = false;
+	if (isDepthPrepass && drawTerrain && activePerFrame != nullptr) {
+		RenderParamsCB terrainRcb{};
+		terrainRcb.activeGridOriginX = liveGrid.originCellX;
+		terrainRcb.activeGridOriginY = liveGrid.originCellY;
+		terrainRcb.activeGridLength = liveGrid.gridLength;
+		terrainRcb.flags = reverseZ ? kRenderFlagReverseZ : 0u;
+		terrainRcb.currentTimer = passTimer;
+		terrainRcb.ditherFrameCount = passDitherFrame;
+		renderParamsCB_->Update(terrainRcb);
+		cellFadeCB_->Update(fadeCB);
+
+		if (streamlod::host::BindMainDepthOnlyTarget(ctx)) {
+			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
+			D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
+			ctx->RSSetViewports(1, &vp);
+			const float blendFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+			const bool manualReverseDS = reverseZ && !streamlod::host::HostAutoFlipsDepthStencilState();
+			ctx->OMSetBlendState(blendStateOpaque_.get(), blendFactor, 0xFFFFFFFFu);
+			ctx->OMSetDepthStencilState(manualReverseDS ? dsStateReverseZ_.get() : dsStateStandardZ_.get(), 0u);
+			ctx->IASetInputLayout(nullptr);
+			ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+			if (isPrimaryView) globals::profiler->BeginPass("StreamLOD::TerrainDepth");
+			streamlod::adapter::TerrainRenderInput ti{};
+			ti.passKind = streamlod::adapter::TerrainPassKind::DepthPrepass;
+			ti.reverseZ = reverseZ;
+			ti.enableRvt = settings.EnableTerrainRvt;
+			ti.enableNearRvt = settings.EnableNearTerrainRvt;
+			ti.enableDistantWater = settings.EnableDistantWater;
+			ti.enableActiveCellCutout = settings.EnableActiveCellCulling;
+			ti.bindTargets = false;
+			ti.maxRenderDistance = 0.0f;
+			ti.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
+			ti.hasFrustum = isPrimaryView && settings.EnableFrustumCulling;
+			ti.frustum = frustum;
+			ti.activeCells = cullGrid;
+			ti.renderParamsCB = renderParamsCB_->CB();
+			ti.cellFadeCB = cellFadeCB_->CB();
+			ti.perFrameCB = activePerFrame;
+			terrainManager_.Render(ctx, ti);
+			if (isPrimaryView) {
+				globals::profiler->EndPass();
+				const uint32_t tDraws = terrainManager_.GetStats().lastDrawCalls;
+				lastTerrainDraws_ += tDraws;
+				lastFrameDrawCalls_ += tDraws;
+			}
+			drewTerrainInPrepass = true;
+			prepassDepthFrame_ = currentFrame;
+			lastDepthPrepassActive_ = true;
+		}
+	}
+
 	if (needTreeCull || needStaticCull) {
 		// Unbind RT/DSV before building local Hi-Z so reading kMAIN live depth SRV has zero D3D11 hazard.
 		if (isPrimaryView && (isDepthPrepass || needHiZ)) {
 			ctx->OMSetRenderTargets(0, nullptr, nullptr);
 		}
-		frustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
 
 		hiZ = needHiZ
 			? streamlod::host::AcquireHiZPyramid(localHiZ_, device, ctx, true)
@@ -2618,10 +2730,6 @@ void StreamLOD::RenderWorldPass(
 		if (needHiZ) {
 			lastHiZValid_ = hiZ.valid;
 		}
-	} else if (hasPrepassDepthThisFrame) {
-		frustum = prepassFrustum_;
-	} else if (drawTerrain || drawStatics || draw3DMeshes) {
-		frustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
 	}
 
 	const float staticMaxDist = (settings.StaticMaxDistance <= 0.0f)
@@ -2631,7 +2739,7 @@ void StreamLOD::RenderWorldPass(
 		? settings.StaticMinPixelSize
 		: std::max(3.0f, settings.StaticMinPixelSize);
 
-	// 1. Static Object GPU Culling (Milestone 3)
+	// 1. Static Object GPU Culling (Milestone 3/4)
 	bool staticsCulled = false;
 	if (drawStatics) {
 		if (reuseStaticPrepassCull) {
@@ -2646,6 +2754,7 @@ void StreamLOD::RenderWorldPass(
 			sc.maxRenderDistance = staticMaxDist;
 			sc.minRenderDistance = 0.0f;
 			sc.farLodDistance = settings.StaticFarLodDistance;
+			sc.ultraFarLodDistance = settings.StaticUltraFarLodDistance;
 			sc.forceFarLod = !isPrimaryView;
 			sc.projScale = projScale;
 			sc.minPixelSize = staticMinPixelSize;
@@ -2769,8 +2878,8 @@ void StreamLOD::RenderWorldPass(
 		prepassFrustum_ = frustum;
 	}
 
-	const bool anythingToDraw = drawTerrain || (staticsCulled && drawStatics) || (treesCulled && (has3DResident || drawImpostors));
-	bool drewSuccessfully = false;
+	const bool anythingToDraw = (drawTerrain && !drewTerrainInPrepass) || (staticsCulled && drawStatics) || (treesCulled && (has3DResident || drawImpostors));
+	bool drewSuccessfully = drewTerrainInPrepass;
 	if (anythingToDraw) {
 		const streamlod::host::WeatherFogSnapshot fog = isDepthPrepass
 			? streamlod::host::WeatherFogSnapshot{}
@@ -2807,10 +2916,6 @@ void StreamLOD::RenderWorldPass(
 		renderParamsCB_->Update(rcb);
 		cellFadeCB_->Update(fadeCB);
 
-		ID3D11Buffer* activePerFrame = perFrameOverride
-			? perFrameOverride
-			: (globals::game::perFrame.get() ? *globals::game::perFrame.get() : nullptr);
-
 		bool targetsBound = (activePerFrame != nullptr);
 		if (targetsBound && isDepthPrepass) {
 			targetsBound = streamlod::host::BindMainDepthOnlyTarget(ctx);
@@ -2841,8 +2946,8 @@ void StreamLOD::RenderWorldPass(
 			ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
 			// Pass 0 (Milestone 2): GPU Terrain Clipmap (+ RVT + optional water) drawn FIRST for maximum Early-Z!
-			// (GpuTerrainManager::Render manages its own ScopedD3D11StateGuard, preserving our targets/states.)
-			if (drawTerrain) {
+			// (Skipped here if TerrainDepth already ran before Hi-Z pyramid construction in DepthPrepass.)
+			if (drawTerrain && !drewTerrainInPrepass) {
 				if (isPrimaryView) globals::profiler->BeginPass(isDepthPrepass ? "StreamLOD::TerrainDepth" : "StreamLOD::TerrainDraw");
 				streamlod::adapter::TerrainRenderInput ti{};
 				ti.passKind = isDepthPrepass
@@ -2908,7 +3013,10 @@ void StreamLOD::RenderWorldPass(
 				sr.projScale = projScale;
 				sr.minPixelSize = staticMinPixelSize;
 				sr.farLodDistance = settings.StaticFarLodDistance;
+				sr.ultraFarLodDistance = settings.StaticUltraFarLodDistance;
 				sr.forceFarLod = !isPrimaryView;
+				sr.depthOccluderOnly = isDepthPrepass && (depthPrepassMode == 2u);
+				sr.occluderMinRadius = settings.StaticOccluderMinRadius;
 				sr.activeCells = isPrimaryView ? cullGrid : liveGrid;
 				sr.enableActiveCellCull = settings.EnableActiveCellCulling;
 				(void)staticObjectManager_.Render(ctx, sr);
@@ -3202,7 +3310,7 @@ void StreamLOD::ApplyAutotestSettings(const json& mergedJson)
 	}
 	if (mergedJson.is_object()) {
 		if (mergedJson.contains("DepthPrepassMode")) {
-			next.DepthPrepassMode = std::min(next.DepthPrepassMode, 2u);
+			next.DepthPrepassMode = std::min(next.DepthPrepassMode, 3u);
 			next.EnableDepthPrepass = (next.DepthPrepassMode > 0u);
 		} else if (mergedJson.contains("EnableDepthPrepass")) {
 			next.DepthPrepassMode = next.EnableDepthPrepass ? 1u : 0u;
@@ -3237,6 +3345,8 @@ void StreamLOD::ApplyAutotestSettings(const json& mergedJson)
 	}
 	if (settings.MaxStaticModels != prev.MaxStaticModels ||
 		std::abs(settings.StaticTriangleRatio - prev.StaticTriangleRatio) > 1e-4f ||
+		std::abs(settings.StaticFarLodRatio - prev.StaticFarLodRatio) > 1e-4f ||
+		std::abs(settings.StaticUltraFarLodRatio - prev.StaticUltraFarLodRatio) > 1e-4f ||
 		settings.PreferAuthoredStaticLod != prev.PreferAuthoredStaticLod) {
 		staticConfigDirty_ = true;
 	}
@@ -3829,6 +3939,11 @@ void StreamLOD::TickAutotest()
 			{ "staticVisible", sStats.visibleReadbackValid ? sStats.lastVisibleInstances : 0u },
 			{ "staticAuthoredLodHits", sStats.authoredLodHits },
 			{ "staticCacheHits", sStats.cacheHits },
+			{ "staticTotalTriangles", sStats.totalTriangles },
+			{ "staticMegaVertSlabs", sStats.megaVertSlabs },
+			{ "staticMegaIdxSlabs", sStats.megaIdxSlabs },
+			{ "staticMegaVertBytesUsed", sStats.megaVertBytesUsed },
+			{ "staticMegaIdxBytesUsed", sStats.megaIdxBytesUsed },
 			{ "gpuMs", std::round(avgGpuMs * 1000.0) / 1000.0 },
 			{ "passGpuMs", passGpuMsJson },
 			{ "screenshotFile", "" },
