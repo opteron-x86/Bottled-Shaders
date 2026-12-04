@@ -17,11 +17,26 @@ namespace
 {
 constexpr std::uint16_t kRvtInvalidSlice = 0xFFFFu;
 constexpr std::uint64_t kProvisionalWaitFrames = 90u; // Wait up to ~1.5s for streaming DDS before provisional bake
+constexpr std::uint32_t kClipmapSectorGrid = 8u;      // 8x8 = 64 sectors per clipmap ring for fine-grained frustum culling
+constexpr std::uint32_t kMaxHeightmapMips = 5u;       // Levels 0..4 (128u -> 2048u land-aware heightmap pyramid)
 
 [[nodiscard]] std::uint32_t SanitizeGridSize(std::uint32_t n) noexcept
 {
-	const std::uint32_t clamped = std::clamp(n, 32u, 128u);
-	return (clamped + 3u) & ~3u; // Even multiple of 4 so halfN and quarterN are exact integers
+	if (n >= 384u) return 512u;
+	if (n >= 192u) return 256u;
+	return 128u;
+}
+
+[[nodiscard]] std::uint32_t ComputeRequiredRingCount(std::uint32_t gridSize, float baseGridSpacing) noexcept
+{
+	// Ensure outer ring half-extent spans >= 524,288 world units (~128 cells radius = entire Tamriel + Red Mountain).
+	constexpr float kTargetHalfExtent = 524288.0f;
+	const float halfN = static_cast<float>(gridSize) * 0.5f;
+	std::uint32_t levels = 3u;
+	while (levels < 8u && (halfN * baseGridSpacing * static_cast<float>(1u << (levels - 1u))) < kTargetHalfExtent) {
+		++levels;
+	}
+	return levels;
 }
 
 [[nodiscard]] std::uint32_t SanitizePageResolution(std::uint32_t res) noexcept
@@ -33,15 +48,17 @@ constexpr std::uint64_t kProvisionalWaitFrames = 90u; // Wait up to ~1.5s for st
 
 [[nodiscard]] TerrainConfig SanitizeConfig(TerrainConfig cfg) noexcept
 {
-	cfg.numLevels = std::clamp(cfg.numLevels, 3u, 8u);
 	cfg.gridSize = SanitizeGridSize(cfg.gridSize);
 	cfg.baseGridSpacing = std::clamp(cfg.baseGridSpacing, 64.0f, 512.0f);
+	cfg.numLevels = std::clamp(ComputeRequiredRingCount(cfg.gridSize, cfg.baseGridSpacing), 3u, 8u);
 	cfg.rvtPageResolution = SanitizePageResolution(cfg.rvtPageResolution);
 	cfg.rvtPageCount = std::clamp(cfg.rvtPageCount, 32u, 512u);
 	cfg.rvtGutterTexels = std::clamp(cfg.rvtGutterTexels, 0u, cfg.rvtPageResolution / 8u);
 	cfg.cellsPerRvtTile = std::clamp(cfg.cellsPerRvtTile, 1u, 4u);
 	cfg.nearRvtPageResolution = SanitizePageResolution(cfg.nearRvtPageResolution);
 	cfg.nearRvtPageCount = std::clamp(cfg.nearRvtPageCount, 16u, 256u);
+	cfg.macroAtlasMode = std::min(cfg.macroAtlasMode, 3u);
+	cfg.maxMacroChunksPerFrame = std::clamp(cfg.maxMacroChunksPerFrame, 1u, 16u);
 	cfg.maxPagesBakedPerFrame = std::clamp(cfg.maxPagesBakedPerFrame, 1u, 16u);
 	cfg.maxTexUploadsPerFrame = std::clamp(cfg.maxTexUploadsPerFrame, 1u, 32u);
 	cfg.maxLayerTexDim = std::clamp(cfg.maxLayerTexDim, 128u, 1024u);
@@ -329,17 +346,18 @@ bool GpuTerrainManager::BuildClipmapIndexBuffers(ID3D11Device* device)
 	if (!device) {
 		return false;
 	}
-	if (builtGridSize_ == config_.gridSize && fullGridIndexBuf_ && hollowIndexBuf_[0]) {
+	if (builtGridSize_ == config_.gridSize && fullGridMesh_.indexBuf && hollowRingMeshes_[0].indexBuf) {
 		return true;
 	}
 
 	const std::uint32_t N = config_.gridSize;
 	const std::uint32_t stride = N + 1u;
 	const std::uint32_t quarterN = N / 4u;
+	const std::uint32_t sectorQuads = std::max(1u, N / kClipmapSectorGrid);
 
-	auto createIB = [&](const std::vector<std::uint16_t>& indices, const char* name, winrt::com_ptr<ID3D11Buffer>& outBuf) -> bool {
+	auto createIB = [&](const std::vector<std::uint32_t>& indices, const char* name, winrt::com_ptr<ID3D11Buffer>& outBuf) -> bool {
 		D3D11_BUFFER_DESC ibd{};
-		ibd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(std::uint16_t));
+		ibd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(std::uint32_t));
 		ibd.Usage = D3D11_USAGE_IMMUTABLE;
 		ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
 		D3D11_SUBRESOURCE_DATA init{ indices.data(), 0u, 0u };
@@ -350,11 +368,11 @@ bool GpuTerrainManager::BuildClipmapIndexBuffers(ID3D11Device* device)
 		return true;
 	};
 
-	auto appendQuad = [&](std::vector<std::uint16_t>& out, std::uint32_t qx, std::uint32_t qy) {
-		const std::uint16_t v00 = static_cast<std::uint16_t>(qy * stride + qx);
-		const std::uint16_t v10 = static_cast<std::uint16_t>(v00 + 1u);
-		const std::uint16_t v01 = static_cast<std::uint16_t>(v00 + stride);
-		const std::uint16_t v11 = static_cast<std::uint16_t>(v01 + 1u);
+	auto appendQuad = [&](std::vector<std::uint32_t>& out, std::uint32_t qx, std::uint32_t qy) {
+		const std::uint32_t v00 = qy * stride + qx;
+		const std::uint32_t v10 = v00 + 1u;
+		const std::uint32_t v01 = v00 + stride;
+		const std::uint32_t v11 = v01 + 1u;
 		// CCW upward-facing (+Z) triangulation split along SW->NE diagonal, matching
 		// CDLOD vertex morph collapse `(vx&1, vy&1)` onto `(0,0)-(2,0)-(2,2)` & `(0,0)-(2,2)-(0,2)`.
 		out.push_back(v00);
@@ -365,20 +383,71 @@ bool GpuTerrainManager::BuildClipmapIndexBuffers(ID3D11Device* device)
 		out.push_back(v01);
 	};
 
-	// 1. Center ring (level 0): full N x N grid
-	{
-		std::vector<std::uint16_t> fullIndices;
-		fullIndices.reserve(static_cast<std::size_t>(N) * N * 6u);
-		for (std::uint32_t qy = 0u; qy < N; ++qy) {
-			for (std::uint32_t qx = 0u; qx < N; ++qx) {
-				appendQuad(fullIndices, qx, qy);
+	auto buildRingMesh = [&](bool hollow,
+							 std::uint32_t holeMinX,
+							 std::uint32_t holeMaxX,
+							 std::uint32_t holeMinY,
+							 std::uint32_t holeMaxY,
+							 const char* name,
+							 ClipmapRingMesh& outMesh) -> bool {
+		std::vector<std::uint32_t> indices;
+		indices.reserve(static_cast<std::size_t>(N) * N * (hollow ? 5u : 6u));
+		outMesh.sectors.clear();
+		outMesh.sectors.reserve(kClipmapSectorGrid * kClipmapSectorGrid);
+
+		for (std::uint32_t sy = 0u; sy < kClipmapSectorGrid; ++sy) {
+			const std::uint32_t qStartY = sy * sectorQuads;
+			const std::uint32_t qEndY = (sy + 1u == kClipmapSectorGrid) ? N : (qStartY + sectorQuads);
+			for (std::uint32_t sx = 0u; sx < kClipmapSectorGrid; ++sx) {
+				const std::uint32_t qStartX = sx * sectorQuads;
+				const std::uint32_t qEndX = (sx + 1u == kClipmapSectorGrid) ? N : (qStartX + sectorQuads);
+
+				const std::uint32_t indexStart = static_cast<std::uint32_t>(indices.size());
+				std::uint32_t minQx = N;
+				std::uint32_t minQy = N;
+				std::uint32_t maxQx = 0u;
+				std::uint32_t maxQy = 0u;
+
+				for (std::uint32_t qy = qStartY; qy < qEndY; ++qy) {
+					for (std::uint32_t qx = qStartX; qx < qEndX; ++qx) {
+						if (hollow && qx >= holeMinX && qx < holeMaxX && qy >= holeMinY && qy < holeMaxY) {
+							continue;
+						}
+						appendQuad(indices, qx, qy);
+						minQx = std::min(minQx, qx);
+						minQy = std::min(minQy, qy);
+						maxQx = std::max(maxQx, qx + 1u);
+						maxQy = std::max(maxQy, qy + 1u);
+					}
+				}
+
+				const std::uint32_t indexCount = static_cast<std::uint32_t>(indices.size()) - indexStart;
+				if (indexCount > 0u) {
+					ClipmapSector sec{};
+					sec.indexStart = indexStart;
+					sec.indexCount = indexCount;
+					sec.minQuadX = static_cast<std::uint16_t>(minQx);
+					sec.minQuadY = static_cast<std::uint16_t>(minQy);
+					sec.maxQuadX = static_cast<std::uint16_t>(maxQx);
+					sec.maxQuadY = static_cast<std::uint16_t>(maxQy);
+					outMesh.sectors.push_back(sec);
+				}
 			}
 		}
-		fullGridIndexBuf_ = nullptr;
-		if (!createIB(fullIndices, "StreamLOD::TerrainFullGridIB", fullGridIndexBuf_)) {
+
+		outMesh.indexBuf = nullptr;
+		if (!createIB(indices, name, outMesh.indexBuf)) {
+			outMesh.sectors.clear();
+			outMesh.totalIndexCount = 0u;
 			return false;
 		}
-		fullGridIndexCount_ = static_cast<std::uint32_t>(fullIndices.size());
+		outMesh.totalIndexCount = static_cast<std::uint32_t>(indices.size());
+		return true;
+	};
+
+	// 1. Center ring (level 0): full N x N grid bucketed into 8x8 frustum-cullable sectors
+	if (!buildRingMesh(false, 0u, 0u, 0u, 0u, "StreamLOD::TerrainFullGridIB", fullGridMesh_)) {
+		return false;
 	}
 
 	// 2. Outer rings (levels 1..numLevels-1): 4 hollow rings for inner-ring parity offsets (dx, dy) in {0,1}x{0,1}.
@@ -390,21 +459,16 @@ bool GpuTerrainManager::BuildClipmapIndexBuffers(ID3D11Device* device)
 			const std::uint32_t holeMinY = quarterN + dy;
 			const std::uint32_t holeMaxY = 3u * quarterN + dy;
 
-			std::vector<std::uint16_t> hollowIndices;
-			hollowIndices.reserve(static_cast<std::size_t>(N) * N * 5u);
-			for (std::uint32_t qy = 0u; qy < N; ++qy) {
-				for (std::uint32_t qx = 0u; qx < N; ++qx) {
-					if (qx >= holeMinX && qx < holeMaxX && qy >= holeMinY && qy < holeMaxY) {
-						continue;
-					}
-					appendQuad(hollowIndices, qx, qy);
-				}
-			}
-			hollowIndexBuf_[variant] = nullptr;
-			if (!createIB(hollowIndices, "StreamLOD::TerrainHollowRingIB", hollowIndexBuf_[variant])) {
+			if (!buildRingMesh(
+					true,
+					holeMinX,
+					holeMaxX,
+					holeMinY,
+					holeMaxY,
+					"StreamLOD::TerrainHollowRingIB",
+					hollowRingMeshes_[variant])) {
 				return false;
 			}
-			hollowIndexCount_[variant] = static_cast<std::uint32_t>(hollowIndices.size());
 		}
 	}
 
@@ -644,11 +708,18 @@ void GpuTerrainManager::Release()
 	textureCache_.clear();
 	ReleaseRvtPool(farRvt_);
 	ReleaseRvtPool(nearRvt_);
+	ReleaseMacroAtlas();
+	boundsMinZ_.clear();
+	boundsMaxZ_.clear();
+	boundsGridW_ = 0u;
+	boundsGridH_ = 0u;
+	materialPrefetchCursor_ = 0u;
 	hasStochasticTilingState_ = false;
 	atlasMeta_ = {};
 
 	srvHeightmap_ = nullptr;
 	texHeightmap_ = nullptr;
+	heightmapMaxMip_ = 0.0f;
 	srvWorldNormal_ = nullptr;
 	texWorldNormal_ = nullptr;
 	srvVertexColor_ = nullptr;
@@ -656,9 +727,13 @@ void GpuTerrainManager::Release()
 	srvSplatWeights_ = nullptr;
 	texSplatWeights_ = nullptr;
 
-	fullGridIndexBuf_ = nullptr;
-	for (auto& ib : hollowIndexBuf_) {
-		ib = nullptr;
+	fullGridMesh_.indexBuf = nullptr;
+	fullGridMesh_.sectors.clear();
+	fullGridMesh_.totalIndexCount = 0u;
+	for (auto& hm : hollowRingMeshes_) {
+		hm.indexBuf = nullptr;
+		hm.sectors.clear();
+		hm.totalIndexCount = 0u;
 	}
 	builtGridSize_ = 0u;
 
@@ -955,8 +1030,119 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 		return true;
 	};
 
-	if (!uploadTex2D(atlas.width, atlas.height, DXGI_FORMAT_R16_UNORM, atlas.heightU16.data(), atlas.width * 2u,
-			"StreamLOD::TerrainHeightmap", texHeightmap_, srvHeightmap_) ||
+	// Build a land-aware CPU heightmap mip pyramid (levels 0..4) so coarse distant clipmap rings
+	// sample anti-aliased ridge heights without ocean voids pulling coastal cliffs underwater!
+	auto uploadHeightmapPyramid = [&]() -> bool {
+		srvHeightmap_ = nullptr;
+		texHeightmap_ = nullptr;
+		heightmapMaxMip_ = 0.0f;
+
+		std::vector<std::uint32_t> mipW{ atlas.width };
+		std::vector<std::uint32_t> mipH{ atlas.height };
+		std::vector<std::vector<std::uint16_t>> mipHeights(1u);
+		std::vector<std::vector<std::uint8_t>> mipValid(1u);
+
+		mipHeights[0] = atlas.heightU16;
+		const std::size_t baseCount = static_cast<std::size_t>(atlas.width) * atlas.height;
+		mipValid[0].resize(baseCount, 0u);
+		for (std::size_t i = 0; i < baseCount; ++i) {
+			mipValid[0][i] = (atlas.vertexColorRgba8[i * 4u + 3u] > 16u) ? 1u : 0u;
+		}
+
+		while (mipW.size() < kMaxHeightmapMips && mipW.back() >= 8u && mipH.back() >= 8u) {
+			const std::uint32_t sw = mipW.back();
+			const std::uint32_t sh = mipH.back();
+			const std::uint32_t dw = std::max(1u, sw >> 1u);
+			const std::uint32_t dh = std::max(1u, sh >> 1u);
+			const auto& srcH = mipHeights.back();
+			const auto& srcV = mipValid.back();
+
+			std::vector<std::uint16_t> dstH(static_cast<std::size_t>(dw) * dh, 0u);
+			std::vector<std::uint8_t> dstV(static_cast<std::size_t>(dw) * dh, 0u);
+			const bool oddW = (sw & 1u) != 0u;
+			const bool oddH = (sh & 1u) != 0u;
+
+			for (std::uint32_t dy = 0u; dy < dh; ++dy) {
+				const std::uint32_t sy0 = dy * 2u;
+				const std::uint32_t sy1 = std::min(sh - 1u, (dy + 1u == dh && oddH) ? (sy0 + 2u) : (sy0 + 1u));
+				const std::size_t dstRow = static_cast<std::size_t>(dy) * dw;
+
+				for (std::uint32_t dx = 0u; dx < dw; ++dx) {
+					const std::uint32_t sx0 = dx * 2u;
+					const std::uint32_t sx1 = std::min(sw - 1u, (dx + 1u == dw && oddW) ? (sx0 + 2u) : (sx0 + 1u));
+
+					std::uint64_t landSum = 0u;
+					std::uint32_t landCnt = 0u;
+					std::uint64_t allSum = 0u;
+					std::uint32_t allCnt = 0u;
+
+					for (std::uint32_t sy = sy0; sy <= sy1; ++sy) {
+						const std::size_t sRow = static_cast<std::size_t>(sy) * sw;
+						for (std::uint32_t sx = sx0; sx <= sx1; ++sx) {
+							const std::size_t si = sRow + sx;
+							const std::uint16_t hv = srcH[si];
+							allSum += hv;
+							++allCnt;
+							if (srcV[si] != 0u) {
+								landSum += hv;
+								++landCnt;
+							}
+						}
+					}
+
+					const std::size_t di = dstRow + dx;
+					if (landCnt > 0u) {
+						dstH[di] = static_cast<std::uint16_t>((landSum + (landCnt / 2u)) / landCnt);
+						dstV[di] = 1u;
+					} else {
+						dstH[di] = (allCnt > 0u) ? static_cast<std::uint16_t>((allSum + (allCnt / 2u)) / allCnt) : 0u;
+						dstV[di] = 0u;
+					}
+				}
+			}
+
+			mipW.push_back(dw);
+			mipH.push_back(dh);
+			mipHeights.push_back(std::move(dstH));
+			mipValid.push_back(std::move(dstV));
+		}
+
+		const std::uint32_t mipCount = static_cast<std::uint32_t>(mipHeights.size());
+		std::vector<D3D11_SUBRESOURCE_DATA> subres(mipCount);
+		for (std::uint32_t m = 0u; m < mipCount; ++m) {
+			subres[m].pSysMem = mipHeights[m].data();
+			subres[m].SysMemPitch = mipW[m] * static_cast<UINT>(sizeof(std::uint16_t));
+			subres[m].SysMemSlicePitch = subres[m].SysMemPitch * mipH[m];
+		}
+
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = atlas.width;
+		td.Height = atlas.height;
+		td.MipLevels = mipCount;
+		td.ArraySize = 1u;
+		td.Format = DXGI_FORMAT_R16_UNORM;
+		td.SampleDesc.Count = 1u;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		if (FAILED(device->CreateTexture2D(&td, subres.data(), texHeightmap_.put())) || !texHeightmap_) {
+			return false;
+		}
+		Util::SetResourceName(texHeightmap_.get(), "StreamLOD::TerrainHeightmap");
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+		srvd.Format = DXGI_FORMAT_R16_UNORM;
+		srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvd.Texture2D.MostDetailedMip = 0u;
+		srvd.Texture2D.MipLevels = mipCount;
+		if (FAILED(device->CreateShaderResourceView(texHeightmap_.get(), &srvd, srvHeightmap_.put())) || !srvHeightmap_) {
+			texHeightmap_ = nullptr;
+			return false;
+		}
+		heightmapMaxMip_ = static_cast<float>(mipCount - 1u);
+		return true;
+	};
+
+	if (!uploadHeightmapPyramid() ||
 		!uploadTex2D(atlas.width, atlas.height, DXGI_FORMAT_R8G8_UNORM, atlas.normalRg8.data(), atlas.width * 2u,
 			"StreamLOD::TerrainWorldNormal", texWorldNormal_, srvWorldNormal_) ||
 		!uploadTex2D(atlas.width, atlas.height, DXGI_FORMAT_R8G8B8A8_UNORM, atlas.vertexColorRgba8.data(), atlas.width * 4u,
@@ -966,6 +1152,8 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 		logger::error("[StreamLOD] M2 Failed to upload worldspace terrain atlas GPU textures");
 		return false;
 	}
+
+	BuildTileHeightBounds(atlas);
 
 	if (!InitRvtPoolForAtlas(device, ctx, farRvt_, atlas, "StreamLOD::TerrainRvtIndirection")) {
 		return false;
@@ -986,9 +1174,14 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 		nearRvt_.gridHeight = 0u;
 	}
 
+	if (!InitMacroAtlasForAtlas(device, ctx, atlas)) {
+		logger::warn("[StreamLOD] M2 Global Macro Atlas disabled or unavailable; continuing with Tier 0/1 RVT");
+	}
+
 	// Populate material slots (reusing any LTEX DDS textures already warm in textureCache_!).
 	materials_.clear();
 	materials_.resize(atlas.materials.size());
+	materialPrefetchCursor_ = 0u;
 	for (std::size_t i = 0; i < atlas.materials.size(); ++i) {
 		ResidentMaterial& rm = materials_[i];
 		rm.info = atlas.materials[i];
@@ -1029,17 +1222,266 @@ bool GpuTerrainManager::UploadWorldspaceAtlas(
 	atlasReady_.store(true, std::memory_order_release);
 
 	logger::info(
-		"[StreamLOD] M2 Uploaded GPU terrain atlas ({}x{}, Far RVT {}x{} @ {}u/tile, Near RVT {}x{} @ {}u/tile, {} LTEX materials)",
+		"[StreamLOD] M2 Uploaded GPU terrain atlas ({}x{} [{} mips], clipmap {}x{}x{} rings, Far RVT {}x{} @ {}u, Near RVT {}x{} @ {}u, Macro {}x{} [{} land chunks], {} LTEX materials)",
 		atlasMeta_.width,
 		atlasMeta_.height,
+		static_cast<std::uint32_t>(heightmapMaxMip_) + 1u,
+		builtGridSize_,
+		builtGridSize_,
+		config_.numLevels,
 		farRvt_.gridWidth,
 		farRvt_.gridHeight,
 		static_cast<std::uint32_t>(farRvt_.tileWorldSize),
 		nearRvt_.gridWidth,
 		nearRvt_.gridHeight,
 		nearRvt_.IsReadyForSampling() ? static_cast<std::uint32_t>(nearRvt_.tileWorldSize) : 0u,
+		macroAtlas_.resolution,
+		macroAtlas_.resolution,
+		macroAtlas_.landChunkCount,
 		materials_.size());
 	return true;
+}
+
+void GpuTerrainManager::ReleaseMacroAtlas()
+{
+	macroAtlas_.albedoRTV = nullptr;
+	macroAtlas_.albedoSRV = nullptr;
+	macroAtlas_.albedoTex = nullptr;
+	macroAtlas_.normalRoughRTV = nullptr;
+	macroAtlas_.normalRoughSRV = nullptr;
+	macroAtlas_.normalRoughTex = nullptr;
+	macroAtlas_.chunks.clear();
+	macroAtlas_.resolution = 0u;
+	macroAtlas_.chunksX = 0u;
+	macroAtlas_.chunksY = 0u;
+	macroAtlas_.landChunkCount = 0u;
+	macroAtlas_.bakedChunkCount = 0u;
+	macroAtlas_.fullDetailChunkCount = 0u;
+	macroAtlas_.dirtyFramesSinceMip = 0u;
+	macroAtlas_.mipsDirty = false;
+}
+
+bool GpuTerrainManager::InitMacroAtlasForAtlas(
+	ID3D11Device* device,
+	ID3D11DeviceContext* ctx,
+	const WorldTerrainAtlas& atlas)
+{
+	if (!device || !ctx || config_.macroAtlasMode >= 3u) {
+		ReleaseMacroAtlas();
+		return true;
+	}
+
+	const std::uint32_t cellsX = std::max(1u, atlas.CellsX());
+	const std::uint32_t cellsY = std::max(1u, atlas.CellsY());
+	std::uint32_t targetRes = 2048u;
+	if (config_.macroAtlasMode == 2u) {
+		targetRes = 4096u;
+	} else if (config_.macroAtlasMode == 1u) {
+		targetRes = 2048u;
+	} else {
+		targetRes = (std::max(cellsX, cellsY) > 96u) ? 4096u : 2048u;
+	}
+
+	if (macroAtlas_.resolution != targetRes || !macroAtlas_.IsAllocated()) {
+		ReleaseMacroAtlas();
+
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = targetRes;
+		td.Height = targetRes;
+		td.MipLevels = 0u;
+		td.ArraySize = 1u;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		td.SampleDesc.Count = 1u;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+		td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+		D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+		rtvd.Format = td.Format;
+		rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rtvd.Texture2D.MipSlice = 0u;
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+		srvd.Format = td.Format;
+		srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvd.Texture2D.MostDetailedMip = 0u;
+		srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
+
+		if (FAILED(device->CreateTexture2D(&td, nullptr, macroAtlas_.albedoTex.put())) ||
+			FAILED(device->CreateTexture2D(&td, nullptr, macroAtlas_.normalRoughTex.put())) ||
+			FAILED(device->CreateRenderTargetView(macroAtlas_.albedoTex.get(), &rtvd, macroAtlas_.albedoRTV.put())) ||
+			FAILED(device->CreateRenderTargetView(macroAtlas_.normalRoughTex.get(), &rtvd, macroAtlas_.normalRoughRTV.put())) ||
+			FAILED(device->CreateShaderResourceView(macroAtlas_.albedoTex.get(), &srvd, macroAtlas_.albedoSRV.put())) ||
+			FAILED(device->CreateShaderResourceView(macroAtlas_.normalRoughTex.get(), &srvd, macroAtlas_.normalRoughSRV.put()))) {
+			ReleaseMacroAtlas();
+			return false;
+		}
+
+		Util::SetResourceName(macroAtlas_.albedoTex.get(), "StreamLOD::TerrainMacroAlbedo");
+		Util::SetResourceName(macroAtlas_.normalRoughTex.get(), "StreamLOD::TerrainMacroNormalRough");
+		macroAtlas_.resolution = targetRes;
+	}
+
+	// Clear both targets with alpha = 0.0 in NormalRough so unbaked macro chunks cleanly fall back
+	// while the continent finishes baking over the first ~1-2 seconds.
+	const float clearAlbedo[4]{ 0.22f, 0.20f, 0.16f, 0.0f };
+	const float clearNR[4]{ 0.5f, 0.5f, 0.88f, 0.0f };
+	ctx->ClearRenderTargetView(macroAtlas_.albedoRTV.get(), clearAlbedo);
+	ctx->ClearRenderTargetView(macroAtlas_.normalRoughRTV.get(), clearNR);
+	ctx->GenerateMips(macroAtlas_.albedoSRV.get());
+	ctx->GenerateMips(macroAtlas_.normalRoughSRV.get());
+
+	const std::uint32_t cpc = std::max(1u, macroAtlas_.cellsPerChunk);
+	macroAtlas_.chunksX = (cellsX + cpc - 1u) / cpc;
+	macroAtlas_.chunksY = (cellsY + cpc - 1u) / cpc;
+	macroAtlas_.chunks.assign(static_cast<std::size_t>(macroAtlas_.chunksX) * macroAtlas_.chunksY, MacroChunkState{});
+	macroAtlas_.landChunkCount = 0u;
+	macroAtlas_.bakedChunkCount = 0u;
+	macroAtlas_.fullDetailChunkCount = 0u;
+	macroAtlas_.dirtyFramesSinceMip = 0u;
+	macroAtlas_.mipsDirty = false;
+
+	const std::uint32_t spc = std::max(1u, atlas.samplesPerCell);
+	const std::uint32_t step = std::max(1u, spc / 4u);
+	for (std::uint32_t cy = 0u; cy < macroAtlas_.chunksY; ++cy) {
+		for (std::uint32_t cx = 0u; cx < macroAtlas_.chunksX; ++cx) {
+			const std::uint32_t sx0 = std::min(cx * cpc * spc, atlas.width - 1u);
+			const std::uint32_t sy0 = std::min(cy * cpc * spc, atlas.height - 1u);
+			const std::uint32_t sx1 = std::min((cx + 1u) * cpc * spc, atlas.width - 1u);
+			const std::uint32_t sy1 = std::min((cy + 1u) * cpc * spc, atlas.height - 1u);
+			bool hasLand = false;
+			for (std::uint32_t sy = sy0; sy <= sy1 && !hasLand; sy += step) {
+				for (std::uint32_t sx = sx0; sx <= sx1; sx += step) {
+					const std::size_t idx = (static_cast<std::size_t>(sy) * atlas.width + sx) * 4u + 3u;
+					if (atlas.vertexColorRgba8[idx] > 16u) {
+						hasLand = true;
+						break;
+					}
+				}
+			}
+			MacroChunkState& st = macroAtlas_.chunks[static_cast<std::size_t>(cy) * macroAtlas_.chunksX + cx];
+			st.hasLand = hasLand;
+			if (hasLand) {
+				++macroAtlas_.landChunkCount;
+			}
+		}
+	}
+
+	return true;
+}
+
+void GpuTerrainManager::BuildTileHeightBounds(const WorldTerrainAtlas& atlas)
+{
+	const std::uint32_t cellsX = std::max(1u, atlas.CellsX());
+	const std::uint32_t cellsY = std::max(1u, atlas.CellsY());
+	boundsCellsPerTile_ = 2u;
+	boundsGridW_ = (cellsX + boundsCellsPerTile_ - 1u) / boundsCellsPerTile_;
+	boundsGridH_ = (cellsY + boundsCellsPerTile_ - 1u) / boundsCellsPerTile_;
+	const std::size_t total = static_cast<std::size_t>(boundsGridW_) * boundsGridH_;
+	boundsMinZ_.assign(total, atlas.minHeight);
+	boundsMaxZ_.assign(total, atlas.maxHeight);
+
+	const float range = std::max(1.0f, atlas.maxHeight - atlas.minHeight);
+	const float inv65535 = range / 65535.0f;
+	const std::uint32_t spc = std::max(1u, atlas.samplesPerCell);
+	const std::uint32_t step = std::max(1u, spc / 8u); // 8 samples/cell = exact 512u bounds scan (<2 ms for Tamriel)
+	const bool oceanValid = IsWaterHeightValid(atlas);
+
+	for (std::uint32_t ty = 0u; ty < boundsGridH_; ++ty) {
+		const std::uint32_t sy0 = std::min(ty * boundsCellsPerTile_ * spc, atlas.height - 1u);
+		const std::uint32_t sy1 = std::min((ty + 1u) * boundsCellsPerTile_ * spc, atlas.height - 1u);
+		for (std::uint32_t tx = 0u; tx < boundsGridW_; ++tx) {
+			const std::uint32_t sx0 = std::min(tx * boundsCellsPerTile_ * spc, atlas.width - 1u);
+			const std::uint32_t sx1 = std::min((tx + 1u) * boundsCellsPerTile_ * spc, atlas.width - 1u);
+
+			std::uint16_t minU16 = 65535u;
+			std::uint16_t maxU16 = 0u;
+			for (std::uint32_t sy = sy0; sy <= sy1; sy += step) {
+				const std::size_t rowOff = static_cast<std::size_t>(sy) * atlas.width;
+				for (std::uint32_t sx = sx0; sx <= sx1; sx += step) {
+					const std::uint16_t q = atlas.heightU16[rowOff + sx];
+					minU16 = std::min(minU16, q);
+					maxU16 = std::max(maxU16, q);
+				}
+			}
+			// Always include the exact tile corners so sharp border peaks are never missed.
+			const std::uint32_t cornersX[2]{ sx0, sx1 };
+			const std::uint32_t cornersY[2]{ sy0, sy1 };
+			for (std::uint32_t cy : cornersY) {
+				const std::size_t rowOff = static_cast<std::size_t>(cy) * atlas.width;
+				for (std::uint32_t cx : cornersX) {
+					const std::uint16_t q = atlas.heightU16[rowOff + cx];
+					minU16 = std::min(minU16, q);
+					maxU16 = std::max(maxU16, q);
+				}
+			}
+
+			float lo = atlas.minHeight + static_cast<float>(minU16) * inv65535;
+			float hi = atlas.minHeight + static_cast<float>(maxU16) * inv65535;
+			if (oceanValid) {
+				lo = std::min(lo, atlas.defaultWaterHeight);
+				hi = std::max(hi, atlas.defaultWaterHeight);
+			}
+			const std::size_t idx = static_cast<std::size_t>(ty) * boundsGridW_ + tx;
+			boundsMinZ_[idx] = lo;
+			boundsMaxZ_[idx] = hi;
+		}
+	}
+}
+
+void GpuTerrainManager::QueryWorldHeightBounds(
+	float minX,
+	float minY,
+	float maxX,
+	float maxY,
+	float& outMinZ,
+	float& outMaxZ) const noexcept
+{
+	if (boundsGridW_ == 0u || boundsGridH_ == 0u || boundsMinZ_.empty()) {
+		outMinZ = atlasMeta_.minHeight - 512.0f;
+		outMaxZ = atlasMeta_.maxHeight + 512.0f;
+		return;
+	}
+
+	const float invTile = 1.0f / (static_cast<float>(boundsCellsPerTile_) * kCellSize);
+	const float ox = atlasMeta_.WorldOriginX();
+	const float oy = atlasMeta_.WorldOriginY();
+
+	const std::int32_t tx0 = std::clamp<std::int32_t>(
+		static_cast<std::int32_t>(std::floor((minX - ox) * invTile)),
+		0,
+		static_cast<std::int32_t>(boundsGridW_) - 1);
+	const std::int32_t tx1 = std::clamp<std::int32_t>(
+		static_cast<std::int32_t>(std::floor((maxX - ox) * invTile)),
+		0,
+		static_cast<std::int32_t>(boundsGridW_) - 1);
+	const std::int32_t ty0 = std::clamp<std::int32_t>(
+		static_cast<std::int32_t>(std::floor((minY - oy) * invTile)),
+		0,
+		static_cast<std::int32_t>(boundsGridH_) - 1);
+	const std::int32_t ty1 = std::clamp<std::int32_t>(
+		static_cast<std::int32_t>(std::floor((maxY - oy) * invTile)),
+		0,
+		static_cast<std::int32_t>(boundsGridH_) - 1);
+
+	float lo = std::numeric_limits<float>::infinity();
+	float hi = -std::numeric_limits<float>::infinity();
+	for (std::int32_t ty = ty0; ty <= ty1; ++ty) {
+		const std::size_t rowOff = static_cast<std::size_t>(ty) * boundsGridW_;
+		for (std::int32_t tx = tx0; tx <= tx1; ++tx) {
+			const std::size_t idx = rowOff + static_cast<std::size_t>(tx);
+			lo = std::min(lo, boundsMinZ_[idx]);
+			hi = std::max(hi, boundsMaxZ_[idx]);
+		}
+	}
+
+	if (!std::isfinite(lo) || !std::isfinite(hi)) {
+		lo = atlasMeta_.minHeight;
+		hi = atlasMeta_.maxHeight;
+	}
+	// Pad conservatively for active-cell skirt depression & coarse-ring interpolation slack.
+	outMinZ = lo - 512.0f;
+	outMaxZ = hi + 512.0f;
 }
 
 bool GpuTerrainManager::InitRvtPoolForAtlas(
@@ -1270,10 +1712,476 @@ void GpuTerrainManager::DrainReadyMaterialUploads(ID3D11Device* device, std::uin
 		texQueueCv_.notify_one();
 	}
 
-	// Any provisionally baked RVT slice (Near or Far) whose materials are now loaded becomes eligible for full-detail upgrade!
+	// Any provisionally baked RVT slice (Near or Far) or Macro Atlas chunk whose materials are now loaded becomes eligible for full-detail upgrade!
 	if (anyBecameReady) {
 		MarkUpgradesForPool(nearRvt_);
 		MarkUpgradesForPool(farRvt_);
+		MarkUpgradesForMacroAtlas();
+	}
+}
+
+void GpuTerrainManager::MarkUpgradesForMacroAtlas()
+{
+	if (!macroAtlas_.IsAllocated() || macroAtlas_.chunks.empty() || macroAtlas_.chunksX == 0u) {
+		return;
+	}
+	for (std::size_t idx = 0; idx < macroAtlas_.chunks.size(); ++idx) {
+		MacroChunkState& st = macroAtlas_.chunks[idx];
+		if (st.baked && st.provisional && !st.needsUpgrade) {
+			const std::uint32_t cx = static_cast<std::uint32_t>(idx % macroAtlas_.chunksX);
+			const std::uint32_t cy = static_cast<std::uint32_t>(idx / macroAtlas_.chunksX);
+			if (AreMacroChunkMaterialsReady(cx, cy)) {
+				st.needsUpgrade = true;
+			}
+		}
+	}
+}
+
+void GpuTerrainManager::EnqueueMaterialsForMacroChunk(std::uint32_t chunkX, std::uint32_t chunkY)
+{
+	if (atlasMeta_.quadsX == 0u || atlasMeta_.quadsY == 0u || atlasMeta_.quadPalettes.empty()) {
+		return;
+	}
+	const std::uint32_t quadsPerChunk = macroAtlas_.cellsPerChunk * 2u;
+	const std::uint32_t qStartX = std::min(chunkX * quadsPerChunk, atlasMeta_.quadsX - 1u);
+	const std::uint32_t qEndX = std::min((chunkX + 1u) * quadsPerChunk, atlasMeta_.quadsX);
+	const std::uint32_t qStartY = std::min(chunkY * quadsPerChunk, atlasMeta_.quadsY - 1u);
+	const std::uint32_t qEndY = std::min((chunkY + 1u) * quadsPerChunk, atlasMeta_.quadsY);
+	const std::uint64_t liveGen = generation_.load(std::memory_order_acquire);
+
+	std::vector<MaterialReadJob> newJobs;
+	for (std::uint32_t qy = qStartY; qy < qEndY; ++qy) {
+		for (std::uint32_t qx = qStartX; qx < qEndX; ++qx) {
+			const TerrainQuadPalette& pal = atlasMeta_.quadPalettes[static_cast<std::size_t>(qy) * atlasMeta_.quadsX + qx];
+			for (std::uint16_t matIdx : pal.layerIndices) {
+				if (matIdx == kInvalidTerrainMaterial || matIdx >= materials_.size()) {
+					continue;
+				}
+				ResidentMaterial& rm = materials_[matIdx];
+				if (rm.state != MaterialLoadState::Pending) {
+					continue;
+				}
+				rm.state = MaterialLoadState::Queued;
+				MaterialReadJob j{};
+				j.generation = liveGen;
+				j.materialIndex = matIdx;
+				j.diffusePath = rm.info.diffusePath;
+				j.normalPath = rm.info.normalPath;
+				j.rmaosPath = rm.info.rmaosPath;
+				newJobs.push_back(std::move(j));
+			}
+		}
+	}
+
+	if (!newJobs.empty()) {
+		{
+			std::scoped_lock lk(texQueueMutex_);
+			for (auto& j : newJobs) {
+				materialReadQueue_.push_back(std::move(j));
+			}
+		}
+		texQueueCv_.notify_all();
+	}
+}
+
+void GpuTerrainManager::EnqueueRemainingWorldMaterials(std::uint32_t maxEnqueue)
+{
+	if (materials_.empty() || materialPrefetchCursor_ >= materials_.size() || maxEnqueue == 0u) {
+		return;
+	}
+	{
+		std::scoped_lock lk(texQueueMutex_);
+		if (materialReadQueue_.size() >= 24u) {
+			return;
+		}
+	}
+
+	const std::uint64_t liveGen = generation_.load(std::memory_order_acquire);
+	std::vector<MaterialReadJob> newJobs;
+	newJobs.reserve(maxEnqueue);
+
+	while (materialPrefetchCursor_ < materials_.size() && newJobs.size() < maxEnqueue) {
+		const std::uint32_t matIdx = materialPrefetchCursor_++;
+		ResidentMaterial& rm = materials_[matIdx];
+		if (rm.state != MaterialLoadState::Pending) {
+			continue;
+		}
+		rm.state = MaterialLoadState::Queued;
+		MaterialReadJob j{};
+		j.generation = liveGen;
+		j.materialIndex = matIdx;
+		j.diffusePath = rm.info.diffusePath;
+		j.normalPath = rm.info.normalPath;
+		j.rmaosPath = rm.info.rmaosPath;
+		newJobs.push_back(std::move(j));
+	}
+
+	if (!newJobs.empty()) {
+		{
+			std::scoped_lock lk(texQueueMutex_);
+			for (auto& j : newJobs) {
+				materialReadQueue_.push_back(std::move(j));
+			}
+		}
+		texQueueCv_.notify_all();
+	}
+}
+
+bool GpuTerrainManager::AreMacroChunkMaterialsReady(std::uint32_t chunkX, std::uint32_t chunkY) const noexcept
+{
+	if (atlasMeta_.quadsX == 0u || atlasMeta_.quadsY == 0u || atlasMeta_.quadPalettes.empty()) {
+		return true;
+	}
+	const std::uint32_t quadsPerChunk = macroAtlas_.cellsPerChunk * 2u;
+	const std::uint32_t qStartX = std::min(chunkX * quadsPerChunk, atlasMeta_.quadsX - 1u);
+	const std::uint32_t qEndX = std::min((chunkX + 1u) * quadsPerChunk, atlasMeta_.quadsX);
+	const std::uint32_t qStartY = std::min(chunkY * quadsPerChunk, atlasMeta_.quadsY - 1u);
+	const std::uint32_t qEndY = std::min((chunkY + 1u) * quadsPerChunk, atlasMeta_.quadsY);
+
+	for (std::uint32_t qy = qStartY; qy < qEndY; ++qy) {
+		for (std::uint32_t qx = qStartX; qx < qEndX; ++qx) {
+			const TerrainQuadPalette& pal = atlasMeta_.quadPalettes[static_cast<std::size_t>(qy) * atlasMeta_.quadsX + qx];
+			for (std::uint16_t matIdx : pal.layerIndices) {
+				if (matIdx == kInvalidTerrainMaterial || matIdx >= materials_.size()) {
+					continue;
+				}
+				const MaterialLoadState st = materials_[matIdx].state;
+				if (st == MaterialLoadState::Pending || st == MaterialLoadState::Queued) {
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+bool GpuTerrainManager::BakeMacroChunksBatch(
+	ID3D11DeviceContext* ctx,
+	std::span<const std::pair<std::uint32_t, std::uint32_t>> chunkCoords,
+	std::vector<bool>& outProvisionals)
+{
+	outProvisionals.assign(chunkCoords.size(), false);
+	if (!ctx || chunkCoords.empty() || !macroAtlas_.IsAllocated() ||
+		!srvSplatWeights_ || !srvVertexColor_ || !srvWorldNormal_) {
+		return false;
+	}
+
+	ID3D11VertexShader* bakeVS = GetRvtBakeVS();
+	ID3D11PixelShader* bakePS = GetRvtBakePS();
+	if (!bakeVS || !bakePS) {
+		return false;
+	}
+
+	streamlod::host::ScopedD3D11StateGuard stateGuard(ctx);
+
+	ID3D11ShaderResourceView* nullPs15[15]{};
+	ctx->PSSetShaderResources(0, 15, nullPs15);
+	ctx->GSSetShader(nullptr, nullptr, 0);
+	ctx->HSSetShader(nullptr, nullptr, 0);
+	ctx->DSSetShader(nullptr, nullptr, 0);
+
+	ID3D11RenderTargetView* rtvs[2]{ macroAtlas_.albedoRTV.get(), macroAtlas_.normalRoughRTV.get() };
+	ctx->OMSetRenderTargets(2, rtvs, nullptr);
+
+	const float blendFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+	ctx->OMSetBlendState(blendStateOpaque_.get(), blendFactor, 0xFFFFFFFFu);
+	ctx->OMSetDepthStencilState(dsStateDisabled_.get(), 0u);
+	ctx->RSSetState(rsStateDoubleSided_.get());
+
+	const D3D11_VIEWPORT vp{
+		0.0f,
+		0.0f,
+		static_cast<float>(macroAtlas_.resolution),
+		static_cast<float>(macroAtlas_.resolution),
+		0.0f,
+		1.0f
+	};
+	ctx->RSSetViewports(1, &vp);
+
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->VSSetShader(bakeVS, nullptr, 0);
+	ctx->PSSetShader(bakePS, nullptr, 0);
+
+	ID3D11Buffer* bakeCB[1]{ rvtBakeCB_->CB() };
+	ctx->VSSetConstantBuffers(0, 1, bakeCB);
+	ctx->PSSetConstantBuffers(0, 1, bakeCB);
+
+	ID3D11SamplerState* bakeSamplers[2]{ anisoWrapSampler_.get(), linearClampSampler_.get() };
+	ctx->PSSetSamplers(0, 2, bakeSamplers);
+
+	ID3D11ShaderResourceView* atlasSRVs[3]{
+		srvSplatWeights_.get(),
+		srvVertexColor_.get(),
+		srvWorldNormal_.get()
+	};
+	ctx->PSSetShaderResources(12, 3, atlasSRVs);
+
+	const float atlasWorldMinX = atlasMeta_.WorldOriginX();
+	const float atlasWorldMinY = atlasMeta_.WorldOriginY();
+	const float atlasExtentX = std::max(1.0f, atlasMeta_.WorldExtentX());
+	const float atlasExtentY = std::max(1.0f, atlasMeta_.WorldExtentY());
+	const float atlasInvExtentX = 1.0f / atlasExtentX;
+	const float atlasInvExtentY = 1.0f / atlasExtentY;
+
+	const float quadWorldSize = kCellSize * 0.5f;
+	const std::uint32_t quadsPerChunk = macroAtlas_.cellsPerChunk * 2u;
+	const float invSplatW = 1.0f / static_cast<float>(std::max(1u, atlasMeta_.splatWidth));
+	const float invSplatH = 1.0f / static_cast<float>(std::max(1u, atlasMeta_.splatHeight));
+
+	static_assert(WorldTerrainAtlas::kSplatSamplesPerQuad == 9u, "Expected 9x9 unshared per-quadrant splat layout");
+	constexpr float kSplatStep = static_cast<float>(WorldTerrainAtlas::kSplatSamplesPerQuad);
+	constexpr float kSplatMaxCenter = kSplatStep - 0.5f;
+
+	for (std::size_t ci = 0; ci < chunkCoords.size(); ++ci) {
+		const auto [chunkX, chunkY] = chunkCoords[ci];
+		const std::uint32_t qStartX = chunkX * quadsPerChunk;
+		const std::uint32_t qEndX = std::min(qStartX + quadsPerChunk, atlasMeta_.quadsX);
+		const std::uint32_t qStartY = chunkY * quadsPerChunk;
+		const std::uint32_t qEndY = std::min(qStartY + quadsPerChunk, atlasMeta_.quadsY);
+
+		bool anyPending = false;
+		for (std::uint32_t qy = qStartY; qy < qEndY; ++qy) {
+			const float qMinY = atlasWorldMinY + static_cast<float>(qy) * quadWorldSize;
+			const float qMaxY = qMinY + quadWorldSize;
+			const float v0 = (qMinY - atlasWorldMinY) * atlasInvExtentY;
+			const float v1 = (qMaxY - atlasWorldMinY) * atlasInvExtentY;
+
+			for (std::uint32_t qx = qStartX; qx < qEndX; ++qx) {
+				const float qMinX = atlasWorldMinX + static_cast<float>(qx) * quadWorldSize;
+				const float qMaxX = qMinX + quadWorldSize;
+				const float u0 = (qMinX - atlasWorldMinX) * atlasInvExtentX;
+				const float u1 = (qMaxX - atlasWorldMinX) * atlasInvExtentX;
+
+				const TerrainQuadPalette& pal = atlasMeta_.quadPalettes[static_cast<std::size_t>(qy) * atlasMeta_.quadsX + qx];
+
+				ID3D11ShaderResourceView* layerSRVs[12]{};
+				std::uint32_t layerFlags = 0u;
+				float roughScale[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
+				float roughOffset[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+				float specExp[4]{ 30.0f, 30.0f, 30.0f, 30.0f };
+
+				for (std::uint32_t li = 0u; li < 4u; ++li) {
+					const std::uint16_t matIdx = pal.layerIndices[li];
+					ID3D11ShaderResourceView* diff = fallbackDiffuseSRV_.get();
+					ID3D11ShaderResourceView* norm = fallbackFlatNormalSRV_.get();
+					ID3D11ShaderResourceView* rmaos = fallbackRmaosSRV_.get();
+
+					if (matIdx != kInvalidTerrainMaterial && matIdx < materials_.size()) {
+						const ResidentMaterial& rm = materials_[matIdx];
+						layerFlags |= (1u << li);
+						if (rm.state == MaterialLoadState::Pending || rm.state == MaterialLoadState::Queued) {
+							anyPending = true;
+						}
+						if (rm.diffuseSRV) {
+							diff = rm.diffuseSRV.get();
+						}
+						if (rm.normalSRV) {
+							norm = rm.normalSRV.get();
+							layerFlags |= (1u << (8u + li));
+						}
+						if (rm.info.isTruePbr) {
+							layerFlags |= (1u << (4u + li));
+						}
+						if (rm.rmaosSRV) {
+							rmaos = rm.rmaosSRV.get();
+							layerFlags |= (1u << (12u + li));
+						}
+						roughScale[li] = rm.info.roughnessScale;
+						roughOffset[li] = rm.info.roughnessOffset;
+						specExp[li] = rm.info.specularExponent;
+					}
+					layerSRVs[li] = diff;
+					layerSRVs[4u + li] = norm;
+					layerSRVs[8u + li] = rmaos;
+				}
+				if ((layerFlags & 0xFu) == 0u) {
+					layerFlags |= 1u;
+				}
+				if (lastStochasticTilingEnabled_) {
+					layerFlags |= (1u << 16u);
+				}
+
+				TerrainRvtBakeCB cb{};
+				cb.ndcMin[0] = u0 * 2.0f - 1.0f;
+				cb.ndcMin[1] = 1.0f - v0 * 2.0f;
+				cb.ndcMax[0] = u1 * 2.0f - 1.0f;
+				cb.ndcMax[1] = 1.0f - v1 * 2.0f;
+				cb.worldMin[0] = qMinX;
+				cb.worldMin[1] = qMinY;
+				cb.worldSize[0] = quadWorldSize;
+				cb.worldSize[1] = quadWorldSize;
+				cb.atlasWorldMin[0] = atlasWorldMinX;
+				cb.atlasWorldMin[1] = atlasWorldMinY;
+				cb.atlasInvWorldSize[0] = atlasInvExtentX;
+				cb.atlasInvWorldSize[1] = atlasInvExtentY;
+				cb.atlasTexSize[0] = static_cast<float>(atlasMeta_.width);
+				cb.atlasTexSize[1] = static_cast<float>(atlasMeta_.height);
+				cb.atlasInvTexSize[0] = 1.0f / static_cast<float>(std::max(1u, atlasMeta_.width));
+				cb.atlasInvTexSize[1] = 1.0f / static_cast<float>(std::max(1u, atlasMeta_.height));
+				cb.splatUvMin[0] = (static_cast<float>(qx) * kSplatStep + 0.5f) * invSplatW;
+				cb.splatUvMin[1] = (static_cast<float>(qy) * kSplatStep + 0.5f) * invSplatH;
+				cb.splatUvMax[0] = (static_cast<float>(qx) * kSplatStep + kSplatMaxCenter) * invSplatW;
+				cb.splatUvMax[1] = (static_cast<float>(qy) * kSplatStep + kSplatMaxCenter) * invSplatH;
+				cb.splatTexSize[0] = static_cast<float>(atlasMeta_.splatWidth);
+				cb.splatTexSize[1] = static_cast<float>(atlasMeta_.splatHeight);
+				cb.splatInvTexSize[0] = invSplatW;
+				cb.splatInvTexSize[1] = invSplatH;
+				cb.uvScalePerWorldUnit = config_.textureRepeatsPerCell * kInvCellSize;
+				cb.detailNormalStrength = config_.detailNormalStrength;
+				cb.macroNoiseStrength = config_.macroNoiseStrength;
+				cb.layerFlagsMask = layerFlags;
+				for (std::uint32_t li = 0u; li < 4u; ++li) {
+					cb.layerRoughnessScale[li] = roughScale[li];
+					cb.layerRoughnessOffset[li] = roughOffset[li];
+					cb.layerSpecExponent[li] = specExp[li];
+				}
+
+				rvtBakeCB_->Update(cb);
+				ctx->PSSetShaderResources(0, 12, layerSRVs);
+				ctx->Draw(6u, 0u);
+			}
+		}
+		outProvisionals[ci] = anyPending;
+	}
+
+	ID3D11RenderTargetView* nullRtvs[2]{ nullptr, nullptr };
+	ctx->OMSetRenderTargets(2, nullRtvs, nullptr);
+	ctx->PSSetShaderResources(0, 15, nullPs15);
+	return true;
+}
+
+void GpuTerrainManager::TickMacroAtlas(
+	ID3D11DeviceContext* ctx,
+	const Vec3& cameraPos,
+	const FrustumPlanes* frustum,
+	std::uint32_t maxChunksThisFrame)
+{
+	if (!ctx || !macroAtlas_.IsAllocated() || macroAtlas_.chunks.empty() || macroAtlas_.landChunkCount == 0u) {
+		return;
+	}
+
+	// Fast path: once 100% of land chunks are full-detail baked and mips are clean, cost is 0.00 ms!
+	if (macroAtlas_.fullDetailChunkCount >= macroAtlas_.landChunkCount && !macroAtlas_.mipsDirty) {
+		return;
+	}
+
+	struct MacroCandidate
+	{
+		std::uint32_t cx = 0u;
+		std::uint32_t cy = 0u;
+		float distSq = 0.0f;
+		bool inFrustum = false;
+		bool isUpgrade = false;
+	};
+
+	const float chunkWorld = static_cast<float>(macroAtlas_.cellsPerChunk) * kCellSize;
+	const float ox = atlasMeta_.WorldOriginX();
+	const float oy = atlasMeta_.WorldOriginY();
+
+	std::vector<MacroCandidate> candidates;
+	candidates.reserve(128u);
+
+	for (std::uint32_t cy = 0u; cy < macroAtlas_.chunksY; ++cy) {
+		const float minY = oy + static_cast<float>(cy) * chunkWorld;
+		const float maxY = minY + chunkWorld;
+		const float midY = 0.5f * (minY + maxY);
+		for (std::uint32_t cx = 0u; cx < macroAtlas_.chunksX; ++cx) {
+			MacroChunkState& st = macroAtlas_.chunks[static_cast<std::size_t>(cy) * macroAtlas_.chunksX + cx];
+			if (!st.hasLand) {
+				continue;
+			}
+			if (st.baked && !st.needsUpgrade) {
+				continue;
+			}
+			if (!st.baked && st.firstWantedFrame == 0u) {
+				st.firstWantedFrame = rvtTickFrame_;
+			}
+
+			const float minX = ox + static_cast<float>(cx) * chunkWorld;
+			const float maxX = minX + chunkWorld;
+			const float midX = 0.5f * (minX + maxX);
+			const float dx = midX - cameraPos.x;
+			const float dy = midY - cameraPos.y;
+
+			bool inFrustum = false;
+			if (frustum) {
+				float minZ = atlasMeta_.minHeight;
+				float maxZ = atlasMeta_.maxHeight;
+				QueryWorldHeightBounds(minX, minY, maxX, maxY, minZ, maxZ);
+				const Aabb box{ { minX, minY, minZ }, { maxX, maxY, maxZ } };
+				inFrustum = frustum->IntersectsAabb(box);
+			}
+
+			candidates.push_back({ cx, cy, dx * dx + dy * dy, inFrustum, st.baked });
+		}
+	}
+
+	if (!candidates.empty() && maxChunksThisFrame > 0u) {
+		std::sort(candidates.begin(), candidates.end(), [](const MacroCandidate& a, const MacroCandidate& b) {
+			if (a.inFrustum != b.inFrustum) return a.inFrustum; // Visible horizon skyline FIRST!
+			if (a.isUpgrade != b.isUpgrade) return !a.isUpgrade;
+			return a.distSq < b.distSq;
+		});
+
+		std::vector<std::pair<std::uint32_t, std::uint32_t>> batch;
+		batch.reserve(maxChunksThisFrame);
+
+		std::uint32_t prefetched = 0u;
+		for (const MacroCandidate& cand : candidates) {
+			if (batch.size() >= maxChunksThisFrame) {
+				break;
+			}
+			const std::size_t idx = static_cast<std::size_t>(cand.cy) * macroAtlas_.chunksX + cand.cx;
+			const MacroChunkState& st = macroAtlas_.chunks[idx];
+			const bool ready = AreMacroChunkMaterialsReady(cand.cx, cand.cy);
+			if (!ready) {
+				if (prefetched < 8u) {
+					EnqueueMaterialsForMacroChunk(cand.cx, cand.cy);
+					++prefetched;
+				}
+				if (cand.isUpgrade || (rvtTickFrame_ - st.firstWantedFrame) < kProvisionalWaitFrames) {
+					continue;
+				}
+			}
+			batch.emplace_back(cand.cx, cand.cy);
+		}
+
+		if (!batch.empty()) {
+			std::vector<bool> provisionals;
+			if (BakeMacroChunksBatch(ctx, batch, provisionals)) {
+				for (std::size_t i = 0; i < batch.size(); ++i) {
+					const auto [cx, cy] = batch[i];
+					MacroChunkState& st = macroAtlas_.chunks[static_cast<std::size_t>(cy) * macroAtlas_.chunksX + cx];
+					const bool wasBaked = st.baked;
+					const bool wasFull = st.baked && !st.provisional;
+					st.baked = true;
+					st.provisional = provisionals[i];
+					st.needsUpgrade = false;
+					if (!wasBaked) {
+						++macroAtlas_.bakedChunkCount;
+					}
+					if (!wasFull && !st.provisional) {
+						++macroAtlas_.fullDetailChunkCount;
+					} else if (wasFull && st.provisional && macroAtlas_.fullDetailChunkCount > 0u) {
+						--macroAtlas_.fullDetailChunkCount;
+					}
+				}
+				macroAtlas_.mipsDirty = true;
+			}
+		}
+	}
+
+	if (macroAtlas_.mipsDirty) {
+		++macroAtlas_.dirtyFramesSinceMip;
+		const bool finishedAll = (macroAtlas_.fullDetailChunkCount >= macroAtlas_.landChunkCount);
+		const bool firstBurst = (macroAtlas_.bakedChunkCount <= std::max(8u, maxChunksThisFrame * 2u));
+		if (finishedAll || firstBurst || macroAtlas_.dirtyFramesSinceMip >= 12u) {
+			ctx->GenerateMips(macroAtlas_.albedoSRV.get());
+			ctx->GenerateMips(macroAtlas_.normalRoughSRV.get());
+			macroAtlas_.mipsDirty = false;
+			macroAtlas_.dirtyFramesSinceMip = 0u;
+		}
 	}
 }
 
@@ -1844,7 +2752,8 @@ void GpuTerrainManager::Tick(
 	ID3D11Device* device,
 	ID3D11DeviceContext* ctx,
 	const Vec3& cameraPos,
-	std::uint32_t maxPagesPerFrame)
+	std::uint32_t maxPagesPerFrame,
+	const FrustumPlanes* frustum)
 {
 	if (!initialized_ || !device || !ctx) {
 		return;
@@ -1871,8 +2780,8 @@ void GpuTerrainManager::Tick(
 		return;
 	}
 
-	// Track live Terrain Variation -> Apply to LOD Terrain toggle; re-bake resident RVT tiles in-place
-	// (nearest first, zero blank flash) whenever the user flips it.
+	// Track live Terrain Variation -> Apply to LOD Terrain toggle; re-bake resident RVT tiles & Macro Atlas
+	// in-place (nearest/frustum first, zero blank flash) whenever the user flips it.
 	const bool curStochastic = streamlod::host::IsHostTerrainVariationLodEnabled();
 	if (!hasStochasticTilingState_) {
 		lastStochasticTilingEnabled_ = curStochastic;
@@ -1888,12 +2797,21 @@ void GpuTerrainManager::Tick(
 		};
 		markPoolRebake(nearRvt_);
 		markPoolRebake(farRvt_);
+		if (macroAtlas_.IsAllocated()) {
+			for (MacroChunkState& st : macroAtlas_.chunks) {
+				if (st.baked) {
+					st.provisional = true;
+					st.needsUpgrade = true;
+				}
+			}
+			macroAtlas_.fullDetailChunkCount = 0u;
+		}
 	}
 
 	// 2. Drain budgeted async LTEX DDS uploads onto GPU.
 	DrainReadyMaterialUploads(device, config_.maxTexUploadsPerFrame);
 
-	// 3. Gather candidate tiles around camera for BOTH Near RVT (1x1 cell, 512px) and Far RVT (2x2 cells, 256px).
+	// 3. Gather candidate tiles around camera for BOTH Near RVT (1x1 cell) and Far RVT (2x2 cells).
 	std::int32_t nearCamTx = 0;
 	std::int32_t nearCamTy = 0;
 	std::vector<RvtTileCandidate> nearCandidates;
@@ -1908,11 +2826,8 @@ void GpuTerrainManager::Tick(
 	farCandidates.reserve(64u);
 	GatherRvtCandidates(farRvt_, cameraPos, farCamTx, farCamTy, farCandidates);
 
-	if (nearCandidates.empty() && farCandidates.empty()) {
-		return;
-	}
-
-	// Prefetch LTEX DDS textures ahead of GPU baking for both Near (top 32) and Far (top 24) candidates.
+	// Prefetch LTEX DDS textures ahead of GPU baking: camera-adjacent tiles first, then remaining world LTEX
+	// materials in bounded batches so the Tier 2 Global Macro Atlas gets 100% real biome textures continent-wide.
 	const std::size_t nearPrefetch = std::min<std::size_t>(nearCandidates.size(), 32u);
 	for (std::size_t i = 0; i < nearPrefetch; ++i) {
 		EnqueueMaterialsForTile(nearRvt_, nearCandidates[i].tx, nearCandidates[i].ty);
@@ -1921,18 +2836,27 @@ void GpuTerrainManager::Tick(
 	for (std::size_t i = 0; i < farPrefetch; ++i) {
 		EnqueueMaterialsForTile(farRvt_, farCandidates[i].tx, farCandidates[i].ty);
 	}
+	if (macroAtlas_.IsAllocated()) {
+		EnqueueRemainingWorldMaterials(16u);
+	}
 
-	// 4. Budgeted GPU RVT page baking (default 6 pages/frame): prioritize missing Near RVT tiles closest
-	//    to camera first, then spend remaining budget on Far RVT tiles.
-	std::uint32_t remainingBudget = (maxPagesPerFrame > 0u)
+	// 4. Budgeted GPU RVT page baking: prioritize Near RVT, then Far RVT.
+	const std::uint32_t totalBudget = (maxPagesPerFrame > 0u)
 		? std::clamp(maxPagesPerFrame, 1u, 16u)
 		: config_.maxPagesBakedPerFrame;
+	std::uint32_t remainingBudget = totalBudget;
 
 	if (!nearCandidates.empty() && remainingBudget > 0u) {
 		BakeRvtCandidates(ctx, nearRvt_, nearCamTx, nearCamTy, nearCandidates, remainingBudget);
 	}
 	if (!farCandidates.empty() && remainingBudget > 0u) {
 		BakeRvtCandidates(ctx, farRvt_, farCamTx, farCamTy, farCandidates, remainingBudget);
+	}
+
+	// 5. Tier 2 Global Worldspace Macro Atlas: frustum-first progressive bake (~1-2s on load, then 0.00 ms forever!).
+	if (macroAtlas_.IsAllocated()) {
+		const std::uint32_t macroBudget = config_.maxMacroChunksPerFrame + ((remainingBudget == totalBudget) ? 4u : 0u);
+		TickMacroAtlas(ctx, cameraPos, frustum, macroBudget);
 	}
 }
 
@@ -2005,7 +2929,7 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		srvWorldNormal_.get(),
 		srvVertexColor_.get()
 	};
-	ID3D11ShaderResourceView* psSRVs[9]{
+	ID3D11ShaderResourceView* psSRVs[11]{
 		srvHeightmap_.get(),
 		srvWorldNormal_.get(),
 		srvVertexColor_.get(),
@@ -2014,7 +2938,9 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		farRvt_.normalRoughSRV.get(),
 		nearRvt_.indirectionSRV.get(),
 		nearRvt_.albedoSRV.get(),
-		nearRvt_.normalRoughSRV.get()
+		nearRvt_.normalRoughSRV.get(),
+		macroAtlas_.albedoSRV.get(),
+		macroAtlas_.normalRoughSRV.get()
 	};
 	ID3D11SamplerState* linearSamp[1]{ linearClampSampler_.get() };
 
@@ -2034,7 +2960,7 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 	if (!isDepthPrepass) {
 		ctx->PSSetConstantBuffers(4, 3, hostPSCBs);
 		ctx->PSSetConstantBuffers(12, 1, perFrameCB);
-		ctx->PSSetShaderResources(0, 9, psSRVs);
+		ctx->PSSetShaderResources(0, 11, psSRVs);
 	} else {
 		ctx->PSSetShaderResources(0, 3, vsSRVs);
 	}
@@ -2045,12 +2971,14 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 	const bool waterValid = input.enableDistantWater && oceanHeightValid;
 	const bool rvtActive = input.enableRvt && farRvt_.IsReadyForSampling();
 	const bool nearRvtActive = input.enableRvt && input.enableNearRvt && config_.enableNearRvt && nearRvt_.IsReadyForSampling();
+	const bool macroAtlasActive = input.enableRvt && macroAtlas_.IsReadyForSampling();
 	const std::uint32_t baseFlags =
 		(input.enableActiveCellCutout ? TerrainShaderFlags::ActiveCellCutout : 0u) |
 		(rvtActive ? TerrainShaderFlags::EnableRvt : 0u) |
 		(waterValid ? TerrainShaderFlags::EnableDistantWater : 0u) |
 		(nearRvtActive ? TerrainShaderFlags::EnableNearRvt : 0u) |
-		(hasOcean ? TerrainShaderFlags::HasOcean : 0u);
+		(hasOcean ? TerrainShaderFlags::HasOcean : 0u) |
+		(macroAtlasActive ? TerrainShaderFlags::EnableMacroAtlas : 0u);
 
 	const float farGutter = static_cast<float>(farRvt_.gutterTexels);
 	const float farResF = static_cast<float>(std::max(1u, farRvt_.poolRes));
@@ -2083,12 +3011,16 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 	const std::uint32_t N = builtGridSize_;
 	const float halfN = static_cast<float>(N) * 0.5f;
 	const float quarterN = static_cast<float>(N) * 0.25f;
+	const float atlasMinX = atlasMeta_.WorldOriginX();
+	const float atlasMinY = atlasMeta_.WorldOriginY();
+	const float atlasMaxX = atlasMinX + atlasMeta_.WorldExtentX();
+	const float atlasMaxY = atlasMinY + atlasMeta_.WorldExtentY();
 
 	TerrainParamsCB cb{};
 	cb.gridSize = N;
 	cb.halfGridSize = halfN;
-	cb.atlasWorldMin[0] = atlasMeta_.WorldOriginX();
-	cb.atlasWorldMin[1] = atlasMeta_.WorldOriginY();
+	cb.atlasWorldMin[0] = atlasMinX;
+	cb.atlasWorldMin[1] = atlasMinY;
 	cb.atlasInvWorldSize[0] = 1.0f / std::max(1.0f, atlasMeta_.WorldExtentX());
 	cb.atlasInvWorldSize[1] = 1.0f / std::max(1.0f, atlasMeta_.WorldExtentY());
 	cb.atlasTexSize[0] = static_cast<float>(atlasMeta_.width);
@@ -2116,6 +3048,7 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 	cb.activeCellSkirtDepress = config_.activeCellSkirtDepress;
 	cb.maxRenderDistance = input.maxRenderDistance;
 	cb.microDetailStrength = config_.microDetailStrength;
+	cb.heightmapMaxMip = heightmapMaxMip_;
 	cb.nearRvtWorldOrigin[0] = nearRvt_.worldOriginX;
 	cb.nearRvtWorldOrigin[1] = nearRvt_.worldOriginY;
 	cb.nearRvtInvTileWorldSize = 1.0f / std::max(1.0f, nearRvt_.tileWorldSize);
@@ -2134,8 +3067,7 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		float originY = 0.0f;
 		float spacing = 128.0f;
 		std::uint32_t level = 0u;
-		ID3D11Buffer* indexBuf = nullptr;
-		std::uint32_t indexCount = 0u;
+		const ClipmapRingMesh* mesh = nullptr;
 	};
 	std::array<RingDraw, 8> rings{};
 	std::uint32_t ringCount = 0u;
@@ -2150,14 +3082,12 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		const float originX = static_cast<float>(kx) * snapStep;
 		const float originY = static_cast<float>(ky) * snapStep;
 
-		ID3D11Buffer* ib = fullGridIndexBuf_.get();
-		std::uint32_t idxCount = fullGridIndexCount_;
+		const ClipmapRingMesh* mesh = &fullGridMesh_;
 		if (level > 0u) {
 			const std::uint32_t dx = static_cast<std::uint32_t>(std::clamp<std::int64_t>(prevKx - 2 * kx, 0, 1));
 			const std::uint32_t dy = static_cast<std::uint32_t>(std::clamp<std::int64_t>(prevKy - 2 * ky, 0, 1));
 			const std::uint32_t variant = dy * 2u + dx;
-			ib = hollowIndexBuf_[variant].get();
-			idxCount = hollowIndexCount_[variant];
+			mesh = &hollowRingMeshes_[variant];
 		}
 
 		prevKx = kx;
@@ -2176,15 +3106,121 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 			}
 		}
 
-		if (ib && idxCount > 0u) {
-			rings[ringCount++] = { originX, originY, spacing, level, ib, idxCount };
+		if (mesh && mesh->indexBuf && mesh->totalIndexCount > 0u) {
+			rings[ringCount++] = { originX, originY, spacing, level, mesh };
 		}
 	}
+
+	std::uint32_t totalDrawCalls = 0u;
+	std::uint32_t totalRingsDrawn = 0u;
+	std::uint32_t totalSectorsDrawn = 0u;
+	std::uint32_t totalSectorsCulled = 0u;
 
 	auto drawRingPass = [&](bool waterPass) {
 		cb.terrainFlags = baseFlags | (waterPass ? TerrainShaderFlags::WaterPass : 0u);
 		for (std::uint32_t i = 0u; i < ringCount; ++i) {
 			const RingDraw& r = rings[i];
+			const float padXY = 2.0f * r.spacing;
+
+			// Sector-level frustum + active-cell + world-bounds + distance culling with contiguous run coalescing.
+			std::uint32_t visibleRunsStart[64]{};
+			std::uint32_t visibleRunsCount[64]{};
+			std::uint32_t numRuns = 0u;
+			std::uint32_t runStart = 0u;
+			std::uint32_t runCount = 0u;
+
+			const auto flushRun = [&]() {
+				if (runCount > 0u && numRuns < 64u) {
+					visibleRunsStart[numRuns] = runStart;
+					visibleRunsCount[numRuns] = runCount;
+					++numRuns;
+				}
+				runStart = 0u;
+				runCount = 0u;
+			};
+
+			for (const ClipmapSector& sec : r.mesh->sectors) {
+				const float minX = r.originX + (static_cast<float>(sec.minQuadX) - halfN) * r.spacing;
+				const float maxX = r.originX + (static_cast<float>(sec.maxQuadX) - halfN) * r.spacing;
+				const float minY = r.originY + (static_cast<float>(sec.minQuadY) - halfN) * r.spacing;
+				const float maxY = r.originY + (static_cast<float>(sec.maxQuadY) - halfN) * r.spacing;
+
+				bool visible = true;
+
+				// 1. Worldspace atlas bounds check
+				if ((maxX + padXY) < atlasMinX || (minX - padXY) > atlasMaxX ||
+					(maxY + padXY) < atlasMinY || (minY - padXY) > atlasMaxY) {
+					visible = false;
+				}
+
+				// 2. Max render distance check
+				if (visible && input.maxRenderDistance > 1.0f) {
+					const float cx = std::clamp(input.cameraPos.x, minX, maxX);
+					const float cy = std::clamp(input.cameraPos.y, minY, maxY);
+					const float dx = cx - input.cameraPos.x;
+					const float dy = cy - input.cameraPos.y;
+					const float limit = input.maxRenderDistance + padXY;
+					if ((dx * dx + dy * dy) > (limit * limit)) {
+						visible = false;
+					}
+				}
+
+				// 3. Strictly inside attached active 5x5 cells check
+				if (visible && input.enableActiveCellCutout) {
+					const float cutPad = config_.activeCellMargin + padXY;
+					if (IsBoxStrictlyInsideAttachedCells(
+							input.activeCells,
+							minX - cutPad,
+							minY - cutPad,
+							maxX + cutPad,
+							maxY + cutPad)) {
+						visible = false;
+					}
+				}
+
+				// 4. Camera 6-plane frustum check with tight tile height bounds
+				if (visible && input.hasFrustum) {
+					float minZ = atlasMeta_.defaultWaterHeight - 64.0f;
+					float maxZ = atlasMeta_.defaultWaterHeight + 64.0f;
+					if (!waterPass) {
+						QueryWorldHeightBounds(minX - padXY, minY - padXY, maxX + padXY, maxY + padXY, minZ, maxZ);
+					}
+					const Aabb box{
+						{ minX - padXY, minY - padXY, minZ },
+						{ maxX + padXY, maxY + padXY, maxZ }
+					};
+					if (!input.frustum.IntersectsAabb(box)) {
+						visible = false;
+					}
+				}
+
+				if (visible) {
+					if (!waterPass) ++totalSectorsDrawn;
+					if (runCount == 0u) {
+						runStart = sec.indexStart;
+						runCount = sec.indexCount;
+					} else if (sec.indexStart == (runStart + runCount)) {
+						runCount += sec.indexCount;
+					} else {
+						flushRun();
+						runStart = sec.indexStart;
+						runCount = sec.indexCount;
+					}
+				} else {
+					if (!waterPass) ++totalSectorsCulled;
+					flushRun();
+				}
+			}
+			flushRun();
+
+			if (numRuns == 0u) {
+				continue;
+			}
+
+			if (!waterPass) {
+				++totalRingsDrawn;
+			}
+
 			cb.ringOrigin[0] = r.originX;
 			cb.ringOrigin[1] = r.originY;
 			cb.ringSpacing = r.spacing;
@@ -2197,12 +3233,15 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 			cb.ringLevel = r.level;
 			terrainParamsCB_->Update(cb);
 
-			ctx->IASetIndexBuffer(r.indexBuf, DXGI_FORMAT_R16_UINT, 0u);
-			ctx->DrawIndexed(r.indexCount, 0u, 0);
+			ctx->IASetIndexBuffer(r.mesh->indexBuf.get(), DXGI_FORMAT_R32_UINT, 0u);
+			for (std::uint32_t ri = 0u; ri < numRuns; ++ri) {
+				ctx->DrawIndexed(visibleRunsCount[ri], visibleRunsStart[ri], 0);
+				++totalDrawCalls;
+			}
 		}
 	};
 
-	// Pass 1: Continuous CDLOD terrain mesh (<= 7 draw calls total!).
+	// Pass 1: Frustum-culled high-density CDLOD terrain mesh.
 	drawRingPass(false);
 
 	// Pass 2 (optional): Distant ocean/water plane at defaultWaterHeight (hardware Z-tested against Pass 1!).
@@ -2210,13 +3249,17 @@ void GpuTerrainManager::Render(ID3D11DeviceContext* ctx, const TerrainRenderInpu
 		drawRingPass(true);
 	}
 
-	// Cleanly unbind our SRV slots so downstream host passes never hit D3D11 hazards.
-	ID3D11ShaderResourceView* nullSRVs9[9]{};
-	ctx->VSSetShaderResources(0, 3, nullSRVs9);
-	ctx->PSSetShaderResources(0, 9, nullSRVs9);
+	// Cleanly unbind all SRV slots (t0..t10 including Macro Atlas) so downstream passes & next frame's
+	// macro/RVT bakes never hit D3D11 RTV/SRV hazards.
+	ID3D11ShaderResourceView* nullSRVs11[11]{};
+	ctx->VSSetShaderResources(0, 3, nullSRVs11);
+	ctx->PSSetShaderResources(0, 11, nullSRVs11);
 
 	if (isPrimaryView) {
-		lastRingsDrawn_ = ringCount;
+		lastRingsDrawn_ = totalRingsDrawn;
+		lastDrawCalls_ = totalDrawCalls;
+		lastSectorsDrawn_ = totalSectorsDrawn;
+		lastSectorsCulled_ = totalSectorsCulled;
 		lastWaterActive_ = waterValid;
 	}
 }
@@ -2266,7 +3309,15 @@ TerrainStats GpuTerrainManager::GetStats() const
 	}
 	st.nearRvtEvictions = nearRvt_.evictions;
 
+	st.macroAtlasResolution = macroAtlas_.resolution;
+	st.macroChunksTotal = macroAtlas_.landChunkCount;
+	st.macroChunksBaked = macroAtlas_.bakedChunkCount;
+	st.macroChunksFullDetail = macroAtlas_.fullDetailChunkCount;
+	st.clipmapGridSize = builtGridSize_;
 	st.lastRingsDrawn = lastRingsDrawn_;
+	st.lastDrawCalls = lastDrawCalls_;
+	st.lastSectorsDrawn = lastSectorsDrawn_;
+	st.lastSectorsCulled = lastSectorsCulled_;
 	st.waterPlaneActive = lastWaterActive_;
 	return st;
 }

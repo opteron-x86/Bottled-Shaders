@@ -103,12 +103,14 @@ public:
 		uint32_t MaxTree3DModels = 96u; // 0 = Unlimited (all unique models in active worldspace)
 		bool RenderTree3DInReflections = false;
 
-		// Milestone 2 — GPU Terrain Geometry Clipmap (CDLOD) + Runtime Virtual Texturing (RVT)
+		// Milestone 2 — GPU Terrain Geometry Clipmap (CDLOD) + RVT + Global Macro Atlas
 		bool EnableTerrainLOD = true;
 		bool SuppressVanillaTerrainLOD = true;
 		bool EnableTerrainRvt = true;
 		bool EnableNearTerrainRvt = true;
 		bool EnableDistantWater = false; // Keep false while native BSWaterShader distant water is active
+		uint32_t TerrainClipmapGridSize = 512u; // 128 (Compact), 256 (Balanced), 512 (High — 4x sharper mountains!)
+		uint32_t TerrainMacroAtlasMode = 0u;    // 0 = Auto (4096 large / 2048 small), 1 = 2048, 2 = 4096, 3 = Off
 		uint32_t TerrainRvtBakesPerFrame = 6u;
 		uint32_t TerrainRvtPageCount = 256u;
 		uint32_t TerrainNearRvtResolution = 512u; // 256 (Balanced) or 512 (High, 8u/texel)

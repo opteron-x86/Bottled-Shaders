@@ -75,7 +75,7 @@ struct alignas(16) TerrainParamsCB
 	std::uint32_t ringLevel = 0u;
 	float maxRenderDistance = 260000.0f;
 	float microDetailStrength = 0.55f;
-	float reserved0 = 0.0f;
+	float heightmapMaxMip = 0.0f;
 
 	float nearRvtWorldOrigin[2]{ 0.0f, 0.0f };
 	float nearRvtInvTileWorldSize = 1.0f / 4096.0f;
@@ -134,6 +134,7 @@ inline constexpr std::uint32_t EnableRvt = 1u << 2;
 inline constexpr std::uint32_t EnableDistantWater = 1u << 3;
 inline constexpr std::uint32_t EnableNearRvt = 1u << 4;
 inline constexpr std::uint32_t HasOcean = 1u << 5;
+inline constexpr std::uint32_t EnableMacroAtlas = 1u << 6;
 } // namespace TerrainShaderFlags
 
 enum class TerrainPassKind : std::uint8_t
@@ -145,9 +146,10 @@ enum class TerrainPassKind : std::uint8_t
 
 struct TerrainConfig
 {
-	// Geometry clipmap parameters (7 nested rings x 128x128 -> 2x sharper near-ring silhouettes in <= 6 draws)
-	std::uint32_t numLevels = 7u;
-	std::uint32_t gridSize = 128u;            // Even multiple of 4 (32..128; (128+1)^2 = 16,641 < 65,535 R16_UINT)
+	// Geometry clipmap parameters (sector-culled R32_UINT CDLOD rings spanning >= 524,288u radius)
+	// numLevels is auto-scaled to match gridSize (128->7, 256->6, 512->5) unless overridden.
+	std::uint32_t numLevels = 5u;
+	std::uint32_t gridSize = 512u;            // 128 (Compact), 256 (Balanced), or 512 (High — 4x sharper mountains!)
 	float baseGridSpacing = 128.0f;           // Matches Skyrim TESObjectLAND 128u vertex spacing
 
 	// Far-Ring Runtime Virtual Texturing (RVT) physical page pool (2x2 cells = 8192u/tile -> 32u/texel)
@@ -160,6 +162,11 @@ struct TerrainConfig
 	bool enableNearRvt = true;
 	std::uint32_t nearRvtPageResolution = 512u; // Power of 2 (256 balanced or 512 high-res)
 	std::uint32_t nearRvtPageCount = 128u;      // Physical slices covering ~11x11 cell diameter (~45,000u)
+
+	// Tier 2 — Whole-Worldspace Global Macro Atlas (100% continent coverage out to 524,288u+, zero fade-out!)
+	// 0 = Auto (4096x4096 for large worlds > 96 cells, 2048x2048 for smaller worlds), 1 = 2048, 2 = 4096, 3 = Off
+	std::uint32_t macroAtlasMode = 0u;
+	std::uint32_t maxMacroChunksPerFrame = 4u;  // 4x4-cell chunks baked per frame until 100% complete (then 0 ms!)
 
 	// Streaming & bake budgets
 	std::uint32_t maxPagesBakedPerFrame = 6u; // Render-thread GPU RVT page bake budget (Near prioritized first)
@@ -186,8 +193,10 @@ struct TerrainRenderInput
 	bool enableDistantWater = true;
 	bool enableActiveCellCutout = true;
 	bool bindTargets = false; // Set true if caller hasn't already bound kMAIN DSV / Deferred G-Buffer
+	bool hasFrustum = false;
 	float maxRenderDistance = 260000.0f;
 	Vec3 cameraPos{};
+	FrustumPlanes frustum{};
 	ActiveCellGrid activeCells{};
 	ID3D11Buffer* renderParamsCB = nullptr; // StreamLOD::RenderParamsCB (b0)
 	ID3D11Buffer* cellFadeCB = nullptr;     // StreamLOD::CellFadeCB (b2)
@@ -219,7 +228,15 @@ struct TerrainStats
 	std::uint32_t nearRvtPagesBaked = 0u;
 	std::uint32_t nearRvtPagesFullDetail = 0u;
 	std::uint32_t nearRvtEvictions = 0u;
+	std::uint32_t macroAtlasResolution = 0u;
+	std::uint32_t macroChunksTotal = 0u;
+	std::uint32_t macroChunksBaked = 0u;
+	std::uint32_t macroChunksFullDetail = 0u;
+	std::uint32_t clipmapGridSize = 0u;
 	std::uint32_t lastRingsDrawn = 0u;
+	std::uint32_t lastDrawCalls = 0u;
+	std::uint32_t lastSectorsDrawn = 0u;
+	std::uint32_t lastSectorsCulled = 0u;
 	bool waterPlaneActive = false;
 };
 
@@ -258,12 +275,13 @@ public:
 		const TerrainConfig& config = {});
 
 	// Uploads newly completed atlas/LTEX textures and bakes up to `maxPagesPerFrame` (0 = config default)
-	// nearest RVT physical pages around `cameraPos` on the render thread.
+	// nearest RVT physical pages + frustum-prioritized Global Macro Atlas chunks around `cameraPos`.
 	void Tick(
 		ID3D11Device* device,
 		ID3D11DeviceContext* ctx,
 		const Vec3& cameraPos,
-		std::uint32_t maxPagesPerFrame = 0u);
+		std::uint32_t maxPagesPerFrame = 0u,
+		const FrustumPlanes* frustum = nullptr);
 
 	// Renders M2 CDLOD clipmap terrain (and optional distant water plane) for DepthPrepass,
 	// Deferred G-Buffer, or Water Reflections.
@@ -375,6 +393,66 @@ private:
 		}
 	};
 
+	struct ClipmapSector
+	{
+		std::uint32_t indexStart = 0u;
+		std::uint32_t indexCount = 0u;
+		std::uint16_t minQuadX = 0u;
+		std::uint16_t minQuadY = 0u;
+		std::uint16_t maxQuadX = 0u; // exclusive
+		std::uint16_t maxQuadY = 0u; // exclusive
+	};
+
+	struct ClipmapRingMesh
+	{
+		winrt::com_ptr<ID3D11Buffer> indexBuf;
+		std::uint32_t totalIndexCount = 0u;
+		std::vector<ClipmapSector> sectors;
+	};
+
+	struct MacroChunkState
+	{
+		bool hasLand = false;
+		bool baked = false;
+		bool provisional = false;
+		bool needsUpgrade = false;
+		std::uint64_t firstWantedFrame = 0u;
+	};
+
+	struct MacroAtlas
+	{
+		std::uint32_t resolution = 0u;
+		std::uint32_t cellsPerChunk = 4u;
+		std::uint32_t chunksX = 0u;
+		std::uint32_t chunksY = 0u;
+		std::uint32_t landChunkCount = 0u;
+		std::uint32_t bakedChunkCount = 0u;
+		std::uint32_t fullDetailChunkCount = 0u;
+		std::uint32_t dirtyFramesSinceMip = 0u;
+		bool mipsDirty = false;
+
+		winrt::com_ptr<ID3D11Texture2D> albedoTex;
+		winrt::com_ptr<ID3D11ShaderResourceView> albedoSRV;
+		winrt::com_ptr<ID3D11RenderTargetView> albedoRTV;
+
+		winrt::com_ptr<ID3D11Texture2D> normalRoughTex;
+		winrt::com_ptr<ID3D11ShaderResourceView> normalRoughSRV;
+		winrt::com_ptr<ID3D11RenderTargetView> normalRoughRTV;
+
+		std::vector<MacroChunkState> chunks;
+
+		[[nodiscard]] bool IsAllocated() const noexcept
+		{
+			return resolution > 0u && albedoTex && albedoSRV && albedoRTV &&
+			       normalRoughTex && normalRoughSRV && normalRoughRTV;
+		}
+
+		[[nodiscard]] bool IsReadyForSampling() const noexcept
+		{
+			return IsAllocated() && chunksX > 0u && chunksY > 0u && bakedChunkCount > 0u;
+		}
+	};
+
 	void StopWorkers();
 	void TexWorkerLoop(std::stop_token st);
 	void ProcessMaterialReadJob(MaterialReadJob&& job);
@@ -397,14 +475,40 @@ private:
 		RvtPool& pool,
 		const WorldTerrainAtlas& atlas,
 		const char* indirectionDebugName);
+	bool InitMacroAtlasForAtlas(
+		ID3D11Device* device,
+		ID3D11DeviceContext* ctx,
+		const WorldTerrainAtlas& atlas);
+	void ReleaseMacroAtlas();
+	void BuildTileHeightBounds(const WorldTerrainAtlas& atlas);
+	void QueryWorldHeightBounds(
+		float minX,
+		float minY,
+		float maxX,
+		float maxY,
+		float& outMinZ,
+		float& outMaxZ) const noexcept;
 	bool UploadWorldspaceAtlas(ID3D11Device* device, ID3D11DeviceContext* ctx, WorldTerrainAtlas&& atlas, bool fromCache);
 	void ResetRvtPoolVirtualState(ID3D11DeviceContext* ctx, RvtPool& pool);
 
 	void DrainReadyMaterialUploads(ID3D11Device* device, std::uint32_t maxUploads);
 	void MarkUpgradesForPool(RvtPool& pool);
+	void MarkUpgradesForMacroAtlas();
 	void EnqueueMaterialsForTile(const RvtPool& pool, std::uint32_t tileX, std::uint32_t tileY);
+	void EnqueueMaterialsForMacroChunk(std::uint32_t chunkX, std::uint32_t chunkY);
+	void EnqueueRemainingWorldMaterials(std::uint32_t maxEnqueue);
 	[[nodiscard]] bool AreTileMaterialsReady(const RvtPool& pool, std::uint32_t tileX, std::uint32_t tileY) const noexcept;
+	[[nodiscard]] bool AreMacroChunkMaterialsReady(std::uint32_t chunkX, std::uint32_t chunkY) const noexcept;
 	[[nodiscard]] bool TileHasValidLand(const RvtPool& pool, std::uint32_t tileX, std::uint32_t tileY) const noexcept;
+	void TickMacroAtlas(
+		ID3D11DeviceContext* ctx,
+		const Vec3& cameraPos,
+		const FrustumPlanes* frustum,
+		std::uint32_t maxChunksThisFrame);
+	bool BakeMacroChunksBatch(
+		ID3D11DeviceContext* ctx,
+		std::span<const std::pair<std::uint32_t, std::uint32_t>> chunkCoords,
+		std::vector<bool>& outProvisionals);
 
 	struct RvtTileCandidate
 	{
@@ -475,6 +579,7 @@ private:
 	// Worldspace GPU terrain atlas textures
 	winrt::com_ptr<ID3D11Texture2D> texHeightmap_;
 	winrt::com_ptr<ID3D11ShaderResourceView> srvHeightmap_;
+	float heightmapMaxMip_ = 0.0f;
 	winrt::com_ptr<ID3D11Texture2D> texWorldNormal_;
 	winrt::com_ptr<ID3D11ShaderResourceView> srvWorldNormal_;
 	winrt::com_ptr<ID3D11Texture2D> texVertexColor_;
@@ -482,17 +587,27 @@ private:
 	winrt::com_ptr<ID3D11Texture2D> texSplatWeights_;
 	winrt::com_ptr<ID3D11ShaderResourceView> srvSplatWeights_;
 
-	// Clipmap geometry index buffers (1 full grid for level 0 + 4 parity-offset hollow rings for levels 1..N-1)
-	winrt::com_ptr<ID3D11Buffer> fullGridIndexBuf_;
-	std::uint32_t fullGridIndexCount_ = 0u;
-	std::array<winrt::com_ptr<ID3D11Buffer>, 4> hollowIndexBuf_{};
-	std::array<std::uint32_t, 4> hollowIndexCount_{};
+	// Per-tile (2x2 cells) min/max height bounds for tight 3D clipmap sector frustum culling
+	std::uint32_t boundsGridW_ = 0u;
+	std::uint32_t boundsGridH_ = 0u;
+	std::uint32_t boundsCellsPerTile_ = 2u;
+	std::vector<float> boundsMinZ_;
+	std::vector<float> boundsMaxZ_;
+
+	// Sector-bucketed R32_UINT clipmap geometry (1 full center + 4 parity-offset hollow rings)
+	ClipmapRingMesh fullGridMesh_{};
+	std::array<ClipmapRingMesh, 4> hollowRingMeshes_{};
 	std::uint32_t builtGridSize_ = 0u;
 
-	// 2-Tier Cascaded RVT physical page pools & virtual tile indirections
-	RvtPool farRvt_{};  // Tier 1: 2x2 cells (8192u) per 256px slice (32u/texel, ~65k radius)
-	RvtPool nearRvt_{}; // Tier 0: 1x1 cell  (4096u) per 512px slice ( 8u/texel, ~22k radius)
+	// 3-Tier Cascaded Terrain Texturing:
+	//   Tier 0 (Near RVT):    1x1 cell (4096u) per 256/512px slice (~22k radius)
+	//   Tier 1 (Far/Mid RVT): 2x2 cells (8192u) per 256px slice (~66k radius)
+	//   Tier 2 (Macro Atlas): 100% whole worldspace (2048/4096px, zero fade-out ever!)
+	RvtPool farRvt_{};
+	RvtPool nearRvt_{};
+	MacroAtlas macroAtlas_{};
 	std::uint64_t rvtTickFrame_ = 1u;
+	std::uint32_t materialPrefetchCursor_ = 0u;
 	bool lastStochasticTilingEnabled_ = true;
 	bool hasStochasticTilingState_ = false;
 
@@ -539,6 +654,9 @@ private:
 
 	// Diagnostics
 	std::uint32_t lastRingsDrawn_ = 0u;
+	std::uint32_t lastDrawCalls_ = 0u;
+	std::uint32_t lastSectorsDrawn_ = 0u;
+	std::uint32_t lastSectorsCulled_ = 0u;
 	bool lastWaterActive_ = false;
 	std::atomic<bool> warnedDdcWriteFail_{ false };
 };

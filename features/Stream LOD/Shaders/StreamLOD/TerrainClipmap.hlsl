@@ -88,10 +88,10 @@ cbuffer TerrainParams : register(b1)
 	float MacroNoiseStrength;      // Subtle procedural noise amplitude for distant tiling breakup
 	float ActiveCellSkirtDepress;  // Gentle Z depression inside active cells to prevent Z-fighting
 
-	uint RingLevel;                // 0..6 (for optional debug tint)
+	uint RingLevel;                // 0..7 (for morphed heightmap mip selection & optional debug tint)
 	float MaxRenderDistance;       // Outer clip radius
 	float MicroDetailStrength;     // World-space cliff crag & snow micro-grain normal/albedo/roughness strength
-	float TerrainReserved0;
+	float HeightmapMaxMip;         // Highest mip level available in TexHeightmap (0..4)
 
 	float2 NearRvtWorldOrigin;     // World XY origin of Near RVT virtual cell (0, 0)
 	float NearRvtInvTileWorldSize; // 1.0 / 4096.0
@@ -119,6 +119,7 @@ static const uint kTerrainFlagEnableRvt = 1u << 2;
 static const uint kTerrainFlagEnableDistantWater = 1u << 3;
 static const uint kTerrainFlagEnableNearRvt = 1u << 4;
 static const uint kTerrainFlagHasOcean = 1u << 5;
+static const uint kTerrainFlagEnableMacroAtlas = 1u << 6;
 static const uint kRvtInvalidSlice = 0xFFFFu;
 
 struct VS_OUTPUT
@@ -213,7 +214,14 @@ VS_OUTPUT main(uint vertexID : SV_VertexID)
 	bool inAtlas = false;
 	const float2 atlasUV = WorldToAtlasUV(worldXY, inAtlas);
 
-	const float hNorm = TexHeightmap.SampleLevel(LinearClampSampler, atlasUV, 0.0f);
+	// Crack-free ring-morphed land-aware heightmap mip selection:
+	//   Ring 0 (128u):  mip 0.0 -> 0.0 (exact 1:1 VHGT)
+	//   Ring L (L>=1):  mip (L-1) -> L across morph band (outer edge matches Ring L+1 inner edge bit-for-bit!)
+	const float baseHeightMip = max(0.0f, (float)RingLevel - 1.0f);
+	const float nextHeightMip = (RingLevel > 0u) ? (float)RingLevel : 0.0f;
+	const float heightMip = min(HeightmapMaxMip, lerp(baseHeightMip, nextHeightMip, morphFactor));
+
+	const float hNorm = TexHeightmap.SampleLevel(LinearClampSampler, atlasUV, heightMip);
 	const float4 vclr = TexVertexColor.SampleLevel(LinearClampSampler, atlasUV, 0.0f);
 	const float rawZ = inAtlas ? (MinHeight + hNorm * HeightRange) : DefaultLandHeight;
 	const float landValid = inAtlas ? vclr.a : 0.0f;
@@ -235,6 +243,28 @@ VS_OUTPUT main(uint vertexID : SV_VertexID)
 	const float4 prevWorldPos = float4(absWorldPos - FrameBuffer::CameraPreviousPosAdjust.xyz, 1.0f);
 
 	vsout.Position = mul(FrameBuffer::CameraViewProj, worldPos);
+
+	// Match Bethesda's native BSLLODLandscape (Lighting.hlsl) and BSWaterShader (Water.hlsl)
+	// distant clip-Z depth bias beyond 70,000u (ramping 0 -> 0.5 across 70k..80k): prevents
+	// distant mountain static meshes (especially sculpted ERM peaks) from being Z-eaten by
+	// underlying VHGT terrain peaks while preserving exact depth parity with distant water.
+	if (vsout.Position.w > 0.0f) {
+		const bool reverseZ = (RenderFlags & 1u) != 0u;
+		const float stdClipZ = reverseZ ? (vsout.Position.w - vsout.Position.z) : vsout.Position.z;
+		const float lodDepthBias = saturate(1e-4f * max(0.0f, stdClipZ - 70000.0f)) * 0.5f;
+		if (lodDepthBias > 0.0f) {
+			if (reverseZ) {
+				if (vsout.Position.z > 0.0f) {
+					vsout.Position.z = max(vsout.Position.z - lodDepthBias, vsout.Position.w * 1e-6f);
+				}
+			} else {
+				if (vsout.Position.z < vsout.Position.w) {
+					vsout.Position.z = min(vsout.Position.z + lodDepthBias, vsout.Position.w * (1.0f - 1e-6f));
+				}
+			}
+		}
+	}
+
 	vsout.WorldPosition = worldPos;
 	vsout.PreviousWorldPosition = prevWorldPos;
 	vsout.AbsWorldXY = worldXY;
@@ -271,6 +301,8 @@ Texture2DArray<float4> TexRvtNormalRough : register(t5);
 Texture2D<uint> TexNearRvtIndirection : register(t6);
 Texture2DArray<float4> TexNearRvtAlbedo : register(t7);
 Texture2DArray<float4> TexNearRvtNormalRough : register(t8);
+Texture2D<float4> TexMacroAlbedo : register(t9);
+Texture2D<float4> TexMacroNormalRough : register(t10);
 
 // Lightweight 2D value noise for subtle distant macro breakup, distant ocean ripples,
 // and analytical-gradient steep-slope/snow micro-detail.
@@ -528,9 +560,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 		roughness = 0.08f;
 		reflectance = float3(0.04f, 0.04f, 0.04f);
 	} else {
-		// Frame-1 zero-black-hole VCLR fallback: modulates VCLR with natural Skyrim earth/rock/snow
-		// tint + underwater seabed darkening + dual-octave procedural macro noise so terrain is
-		// immediately rich on Frame 1 and transitions seamlessly into distant horizons beyond RVT.
+		// Clean neutral Frame-1 pre-bake fallback (NO fake altitude snow! Real LTEX/TruePBR textures
+		// cover 100% of the continent via the 3-tier Near RVT -> Far RVT -> Global Macro Atlas cascade).
 		const float camDistXY = length(input.WorldPosition.xy);
 		normalWS = (inAtlas && landValid >= 0.1f) ? UnpackWorldNormalRG(nRG) : float3(0.0f, 0.0f, 1.0f);
 
@@ -539,12 +570,9 @@ PS_OUTPUT main(VS_OUTPUT input)
 		const float macroMod = 1.0f + ((nCoarse * 0.65f + nFine * 0.35f) * 2.0f - 1.0f) * MacroNoiseStrength;
 
 		const float submergedT = hasOcean ? saturate((DefaultWaterHeight - rawZ) / 300.0f) : 0.0f;
-		const float slopeRock = saturate((0.86f - normalWS.z) * 3.5f);
-		const float snowAlt = saturate((rawZ - 6500.0f) / 7000.0f) *
-			saturate((normalWS.z - 0.55f) * 3.0f) * (1.0f - submergedT);
-		float3 earthBase = lerp(float3(0.42f, 0.40f, 0.35f), float3(0.36f, 0.36f, 0.37f), slopeRock);
-		earthBase = lerp(earthBase, float3(0.76f, 0.78f, 0.82f), snowAlt * 0.65f);
-		earthBase = lerp(earthBase, float3(0.07f, 0.10f, 0.12f), submergedT);
+		const float slopeRock = saturate((0.84f - normalWS.z) * 3.0f);
+		float3 earthBase = lerp(float3(0.24f, 0.22f, 0.18f), float3(0.26f, 0.26f, 0.27f), slopeRock);
+		earthBase = lerp(earthBase, float3(0.05f, 0.08f, 0.10f), submergedT);
 		float3 vclrTint = vclr.rgb;
 #		if defined(LOD_BLENDING)
 		if (SharedData::lodBlendingSettings.DisableTerrainVertexColors) {
@@ -556,11 +584,11 @@ PS_OUTPUT main(VS_OUTPUT input)
 			: saturate(earthBase * macroMod);
 		float pbrWeight = 0.0f;
 
-		// 2-Tier Cascaded GPU Runtime Virtual Texture (RVT) lookup with analytic SampleGrad:
-		//   Tier 0 (Near RVT): 1x1 cell (4096u) @ 512px -> 8u/texel (4x sharper near border!)
-		//   Tier 1 (Far RVT):  2x2 cells (8192u) @ 256px -> 32u/texel (~65k radius)
-		//   Fallback:          Seamless radial cross-fade Near -> Far -> VCLR horizon, and instant
-		//                      per-tile fallback if a Near tile is still streaming/baking (zero holes!).
+		// 3-Tier Cascaded GPU Terrain Texturing with analytic SampleGrad (0.00 ms horizon fade-out):
+		//   Tier 0 (Near RVT):         1x1 cell  (4096u) @ 256/512px -> 8-16u/texel (~22k radius)
+		//   Tier 1 (Far/Mid RVT):      2x2 cells (8192u) @ 256px     -> 32u/texel   (~66k-94k radius)
+		//   Tier 2 (Global Macro):     100% worldspace   @ 2k/4k px  -> ~192u/texel (0..524,288u+, ZERO fade-out!)
+		//   Evaluated top-down to skip lower-tier texture reads wherever a higher tier has 100% coverage.
 		if (landValid >= 0.1f) {
 			bool hasNearSample = false;
 			float nearWeight = 0.0f;
@@ -602,13 +630,21 @@ PS_OUTPUT main(VS_OUTPUT input)
 							nearPbrWeight = saturate(nAlb.a);
 							nearNormalWS = UnpackWorldNormalRG(nNR.rg);
 							nearRoughness = saturate(nNR.b);
-							nearAO = saturate(nNR.a);
+							nearAO = max(saturate(nNR.a), 0.25f);
 							nearWeight = nearFade;
 							hasNearSample = true;
 						}
 					}
 				}
 			}
+
+			bool hasFarSample = false;
+			float farWeight = 0.0f;
+			float3 farAlbedo = rawAlbedo;
+			float3 farNormalWS = normalWS;
+			float farRoughness = roughness;
+			float farAO = ao;
+			float farPbrWeight = 0.0f;
 
 			if ((!hasNearSample || nearWeight < 0.999f) &&
 				(TerrainFlags & kTerrainFlagEnableRvt) != 0u &&
@@ -639,17 +675,47 @@ PS_OUTPUT main(VS_OUTPUT input)
 								ddxUV,
 								ddyUV);
 
-							const float3 rvtNormalWS = UnpackWorldNormalRG(rvtNR.rg);
-							rawAlbedo = lerp(rawAlbedo, rvtAlb.rgb, farFade);
-							pbrWeight = lerp(pbrWeight, saturate(rvtAlb.a), farFade);
-							normalWS = normalize(lerp(normalWS, rvtNormalWS, farFade));
-							roughness = lerp(roughness, saturate(rvtNR.b), farFade);
-							ao = lerp(ao, saturate(rvtNR.a), farFade);
+							farAlbedo = rvtAlb.rgb;
+							farPbrWeight = saturate(rvtAlb.a);
+							farNormalWS = UnpackWorldNormalRG(rvtNR.rg);
+							farRoughness = saturate(rvtNR.b);
+							farAO = max(saturate(rvtNR.a), 0.25f);
+							farWeight = farFade;
+							hasFarSample = true;
 						}
 					}
 				}
 			}
 
+			// Tier 2: Whole-Worldspace Global Macro Atlas (sampled only where Near+Far don't cover 100%).
+			const float baseNeed = (1.0f - nearWeight) * (1.0f - farWeight);
+			if (baseNeed > 0.001f && (TerrainFlags & kTerrainFlagEnableMacroAtlas) != 0u && inAtlas) {
+				const float2 macroUV = saturate((input.AbsWorldXY - AtlasWorldMin) * AtlasInvWorldSize);
+				const float2 macroDdx = ddxWorld * AtlasInvWorldSize;
+				const float2 macroDdy = ddyWorld * AtlasInvWorldSize;
+
+				const float4 mAlb = TexMacroAlbedo.SampleGrad(LinearSampler, macroUV, macroDdx, macroDdy);
+				const float4 mNR = TexMacroNormalRough.SampleGrad(LinearSampler, macroUV, macroDdx, macroDdy);
+				// Baked chunks always write AO >= 0.25; cleared unbaked chunks have alpha == 0.0.
+				const float macroValid = smoothstep(0.04f, 0.22f, mNR.a);
+				if (macroValid > 0.001f) {
+					const float3 mNormalWS = UnpackWorldNormalRG(mNR.rg);
+					rawAlbedo = lerp(rawAlbedo, mAlb.rgb, macroValid);
+					pbrWeight = lerp(pbrWeight, saturate(mAlb.a), macroValid);
+					normalWS = normalize(lerp(normalWS, mNormalWS, macroValid));
+					roughness = lerp(roughness, saturate(mNR.b), macroValid);
+					ao = lerp(ao, max(saturate(mNR.a), 0.25f), macroValid);
+				}
+			}
+
+			// Composite Tier 1 (Far RVT) and Tier 0 (Near RVT) cleanly over Tier 2 Macro Atlas.
+			if (hasFarSample) {
+				rawAlbedo = lerp(rawAlbedo, farAlbedo, farWeight);
+				pbrWeight = lerp(pbrWeight, farPbrWeight, farWeight);
+				normalWS = normalize(lerp(normalWS, farNormalWS, farWeight));
+				roughness = lerp(roughness, farRoughness, farWeight);
+				ao = lerp(ao, farAO, farWeight);
+			}
 			if (hasNearSample) {
 				rawAlbedo = lerp(rawAlbedo, nearAlbedo, nearWeight);
 				pbrWeight = lerp(pbrWeight, nearPbrWeight, nearWeight);
@@ -663,10 +729,10 @@ PS_OUTPUT main(VS_OUTPUT input)
 			// crisp tactile relief, smoothly Nyquist-attenuated with distance & pixel footprint.
 			const float aboveWaterMask = hasOcean ? saturate((rawZ - DefaultWaterHeight + 32.0f) / 96.0f) : 1.0f;
 			const float microStrength = MicroDetailStrength * aboveWaterMask;
-			if (microStrength > 0.001f && camDist < 60000.0f) {
+			if (microStrength > 0.001f && camDist < 120000.0f) {
 				const float pixelFootprint = max(length(ddxWorld), length(ddyWorld));
-				const float fadeMed = saturate(1.0f - (camDist - 18000.0f) / 40000.0f) *
-					saturate(1.0f - pixelFootprint / 220.0f);
+				const float fadeMed = saturate(1.0f - (camDist - 24000.0f) / 96000.0f) *
+					saturate(1.0f - pixelFootprint / 400.0f);
 				const float fadeFine = saturate(1.0f - (camDist - 10000.0f) / 18000.0f) *
 					saturate(1.0f - pixelFootprint / 48.0f);
 

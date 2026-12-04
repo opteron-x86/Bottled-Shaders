@@ -43,6 +43,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	EnableTerrainRvt,
 	EnableNearTerrainRvt,
 	EnableDistantWater,
+	TerrainClipmapGridSize,
+	TerrainMacroAtlasMode,
 	TerrainRvtBakesPerFrame,
 	TerrainRvtPageCount,
 	TerrainNearRvtResolution,
@@ -99,6 +101,10 @@ void ClampStreamLODSettings(StreamLOD::Settings& s)
 	if (s.MaxTree3DModels != 0u) {
 		s.MaxTree3DModels = std::clamp(s.MaxTree3DModels, 16u, 512u);
 	}
+	s.TerrainClipmapGridSize = (s.TerrainClipmapGridSize >= 384u)
+		? 512u
+		: ((s.TerrainClipmapGridSize >= 192u) ? 256u : 128u);
+	s.TerrainMacroAtlasMode = std::min(s.TerrainMacroAtlasMode, 3u);
 	s.TerrainRvtBakesPerFrame = std::clamp(s.TerrainRvtBakesPerFrame, 1u, 16u);
 	s.TerrainRvtPageCount = std::clamp(s.TerrainRvtPageCount, 32u, 512u);
 	s.TerrainNearRvtResolution = (s.TerrainNearRvtResolution >= 384u) ? 512u : 256u;
@@ -471,6 +477,11 @@ streamlod::adapter::Tree3DConfig StreamLOD::BuildTree3DConfig() const
 streamlod::adapter::TerrainConfig StreamLOD::BuildTerrainConfig() const
 {
 	streamlod::adapter::TerrainConfig cfg{};
+	cfg.gridSize = (settings.TerrainClipmapGridSize >= 384u)
+		? 512u
+		: ((settings.TerrainClipmapGridSize >= 192u) ? 256u : 128u);
+	cfg.macroAtlasMode = std::min(settings.TerrainMacroAtlasMode, 3u);
+	cfg.maxMacroChunksPerFrame = settings.PrewarmCurrentWorldspace ? 8u : 4u;
 	cfg.enableNearRvt = settings.EnableNearTerrainRvt;
 	cfg.nearRvtPageResolution = (settings.TerrainNearRvtResolution >= 384u) ? 512u : 256u;
 	cfg.nearRvtPageCount = std::clamp(settings.TerrainNearRvtPageCount, 32u, 256u);
@@ -622,6 +633,35 @@ void StreamLOD::DrawSettings()
 							  "Hides Skyrim's offline .btr distant terrain once the runtime heightmap atlas is ready (preserves World Map and distant water)."));
 	}
 	ImGui::Checkbox(T(TKEY("enable_terrain_rvt"), "Enable Runtime Virtual Texturing (RVT)"), &settings.EnableTerrainRvt);
+	static constexpr const char* kClipmapGridLabels[] = {
+		"Compact (128x128)",
+		"Balanced (256x256, 2x sharper)",
+		"High (512x512, 4x sharper)"
+	};
+	int clipmapIdx = (settings.TerrainClipmapGridSize >= 384u) ? 2 : ((settings.TerrainClipmapGridSize >= 192u) ? 1 : 0);
+	if (ImGui::Combo(T(TKEY("terrain_clipmap_quality"), "Terrain Mesh Quality"), &clipmapIdx, kClipmapGridLabels, 3)) {
+		settings.TerrainClipmapGridSize = (clipmapIdx == 2) ? 512u : ((clipmapIdx == 1) ? 256u : 128u);
+		terrainConfigDirty_ = true;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("terrain_clipmap_quality_tooltip"),
+							  "Frustum-culled CDLOD ring density. High (512x512) gives 16x more triangles on distant mountain peaks and eliminates mesh poking through mountain rock meshes."));
+	}
+	static constexpr const char* kMacroAtlasLabels[] = {
+		"Auto (4K large / 2K small)",
+		"Balanced (2048x2048)",
+		"High (4096x4096)",
+		"Off"
+	};
+	int macroIdx = static_cast<int>(std::min(settings.TerrainMacroAtlasMode, 3u));
+	if (ImGui::Combo(T(TKEY("terrain_macro_atlas"), "Global Horizon Macro Atlas"), &macroIdx, kMacroAtlasLabels, 4)) {
+		settings.TerrainMacroAtlasMode = static_cast<uint32_t>(std::clamp(macroIdx, 0, 3));
+		terrainConfigDirty_ = true;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("terrain_macro_atlas_tooltip"),
+							  "Tier-2 whole-worldspace baked LTEX/PBR atlas covering 100% of the continent out to the farthest horizon with zero fade-out and zero evictions."));
+	}
 	if (ImGui::Checkbox(T(TKEY("enable_near_terrain_rvt"), "Enable Near-Ring High-Res RVT (1x1 Cell)"), &settings.EnableNearTerrainRvt)) {
 		terrainConfigDirty_ = true;
 	}
@@ -788,11 +828,14 @@ void StreamLOD::DrawSettings()
 			drawTimeCell(terrainGpuMs);
 			ImGui::TableNextColumn();
 			if (tStats.atlasReady) {
-				ImGui::Text("%ux%u (%s) | Near %u/%u | Far %u/%u | %u/%u LTEX",
-					tStats.atlasWidth, tStats.atlasHeight,
-					tStats.atlasFromCache ? "DDC" : "stitched",
+				ImGui::Text("%u^2 mesh (%u/%u sec) | Near %u/%u | Far %u/%u | Macro %u/%u (%upx) | %u/%u LTEX",
+					tStats.clipmapGridSize,
+					tStats.lastSectorsDrawn,
+					tStats.lastSectorsDrawn + tStats.lastSectorsCulled,
 					tStats.nearRvtPagesBaked, tStats.nearRvtPageCapacity,
 					tStats.rvtPagesBaked, tStats.rvtPageCapacity,
+					tStats.macroChunksBaked, tStats.macroChunksTotal,
+					tStats.macroAtlasResolution,
 					tStats.residentMaterials, tStats.materialCount);
 			} else if (tStats.atlasBuilding) {
 				ImGui::TextDisabled("Building heightmap atlas...");
@@ -2425,7 +2468,8 @@ void StreamLOD::RenderWorldPass(
 	if (isPrimaryView && !hasPrepassDepthThisFrame) {
 		if ((settings.EnableTerrainLOD || autotest_.phase == AutotestPhase::WaitResident) && terrainManager_.IsInitialized()) {
 			const auto& p = cam->world.translate;
-			terrainManager_.Tick(device, ctx, { p.x, p.y, p.z }, settings.TerrainRvtBakesPerFrame);
+			const auto tickFrustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
+			terrainManager_.Tick(device, ctx, { p.x, p.y, p.z }, settings.TerrainRvtBakesPerFrame, &tickFrustum);
 		}
 		if ((settings.EnableStaticObjectLOD || autotest_.phase == AutotestPhase::WaitResident) && staticObjectManager_.IsReady()) {
 			const uint32_t staticUploadsBudget = settings.PrewarmCurrentWorldspace ? 8u : 4u;
@@ -2576,7 +2620,7 @@ void StreamLOD::RenderWorldPass(
 		}
 	} else if (hasPrepassDepthThisFrame) {
 		frustum = prepassFrustum_;
-	} else if (drawStatics || draw3DMeshes) {
+	} else if (drawTerrain || drawStatics || draw3DMeshes) {
 		frustum = streamlod::host::ComputeWorldCameraFrustum(*cam, 256.0f);
 	}
 
@@ -2816,6 +2860,8 @@ void StreamLOD::RenderWorldPass(
 				// `MaxRenderDistance` continues to control trees & static objects.
 				ti.maxRenderDistance = 0.0f;
 				ti.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
+				ti.hasFrustum = isPrimaryView && settings.EnableFrustumCulling;
+				ti.frustum = frustum;
 				ti.activeCells = isPrimaryView ? cullGrid : liveGrid;
 				ti.renderParamsCB = renderParamsCB_->CB();
 				ti.cellFadeCB = cellFadeCB_->CB();
@@ -2823,7 +2869,7 @@ void StreamLOD::RenderWorldPass(
 				terrainManager_.Render(ctx, ti);
 				if (isPrimaryView) {
 					globals::profiler->EndPass();
-					const uint32_t tDraws = terrainManager_.GetStats().lastRingsDrawn + (ti.enableDistantWater ? 1u : 0u);
+					const uint32_t tDraws = terrainManager_.GetStats().lastDrawCalls;
 					lastTerrainDraws_ += tDraws;
 					lastFrameDrawCalls_ += tDraws;
 				}
@@ -3180,7 +3226,9 @@ void StreamLOD::ApplyAutotestSettings(const json& mergedJson)
 		std::abs(settings.MinTreeSpan - prev.MinTreeSpan) > 1e-3f) {
 		tree3DConfigDirty_ = true;
 	}
-	if (settings.TerrainRvtPageCount != prev.TerrainRvtPageCount ||
+	if (settings.TerrainClipmapGridSize != prev.TerrainClipmapGridSize ||
+		settings.TerrainMacroAtlasMode != prev.TerrainMacroAtlasMode ||
+		settings.TerrainRvtPageCount != prev.TerrainRvtPageCount ||
 		settings.EnableNearTerrainRvt != prev.EnableNearTerrainRvt ||
 		settings.TerrainNearRvtResolution != prev.TerrainNearRvtResolution ||
 		settings.TerrainNearRvtPageCount != prev.TerrainNearRvtPageCount ||
@@ -3752,12 +3800,20 @@ void StreamLOD::TickAutotest()
 			{ "totalTreeInstances", treeCullPipeline_.GetInstanceCount() },
 			{ "terrainAtlasReady", tStats.atlasReady },
 			{ "terrainAtlasFromCache", tStats.atlasFromCache },
+			{ "terrainClipmapGridSize", tStats.clipmapGridSize },
 			{ "terrainRingsDrawn", tStats.lastRingsDrawn },
+			{ "terrainDrawCalls", tStats.lastDrawCalls },
+			{ "terrainSectorsDrawn", tStats.lastSectorsDrawn },
+			{ "terrainSectorsCulled", tStats.lastSectorsCulled },
 			{ "terrainNearRvtPagesBaked", tStats.nearRvtPagesBaked },
 			{ "terrainNearRvtPagesFullDetail", tStats.nearRvtPagesFullDetail },
 			{ "terrainNearRvtPageCapacity", tStats.nearRvtPageCapacity },
 			{ "terrainRvtPagesBaked", tStats.rvtPagesBaked },
 			{ "terrainRvtPagesFullDetail", tStats.rvtPagesFullDetail },
+			{ "terrainMacroAtlasResolution", tStats.macroAtlasResolution },
+			{ "terrainMacroChunksBaked", tStats.macroChunksBaked },
+			{ "terrainMacroChunksFullDetail", tStats.macroChunksFullDetail },
+			{ "terrainMacroChunksTotal", tStats.macroChunksTotal },
 			{ "terrainResidentMaterials", tStats.residentMaterials },
 			{ "terrainMaterialCount", tStats.materialCount },
 			{ "staticTotalInstances", sStats.totalInstances },
