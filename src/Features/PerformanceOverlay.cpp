@@ -840,7 +840,7 @@ void PerformanceOverlay::ConvertABTestResultsToRows(const std::vector<Aggregated
 					row.tooltip = "Frame time not attributed to any measured shader type. This includes UI, post-processing, engine work, and any GPU activity not directly measured by the overlay.";
 					break;
 				case SpecialShaderType::LOD:
-					row.tooltip = "StreamLOD GPU terrain, static object, 3D tree, and octahedral impostor passes.";
+					row.tooltip = "Dynamic LOD GPU terrain, static object, 3D tree, and octahedral impostor passes.";
 					break;
 				default:
 					break;
@@ -1680,7 +1680,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 			lodFrameTime,
 			lodPercent,
 			lodCostPerCall,
-			"StreamLOD GPU terrain, static object, 3D tree, and octahedral impostor passes. Click to toggle StreamLOD.",
+			"Dynamic LOD GPU terrain, static object, 3D tree, and octahedral impostor passes. Click to toggle Dynamic LOD.",
 			globals::features::streamLOD.settings.Enabled,
 			lodTestFrameTime,
 			lodTestCostPerCall });

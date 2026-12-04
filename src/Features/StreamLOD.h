@@ -54,8 +54,8 @@
 struct StreamLOD : Feature
 {
 public:
-	virtual inline std::string GetName() override { return "Stream LOD"; }
-	virtual std::string GetDisplayName() override { return T("feature.stream_lod.name", "Stream LOD"); }
+	virtual inline std::string GetName() override { return "Dynamic LOD"; }
+	virtual std::string GetDisplayName() override { return T("feature.stream_lod.name", "Dynamic LOD"); }
 	virtual inline std::string GetShortName() override { return "StreamLOD"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "STREAM_LOD"; }
 	virtual std::string_view GetCategory() const override { return streamlod::host::GetStreamLodFeatureCategory(); }

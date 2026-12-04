@@ -935,7 +935,7 @@ void StreamLOD::DrawSettings()
 {
 	RefreshGpuVramInfo(false);
 
-	ImGui::Checkbox(T(TKEY("enabled"), "Enable Stream LOD"), &settings.Enabled);
+	ImGui::Checkbox(T(TKEY("enabled"), "Enable Dynamic LOD"), &settings.Enabled);
 
 	// Compact active-preset status badge beside the master toggle.
 	{
@@ -1083,7 +1083,7 @@ void StreamLOD::DrawGeneralTab()
 		}
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("depth_prepass_mode_tooltip"),
-								  "Controls what Stream LOD writes during Skyrim's depth prepass before volumetric mist, godrays, clouds, and SSGI.\n"
+								  "Controls what Dynamic LOD writes during Skyrim's depth prepass before volumetric mist, godrays, clouds, and SSGI.\n"
 								  "Large Occluders (Recommended) occludes volumetric effects behind distant mountains, forts, terrain, and forests with minimal GPU cost."));
 		}
 
@@ -1105,7 +1105,7 @@ void StreamLOD::DrawGeneralTab()
 		}
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("enable_bos_tooltip"),
-								  "Applies Base Object Swapper [References], [Forms], and [Transforms] rules directly to Stream LOD placements."));
+								  "Applies Base Object Swapper [References], [Forms], and [Transforms] rules directly to Dynamic LOD placements."));
 		}
 		if (ImGui::Checkbox(T(TKEY("enable_rules"), "Enable External JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
 			staticConfigDirty_ = true;
@@ -1163,7 +1163,7 @@ void StreamLOD::DrawTreesTab()
 		ImGui::Checkbox(T(TKEY("suppress_btt"), "Suppress Native Tree LOD (.btt)"), &settings.SuppressVanillaTreeLOD);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("suppress_btt_tooltip"),
-								  "Hides Skyrim's offline .btt distant tree billboards while Stream LOD trees are active."));
+								  "Hides Skyrim's offline .btt distant tree billboards while Dynamic LOD trees are active."));
 		}
 
 		ImGui::BeginDisabled(!settings.EnableTree3DMeshes);
@@ -1278,7 +1278,7 @@ void StreamLOD::DrawTerrainTab()
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("live_terrain_shadows_tooltip"),
-							  "Supplies Stream LOD's 16-bit world heightmap directly to Terrain Shadows on every worldspace with zero offline heightmap files."));
+							  "Supplies Dynamic LOD's 16-bit world heightmap directly to Terrain Shadows on every worldspace with zero offline heightmap files."));
 	}
 
 	ImGui::Spacing();
@@ -1335,7 +1335,7 @@ void StreamLOD::DrawTerrainTab()
 		ImGui::Checkbox(T(TKEY("world_map_lod"), "Render Terrain in 3D World Map (Opt-In)"), &settings.EnableWorldMapLOD);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("world_map_lod_tooltip"),
-								  "Replaces 3D World Map terrain with Stream LOD's terrain atlas. Off by default to preserve authored world map mods; useful for new-land mods without map LOD."));
+								  "Replaces 3D World Map terrain with Dynamic LOD's terrain atlas. Off by default to preserve authored world map mods; useful for new-land mods without map LOD."));
 		}
 
 		ImGui::TreePop();
@@ -1388,7 +1388,7 @@ void StreamLOD::DrawObjectsTab()
 		ImGui::Checkbox(T(TKEY("suppress_bto"), "Suppress Native Object LOD (.bto)"), &settings.SuppressVanillaObjectLOD);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("suppress_bto_tooltip"),
-								  "Hides Skyrim's offline .bto object LOD once Stream LOD static models are resident (preserves Skylighting occlusion)."));
+								  "Hides Skyrim's offline .bto object LOD once Dynamic LOD static models are resident (preserves Skylighting occlusion)."));
 		}
 
 		int maxStaticModels = static_cast<int>(settings.MaxStaticModels);
@@ -1837,7 +1837,7 @@ void StreamLOD::DrawCacheAndStatsTab()
 		// Total
 		ImGui::TableNextRow();
 		ImGui::TableNextColumn();
-		ImGui::TextUnformatted("Total Stream LOD");
+		ImGui::TextUnformatted("Total Dynamic LOD");
 		ImGui::TableNextColumn();
 		ImGui::Text("%u", lastFrameDrawCalls_);
 		ImGui::TableNextColumn();
