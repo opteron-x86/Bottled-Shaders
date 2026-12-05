@@ -105,10 +105,11 @@ private:
 		bool initiallyDisabled = false;
 	};
 
-	ID3D11VertexShader* GetLightVS();
-	ID3D11PixelShader* GetLightPS();
+	ID3D11VertexShader* GetLightVS(bool reverseZ);
+	ID3D11PixelShader* GetLightPS(bool reverseZ);
 
 	bool initialized_ = false;
+	bool cachedReverseZ_ = false;
 	std::uint32_t lightCount_ = 0u;
 
 	std::unique_ptr<Buffer> lightsBuf_;

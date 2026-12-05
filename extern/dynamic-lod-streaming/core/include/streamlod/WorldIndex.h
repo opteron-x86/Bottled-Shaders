@@ -168,6 +168,11 @@ struct WorldspaceSection
     [[nodiscard]] const LandCellData* FindLandCell(CellCoord coord) const noexcept;
 };
 
+// Detects non-finite positions and classic Skyrim modder sky/abyss-parked refs (e.g. Z = +/-30000)
+// that sit > 4000u away from the local cell's actual terrain height range while keeping genuine
+// high-altitude peaks (like Throat of the World) completely intact.
+[[nodiscard]] bool IsParkedOutOfWorldPlacement(const WorldspaceSection& ws, const Vec3& pos) noexcept;
+
 // In-memory and binary-serializable world index (`StreamLOD/world_index.bin`).
 // Version 4 stores M1 trees, M2 terrain LAND/LTEX/TXST, M3 static objects + MODS/MNAM/DNAM,
 // M5 DOORs/lights/VFX/EDIDs, M6 WRLD parent WNAM/PNAM/ONAM + LTEX EDIDs, and M7 GRAS/LTEX::GNAM.

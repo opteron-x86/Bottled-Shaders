@@ -266,22 +266,30 @@ void GpuDistantVfxManager::Release()
 	initialized_ = false;
 }
 
-ID3D11VertexShader* GpuDistantVfxManager::GetVfxVS()
+ID3D11VertexShader* GpuDistantVfxManager::GetVfxVS(bool reverseZ)
 {
+	if (cachedReverseZ_ != reverseZ) {
+		ClearShaderCache();
+		cachedReverseZ_ = reverseZ;
+	}
 	if (!vfxVS_) {
 		std::vector<std::pair<const char*, const char*>> defines{ { "VSHADER", "" } };
-		host::AppendHostShaderDefines(defines, false, false);
+		host::AppendHostShaderDefines(defines, false, reverseZ);
 		vfxVS_ = static_cast<ID3D11VertexShader*>(
 			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\DistantVfx.hlsl", defines, "vs_5_0"));
 	}
 	return vfxVS_;
 }
 
-ID3D11PixelShader* GpuDistantVfxManager::GetVfxPS()
+ID3D11PixelShader* GpuDistantVfxManager::GetVfxPS(bool reverseZ)
 {
+	if (cachedReverseZ_ != reverseZ) {
+		ClearShaderCache();
+		cachedReverseZ_ = reverseZ;
+	}
 	if (!vfxPS_) {
 		std::vector<std::pair<const char*, const char*>> defines{ { "PSHADER", "" } };
-		host::AppendHostShaderDefines(defines, false, false);
+		host::AppendHostShaderDefines(defines, false, reverseZ);
 		vfxPS_ = static_cast<ID3D11PixelShader*>(
 			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\DistantVfx.hlsl", defines, "ps_5_0"));
 	}
@@ -337,6 +345,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 
 	for (const WorldPlacement& pl : ws->vfxPlacements) {
 		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) continue;
+		if (IsParkedOutOfWorldPlacement(*ws, pl.position)) continue;
 		const bool initDisabled = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u;
 		const bool isPersistent = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
 		if (initDisabled && pl.enableParentFormId == kInvalidFormId && !isPersistent) continue;
@@ -534,6 +543,22 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 			continue;
 		}
 
+		std::string lowerModelPath = job.modelPath;
+		for (char& ch : lowerModelPath) {
+			if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+		}
+		const bool isRapidsPath = (lowerModelPath.find("fxrapids") != std::string::npos);
+		bool isFlatWaterSurface = isRapidsPath;
+		if (!isFlatWaterSurface && modelOpt->bounds.IsValid()) {
+			const Vec3 sz = modelOpt->bounds.max - modelOpt->bounds.min;
+			if (sz.z < 64.0f && std::max(sz.x, sz.y) > 256.0f &&
+				lowerModelPath.find("waterfall") == std::string::npos &&
+				lowerModelPath.find("fire") == std::string::npos &&
+				lowerModelPath.find("smoke") == std::string::npos) {
+				isFlatWaterSurface = true;
+			}
+		}
+
 		VfxReadyJob ready{};
 		ready.generation = job.generation;
 		ready.groupIndex = job.groupIndex;
@@ -578,6 +603,7 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 			if (sm.material.greyscaleToPaletteAlpha) flags |= DistantVfxMaterialFlags::GreyscaleAlpha;
 			if (!out.greyscaleDds.empty()) flags |= DistantVfxMaterialFlags::HasGreyscaleTex;
 			if (sm.material.alphaTestEnabled) flags |= DistantVfxMaterialFlags::AlphaTest;
+			if (isFlatWaterSurface) flags |= DistantVfxMaterialFlags::WaterSurface;
 			out.materialFlags = flags;
 
 			ready.submeshes.push_back(std::move(out));
@@ -800,8 +826,8 @@ bool GpuDistantVfxManager::Render(ID3D11DeviceContext* ctx, const DistantVfxRend
 		return false;
 	}
 
-	ID3D11VertexShader* vs = GetVfxVS();
-	ID3D11PixelShader* ps = GetVfxPS();
+	ID3D11VertexShader* vs = GetVfxVS(input.reverseZ);
+	ID3D11PixelShader* ps = GetVfxPS(input.reverseZ);
 	if (!vs || !ps) {
 		lastSubmittedDraws_.store(0u, std::memory_order_relaxed);
 		return false;
@@ -821,7 +847,6 @@ bool GpuDistantVfxManager::Render(ID3D11DeviceContext* ctx, const DistantVfxRend
 		: nullptr;
 	ID3D11Buffer* drawCB = drawParamsCB_->CB();
 	ID3D11Buffer* vsCBs[3]{ input.renderParamsCB, drawCB, input.cellFadeCB };
-	ID3D11Buffer* psCBs[2]{ input.renderParamsCB, drawCB };
 	ID3D11Buffer* hostPSCBs[3]{ permutationCB, sharedDataCB, featureDataCB };
 	ID3D11SamplerState* psSamps[2]{ linearWrapSampler_.get(), linearClampSampler_.get() };
 
@@ -842,7 +867,7 @@ bool GpuDistantVfxManager::Render(ID3D11DeviceContext* ctx, const DistantVfxRend
 	ctx->VSSetShaderResources(1, 2, sharedVsSrvs);
 
 	ctx->PSSetShader(ps, nullptr, 0);
-	ctx->PSSetConstantBuffers(0, 2, psCBs);
+	ctx->PSSetConstantBuffers(0, 3, vsCBs);
 	ctx->PSSetConstantBuffers(4, 3, hostPSCBs);
 	if (perFrameCB) ctx->PSSetConstantBuffers(12, 1, &perFrameCB);
 	ctx->PSSetSamplers(0, 2, psSamps);

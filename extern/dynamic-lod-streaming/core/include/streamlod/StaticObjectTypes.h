@@ -72,6 +72,19 @@ std::uint32_t ApplyTextureSetOverrides(
     float minSpan = 128.0f,
     const ResolvedRule* rule = nullptr) noexcept;
 
+// Returns true when `modelPath` is already a pre-authored LOD mesh (e.g. `*lod.nif`, `*_lod.nif`, `*_lod_0.nif`).
+[[nodiscard]] bool IsPreAuthoredLodMeshPath(std::string_view modelPath) noexcept;
+
+// Determines whether a static model is a major visible landmark or skyline structure
+// (Dragonsreach, Blue Palace, High Hrothgar, castles, keeps, towers, temples, statues, bridges,
+// major city walls, mountains/cliffs, or any object with maxWorldBoundRadius >= 650u).
+// Landmarks are protected from Adaptive LOD culling/tier compression and aggressive QEM decimation.
+[[nodiscard]] bool IsLandmarkStaticModel(
+    std::string_view modelPath,
+    const StaticModelExtra& extra,
+    float maxWorldBoundRadius,
+    bool ruleForceInclude = false) noexcept;
+
 // Determines whether a STAT / MSTT / ACTI base model qualifies for Milestone 5B distant VFX LOD
 // (waterfalls, rapids, campfire/brazier flames, chimney/volcano smoke plumes, steam vents).
 [[nodiscard]] bool IsQualifyingVfxModel(

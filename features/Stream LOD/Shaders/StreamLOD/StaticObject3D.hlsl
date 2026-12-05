@@ -84,13 +84,15 @@ cbuffer CellFadeParams : register(b2)
 	float4 CellFade[16];
 };
 
-// Byte-for-byte match with `streamlod::adapter::StaticFrameParamsCB` (48 bytes).
+// Byte-for-byte match with `streamlod::adapter::StaticFrameParamsCB` (80 bytes).
 // Updated once per Render() call for directional snow, tier cross-fade, and smooth pixel/horizon fade.
 cbuffer StaticFrameParams : register(b3)
 {
-	float4 SnowTintAndStr;      // rgb = directional snow sRGB albedo, w = directional snow strength (0..1)
-	float4 StaticTierFade;      // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
-	float4 StaticPixelAndDist;  // x = minPixelSize, y = invPixelFadeWidth, z = projScale, w = maxRenderDist (0=unlimited)
+	float4 SnowTintAndStr;       // rgb = directional snow sRGB albedo, w = directional snow strength (0..1)
+	float4 StaticTierFade;       // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
+	float4 StaticPixelAndDist;   // x = minPixelSize, y = invPixelFadeWidth, z = projScale, w = maxRenderDist (0=unlimited)
+	float4 LandmarkTierFade;     // x = lmMidDist, y = lmMidHalfBand, z = lmFarDist, w = lmFarHalfBand
+	float4 LandmarkPixelAndDist; // x = lmMinPx, y = lmInvPxFadeWidth, z = projScale, w = lmMaxRenderDist (0=unlimited)
 };
 
 static const uint kMatFlagAlphaTest         = 1u << 0;
@@ -165,19 +167,22 @@ void ComputeStaticDistanceAndTierFade(
 {
 	const float3 instDv = instOriginWorld - StreamLODStereoMidpointPos();
 	const float dist = max(sqrt(dot(instDv, instDv)), 1.0f);
+	const bool isLandmark = (TierAvailFlags & 4u) != 0u;
+	const float4 pixDist = isLandmark ? LandmarkPixelAndDist : StaticPixelAndDist;
+	const float4 tierFade = isLandmark ? LandmarkTierFade : StaticTierFade;
 
 	// 1. Smooth screen-space pixel-size ramp (fades objects cleanly over [minPx .. 1.65*minPx] instead of popping).
 	float distFade = 1.0f;
-	if (StaticPixelAndDist.x > 0.01f && StaticPixelAndDist.y > 0.0f && StaticPixelAndDist.z > 1.0f && BoundRadius > 0.0f) {
-		const float projPx = (BoundRadius * scale / dist) * StaticPixelAndDist.z;
-		const float pxT = saturate((projPx - StaticPixelAndDist.x) * StaticPixelAndDist.y);
+	if (pixDist.x > 0.01f && pixDist.y > 0.0f && pixDist.z > 1.0f && BoundRadius > 0.0f) {
+		const float projPx = (BoundRadius * scale / dist) * pixDist.z;
+		const float pxT = saturate((projPx - pixDist.x) * pixDist.y);
 		distFade *= pxT * pxT * (3.0f - 2.0f * pxT);
 	}
 
 	// 2. Smooth horizon distance dissolve over the final 8% of MaxRenderDistance (when finite).
-	if (StaticPixelAndDist.w > 1.0f) {
-		const float horizonBand = max(StaticPixelAndDist.w * 0.08f, 1024.0f);
-		const float hT = saturate((StaticPixelAndDist.w - dist) / horizonBand);
+	if (pixDist.w > 1.0f) {
+		const float horizonBand = max(pixDist.w * 0.08f, 1024.0f);
+		const float hT = saturate((pixDist.w - dist) / horizonBand);
 		distFade *= hT * hT * (3.0f - 2.0f * hT);
 	}
 	outDistFade = distFade;
@@ -186,10 +191,10 @@ void ComputeStaticDistanceAndTierFade(
 	float tierDither = 0.0f;
 	const bool hasMid = (TierAvailFlags & 1u) != 0u;
 	const bool hasFar = (TierAvailFlags & 2u) != 0u;
-	const float midDist = StaticTierFade.x;
-	const float midHalf = StaticTierFade.y;
-	const float farDist = StaticTierFade.z;
-	const float farHalf = StaticTierFade.w;
+	const float midDist = tierFade.x;
+	const float midHalf = tierFade.y;
+	const float farDist = tierFade.z;
+	const float farHalf = tierFade.w;
 
 	if (hasMid && midDist > 1.0f && midHalf > 1.0f && dist > (midDist - midHalf) && dist < (midDist + midHalf)) {
 		const float linU = saturate((dist - (midDist - midHalf)) / (2.0f * midHalf));
@@ -496,7 +501,7 @@ float3 PerturbNormalWS(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv
 	}
 	const float invScale = rsqrt(maxSq);
 	const float3x3 tbn = float3x3(T * invScale, B * invScale, N);
-	return normalize(mul(mapN, tbn));
+	return StreamLODSafeNormalize(mul(mapN, tbn), N);
 }
 
 struct PS_OUTPUT
@@ -609,7 +614,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 
 	float3 objWorkingAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo);
 #		if defined(LOD_BLENDING)
-	objWorkingAlbedo = pow(abs(objWorkingAlbedo), SharedData::lodBlendingSettings.LODObjectGamma) *
+	objWorkingAlbedo = pow(max(abs(objWorkingAlbedo), float3(1e-5f, 1e-5f, 1e-5f)), max(SharedData::lodBlendingSettings.LODObjectGamma, 0.01f)) *
 		SharedData::lodBlendingSettings.LODObjectBrightness;
 #		endif
 	float3 workingAlbedo = objWorkingAlbedo;
@@ -660,7 +665,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 			f0);
 	}
 
-	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const float3 sunDir = StreamLODSafeNormalize(SharedData::DirLightDirection.xyz, float3(0.0f, 0.0f, 1.0f));
 	const float ndotl = isFoliage
 		? saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f)
 		: saturate(dot(normalWS, sunDir));
@@ -683,8 +688,8 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	float3 litColor = (directLight + ambientLight) * baseAlbedo;
 
 	// Lightweight GGX direct sunlight specular so metallic Dwemer domes and roofs catch sunlight naturally.
-	const float3 viewDir = normalize(-input.WorldPosition.xyz);
-	const float3 halfVec = normalize(sunDir + viewDir);
+	const float3 viewDir = StreamLODSafeNormalize(-input.WorldPosition.xyz, float3(0.0f, 0.0f, 1.0f));
+	const float3 halfVec = StreamLODSafeNormalize(sunDir + viewDir, normalWS);
 	const float ndoth = saturate(dot(normalWS, halfVec));
 	const float ndotv = max(dot(normalWS, viewDir), 0.001f);
 	const float vdoth = saturate(dot(viewDir, halfVec));
@@ -693,11 +698,11 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	const float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
 	const float ggxD = a2 / (3.14159265f * max(dDenom * dDenom, 1e-5f));
 	const float kSpec = ((roughness + 1.0f) * (roughness + 1.0f)) * 0.125f;
-	const float ggxVis = 0.25f / ((ndotv * (1.0f - kSpec) + kSpec) * (ndotl * (1.0f - kSpec) + kSpec));
-	const float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - vdoth, 5.0f);
+	const float ggxVis = 0.25f / max((ndotv * (1.0f - kSpec) + kSpec) * (ndotl * (1.0f - kSpec) + kSpec), 1e-5f);
+	const float3 fresnel = f0 + (1.0f - f0) * pow(saturate(1.0f - vdoth), 5.0f);
 	const float3 directSpecular = isFoliage
 		? float3(0.0f, 0.0f, 0.0f)
-		: (dirLightColor * worldShadow * sunFogAtten * (ggxD * ggxVis * ndotl) * fresnel);
+		: StreamLODSanitizeColor(dirLightColor * worldShadow * sunFogAtten * (ggxD * ggxVis * ndotl) * fresnel);
 
 	// Real opaque GlowMap / OwnEmit window & rune emissive lighting (wave-uniform branch skips TexGlow on ~97% of pixels).
 	[branch]
@@ -754,21 +759,21 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 #			endif
 #		endif
 
-	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+	psout.Diffuse = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(litColor))), 1.0f);
 
 #		if defined(DEFERRED)
-	psout.MotionVector = MotionBlur::GetSSMotionVector(
+	psout.MotionVector = StreamLODSanitizeFloat2(MotionBlur::GetSSMotionVector(
 		input.WorldPosition,
-		input.PreviousWorldPosition);
+		input.PreviousWorldPosition));
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
-	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
-	psout.Albedo = float4(baseAlbedo, 1.0f);
-	psout.Specular = float4(StreamLODHost::EncodeScene(directSpecular), 1.0f);
-	psout.Reflectance = float4(f0, 1.0f);
+	const float3 normalVS = StreamLODSafeNormalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)), float3(0.0f, 0.0f, -1.0f));
+	psout.NormalRoughness = float4(StreamLODSanitizeFloat2(GBuffer::EncodeNormal(normalVS)), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(StreamLODSanitizeColor(baseAlbedo), 1.0f);
+	psout.Specular = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(directSpecular)), 1.0f);
+	psout.Reflectance = float4(StreamLODSanitizeColor(f0), 1.0f);
 
-	const float3 ambientContribution = ambientLight * baseAlbedo;
-	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	const float3 ambientContribution = StreamLODSanitizeColor(ambientLight * baseAlbedo);
+	const float masksZ = StreamLODSanitizeScalar(Color::RGBToYCoCg(ambientContribution).x, 0.0f);
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #		endif

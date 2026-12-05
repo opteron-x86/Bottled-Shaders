@@ -47,6 +47,7 @@ constexpr std::uint32_t GreyscaleColor = 1u << 3;
 constexpr std::uint32_t GreyscaleAlpha = 1u << 4;
 constexpr std::uint32_t HasGreyscaleTex = 1u << 5;
 constexpr std::uint32_t AlphaTest = 1u << 6;
+constexpr std::uint32_t WaterSurface = 1u << 7; // Flat horizontal river rapids/foam sheets (Z-lift + active-cell pixel cut)
 } // namespace DistantVfxMaterialFlags
 
 // Byte-for-byte match with `cbuffer DistantVfxDrawParams : register(b1)` in `DistantVfx.hlsl` (80 bytes).
@@ -206,10 +207,11 @@ private:
 		const std::string& path,
 		std::span<const std::uint8_t> ddsBytes);
 
-	ID3D11VertexShader* GetVfxVS();
-	ID3D11PixelShader* GetVfxPS();
+	ID3D11VertexShader* GetVfxVS(bool reverseZ);
+	ID3D11PixelShader* GetVfxPS(bool reverseZ);
 
 	bool initialized_ = false;
+	bool cachedReverseZ_ = false;
 	std::shared_ptr<const VirtualFileSystem> vfs_;
 	std::uint32_t totalInstances_ = 0u;
 	std::vector<VfxModelGroup> modelGroups_;

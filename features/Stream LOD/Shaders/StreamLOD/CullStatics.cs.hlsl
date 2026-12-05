@@ -69,7 +69,9 @@ cbuffer StaticCullParams : register(b0)
 	float FarLodDistSq;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
 	float UltraFarLodDistSq; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
 
-	float4 TierCrossFadeHalf; // x = midHalfBand, y = farHalfBand, z = midDist, w = farDist
+	float4 TierCrossFadeHalf;         // x = midHalfBand, y = farHalfBand, z = midDist, w = farDist
+	float4 LandmarkCullParams;        // x = landmarkMaxDistSq, y = landmarkMinPixelSize, z/w = reserved
+	float4 LandmarkTierCrossFadeHalf; // x = lmMidHalfBand, y = lmFarHalfBand, z = lmMidDist, w = lmFarDist
 };
 
 StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t0);
@@ -86,9 +88,10 @@ static const uint kStaticCullFlagReverseZ = 1u << 1;
 static const uint kStaticCullFlagCheckVisibilityBits = 1u << 2;
 static const uint kStaticCullFlagForceFarLod = 1u << 3;
 
-static const uint kStaticBucketIndexMask = 0x00FFFFFFu;
-static const uint kStaticBucketHasMid    = 1u << 24;
-static const uint kStaticBucketHasUltra  = 1u << 25;
+static const uint kStaticBucketIndexMask  = 0x00FFFFFFu;
+static const uint kStaticBucketHasMid     = 1u << 24;
+static const uint kStaticBucketHasUltra   = 1u << 25;
+static const uint kStaticBucketIsLandmark = 1u << 26;
 
 // 6-FMA unit quaternion rotation matching exact Skyrim NiMatrix3::SetEulerAnglesXYZ (zero sincos!).
 float3 StreamLODRotateQuat(float3 v, float4 q)
@@ -130,6 +133,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 	uint bucketIdx = 0u;
 	bool hasMidLod = false;
 	bool hasUltraFarLod = false;
+	bool isLandmark = false;
 	if (visible) {
 		const uint modelIndex = inst.meta.x;
 		if (modelIndex >= ModelCount) {
@@ -142,6 +146,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 				bucketIdx = bucket.bucketIndex & kStaticBucketIndexMask;
 				hasMidLod = (bucket.bucketIndex & kStaticBucketHasMid) != 0u;
 				hasUltraFarLod = (bucket.bucketIndex & kStaticBucketHasUltra) != 0u;
+				isLandmark = (bucket.bucketIndex & kStaticBucketIsLandmark) != 0u;
 				if (bucketIdx >= BucketCount) {
 					visible = false;
 				}
@@ -163,7 +168,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 	float3 dv = float3(0.0f, 0.0f, 0.0f);
 	float distSq = 0.0f;
 
-	// 2. Camera-relative distance culling.
+	// 2. Camera-relative distance culling (landmarks use un-scaled base MaxDistance).
 	if (visible) {
 		const float scale = max(inst.posAndScale.w, 0.01f);
 		sphereCenterWorld = inst.posAndScale.xyz + StreamLODRotateQuat(bucket.boundCenterAndRadius.xyz * scale, inst.rotQuat);
@@ -171,7 +176,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 
 		dv = sphereCenterWorld - StreamLODStereoMidpointPos();
 		distSq = dot(dv, dv);
-		if (distSq > MaxDistSq || distSq < MinDistSq) {
+		const float effMaxDistSq = isLandmark ? LandmarkCullParams.x : MaxDistSq;
+		if (distSq > effMaxDistSq || distSq < MinDistSq) {
 			visible = false;
 		}
 	}
@@ -191,13 +197,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 		}
 	}
 
-	// 4. Screen-space projected pixel size culling.
+	// 4. Screen-space projected pixel size culling (landmarks exempt from Adaptive LOD pixel boost).
 	float dist = 1.0f;
 	float projPx = 0.0f;
 	if (visible) {
 		dist = max(sqrt(distSq), 1.0f);
 		projPx = (boundRadius / dist) * ProjScale;
-		if (MinPixelSize > 0.0f && projPx < MinPixelSize) {
+		const float effMinPixelSize = isLandmark ? LandmarkCullParams.y : MinPixelSize;
+		if (effMinPixelSize > 0.0f && projPx < effMinPixelSize) {
 			visible = false;
 		}
 	}
@@ -277,10 +284,11 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 		} else {
 			const float3 instDv = inst.posAndScale.xyz - StreamLODStereoMidpointPos();
 			const float instDist = sqrt(dot(instDv, instDv));
-			const float midDist = TierCrossFadeHalf.z;
-			const float midHalf = TierCrossFadeHalf.x;
-			const float farDist = TierCrossFadeHalf.w;
-			const float farHalf = TierCrossFadeHalf.y;
+			const float4 effTierFade = isLandmark ? LandmarkTierCrossFadeHalf : TierCrossFadeHalf;
+			const float midDist = effTierFade.z;
+			const float midHalf = effTierFade.x;
+			const float farDist = effTierFade.w;
+			const float farHalf = effTierFade.y;
 
 			if (hasUltraFarLod && farDist > 1.0f && instDist > (farDist - farHalf)) {
 				const uint lowerTier = hasMidLod ? 1u : 0u;

@@ -77,6 +77,7 @@ struct Tree3DRenderInput
 	float currentTimer = 0.0f;
 	float fadeInSeconds = 0.35f;
 	bool anyActiveCellFading = false;
+	bool crossFadeActive = false;
 	FrustumPlanes frustum{};
 	bool enableFrustumCull = false;
 	Vec3 cameraPos{};

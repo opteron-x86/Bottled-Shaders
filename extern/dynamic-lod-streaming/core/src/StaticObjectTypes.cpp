@@ -531,6 +531,202 @@ bool IsQualifyingStaticModel(
     return true;
 }
 
+bool IsPreAuthoredLodMeshPath(std::string_view modelPath) noexcept
+{
+    if (modelPath.empty())
+    {
+        return false;
+    }
+    const std::string lowerPath = ToLowerNormalizedPath(modelPath);
+    const std::string_view file = FilenameOfLower(lowerPath);
+    if (!EndsWithIgnoreCaseAscii(file, ".nif"))
+    {
+        return false;
+    }
+    if (ContainsLower(file, "_lod_") ||
+        EndsWithIgnoreCaseAscii(file, "_lod.nif") ||
+        EndsWithIgnoreCaseAscii(file, "_lod0.nif") ||
+        EndsWithIgnoreCaseAscii(file, "_lod1.nif") ||
+        EndsWithIgnoreCaseAscii(file, "_lod2.nif") ||
+        EndsWithIgnoreCaseAscii(file, "_lod3.nif"))
+    {
+        return true;
+    }
+    if (EndsWithIgnoreCaseAscii(file, "lod.nif") &&
+        !EndsWithIgnoreCaseAscii(file, "clod.nif") &&
+        !EndsWithIgnoreCaseAscii(file, "plod.nif"))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool IsLandmarkStaticModel(
+    std::string_view modelPath,
+    const StaticModelExtra& extra,
+    float maxWorldBoundRadius,
+    bool ruleForceInclude) noexcept
+{
+    if (ruleForceInclude)
+    {
+        return true;
+    }
+
+    // Any large visible structure, peak, mountain, castle, bridge, or keep (>= 650u world radius)
+    // is always protected from Adaptive LOD culling/tier compression.
+    if (std::isfinite(maxWorldBoundRadius) && maxWorldBoundRadius >= 650.0f)
+    {
+        return true;
+    }
+
+    if (modelPath.empty())
+    {
+        return false;
+    }
+
+    const std::string lowerPath = ToLowerNormalizedPath(modelPath);
+    const std::string_view file = FilenameOfLower(lowerPath);
+
+    // Never treat small ground clutter, loose rocks, furniture, plants, or debris as landmarks
+    // (unless they already crossed the >= 650u world radius threshold above).
+    static constexpr std::string_view kNonLandmarkSubstrings[] = {
+        "\\clutter\\",
+        "\\furniture\\",
+        "\\plants\\",
+        "\\flora\\",
+        "\\rocks\\",
+        "\\rubble\\",
+        "\\debris\\",
+        "\\dirtcliffs\\",
+        "\\trees\\",
+        "boulder",
+        "pebble",
+        "stump",
+        "barrel",
+        "crate",
+        "fence",
+        "bush",
+        "shrub",
+        "fern",
+        "grass",
+        "weed"
+    };
+    for (const std::string_view pat : kNonLandmarkSubstrings)
+    {
+        if (ContainsLower(lowerPath, pat))
+        {
+            return false;
+        }
+    }
+
+    // Iconic named landmarks and their modular exterior kits (catches smaller modular walls/arches/towers
+    // on High Hrothgar, Dragonsreach, Blue Palace, College of Winterhold, etc. whose radius is 150..649u).
+    static constexpr std::string_view kIconicLandmarkSubstrings[] = {
+        "dragonsreach",
+        "wrcastle",
+        "wrcitywall",
+        "wrkeep",
+        "wrskyforge",
+        "wrgildergreen",
+        "bluepalace",
+        "castledour",
+        "solitude\\sarch",
+        "solitude\\sbluepalace",
+        "solitude\\scastledour",
+        "solitude\\slighthouse",
+        "solitude\\scitywall",
+        "solitude\\stemple",
+        "highhrothgar",
+        "\\highhrothgar\\",
+        "winterhold",
+        "\\winterhold\\",
+        "windhelm\\whpalace",
+        "windhelm\\whbridge",
+        "windhelm\\whwall",
+        "windhelm\\whgate",
+        "understone",
+        "riften\\rtwall",
+        "riften\\rtkeep",
+        "mistveil",
+        "skyhaven",
+        "sovngarde",
+        "volkihar",
+        "fortdawnguard",
+        "chantry",
+        "telmithryn",
+        "redmountain",
+        "azura",
+        "meridia",
+        "boethiah",
+        "malacath",
+        "mehrunes",
+        "talos",
+        "bleakfalls",
+        "labyrinthian",
+        "saarthal",
+        "skuldafn",
+        "valtheim",
+        "westernwatchtower",
+        "whitewatch"
+    };
+    for (const std::string_view pat : kIconicLandmarkSubstrings)
+    {
+        if (ContainsLower(lowerPath, pat))
+        {
+            return true;
+        }
+    }
+
+    // General skyline architectural structures (castles, palaces, keeps, towers, temples, statues,
+    // forts, bridges, windmills, city walls, aqueducts) inside architecture/dungeon/DLC folders
+    // or explicitly tagged HasDistantLOD.
+    const bool isArchOrExplicitLod =
+        extra.hasDistantLodFlag ||
+        !extra.lodMeshPath.empty() ||
+        ContainsLower(lowerPath, "\\architecture\\") ||
+        ContainsLower(lowerPath, "\\dungeons\\") ||
+        ContainsLower(lowerPath, "\\dlc01\\") ||
+        ContainsLower(lowerPath, "\\dlc02\\");
+
+    if (isArchOrExplicitLod)
+    {
+        static constexpr std::string_view kMajorStructureTokens[] = {
+            "castle",
+            "palace",
+            "keep",
+            "citadel",
+            "cathedral",
+            "temple",
+            "statue",
+            "shrine",
+            "lighthouse",
+            "monument",
+            "obelisk",
+            "aqueduct",
+            "viaduct",
+            "watchtower",
+            "belltower",
+            "clocktower",
+            "tower",
+            "bastion",
+            "battlement",
+            "gatehouse",
+            "citywall",
+            "windmill",
+            "bridge"
+        };
+        for (const std::string_view tok : kMajorStructureTokens)
+        {
+            if (ContainsLower(file, tok) || ContainsLower(lowerPath, tok))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 bool IsQualifyingVfxModel(
     const IndexedBaseModel& model,
     const StaticModelExtra& extra,

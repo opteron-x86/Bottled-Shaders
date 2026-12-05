@@ -116,9 +116,11 @@ struct alignas(16) GpuStaticCullParamsCB
 	float farLodDistSq = 0.0f;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
 	float ultraFarLodDistSq = 0.0f; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
 
-	float tierCrossFadeHalf[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x=midHalfBand, y=farHalfBand, z=midDist, w=farDist
+	float tierCrossFadeHalf[4]{ 0.0f, 0.0f, 0.0f, 0.0f };         // x=midHalfBand, y=farHalfBand, z=midDist, w=farDist
+	float landmarkCullParams[4]{ 0.0f, 0.0f, 0.0f, 0.0f };        // x=landmarkMaxDistSq, y=landmarkMinPixelSize, z/w=reserved
+	float landmarkTierCrossFadeHalf[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x=lmMidHalf, y=lmFarHalf, z=lmMidDist, w=lmFarDist
 };
-static_assert(sizeof(GpuStaticCullParamsCB) == 208);
+static_assert(sizeof(GpuStaticCullParamsCB) == 240);
 STATIC_ASSERT_ALIGNAS_16(GpuStaticCullParamsCB);
 
 // Constant buffer bound per (submesh, tier) draw slot in `StaticObject3D.hlsl` (`cbuffer StaticDrawParams : register(b1)`).
@@ -156,11 +158,13 @@ STATIC_ASSERT_ALIGNAS_16(StaticDrawParamsSlot);
 // Per-frame weather directional snow tint/strength + tier cross-fade + smooth pixel/horizon fade (`register(b3)`).
 struct alignas(16) StaticFrameParamsCB
 {
-	float snowTintAndStr[4]{ 0.92f, 0.94f, 0.97f, 0.92f }; // rgb = directional snow tint, w = strength
-	float staticTierFade[4]{ 0.0f, 0.0f, 0.0f, 0.0f };     // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
-	float staticPixelAndDist[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x = minPx, y = invPxFadeWidth, z = projScale, w = maxRenderDist
+	float snowTintAndStr[4]{ 0.92f, 0.94f, 0.97f, 0.92f };   // rgb = directional snow tint, w = strength
+	float staticTierFade[4]{ 0.0f, 0.0f, 0.0f, 0.0f };       // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
+	float staticPixelAndDist[4]{ 0.0f, 0.0f, 0.0f, 0.0f };   // x = minPx, y = invPxFadeWidth, z = projScale, w = maxRenderDist
+	float landmarkTierFade[4]{ 0.0f, 0.0f, 0.0f, 0.0f };     // x = lmMidDist, y = lmMidHalf, z = lmFarDist, w = lmFarHalf
+	float landmarkPixelAndDist[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x = lmMinPx, y = lmInvPxFadeWidth, z = projScale, w = lmMaxDist
 };
-static_assert(sizeof(StaticFrameParamsCB) == 48);
+static_assert(sizeof(StaticFrameParamsCB) == 80);
 STATIC_ASSERT_ALIGNAS_16(StaticFrameParamsCB);
 
 struct StaticObjectConfig
@@ -202,6 +206,10 @@ struct StaticCullDispatchInput
 	bool updateReadback = true;             // Snapshot zero-stall 2-frame async visible count (true on primary pass, false in reflections)
 	float farLodDistance = 28000.0f;        // Distance beyond which instances route to Mid LOD1 (0 = disabled)
 	float ultraFarLodDistance = 85000.0f;   // Distance beyond which instances route to Ultra-Far LOD2 (0 = disabled)
+	float landmarkMaxRenderDistance = -1.0f;    // <0 => inherit maxRenderDistance (protects major landmarks from Adaptive LOD)
+	float landmarkMinPixelSize = -1.0f;         // <0 => inherit minPixelSize
+	float landmarkFarLodDistance = -1.0f;       // <0 => inherit farLodDistance
+	float landmarkUltraFarLodDistance = -1.0f;  // <0 => inherit ultraFarLodDistance
 	bool forceFarLod = false;               // Force all visible instances to coarsest tier (Tier 2, e.g., water reflections)
 };
 
@@ -236,6 +244,10 @@ struct StaticRenderInput
 	float minPixelSize = 0.0f;
 	float farLodDistance = 28000.0f;
 	float ultraFarLodDistance = 85000.0f;
+	float landmarkMaxRenderDistance = -1.0f;
+	float landmarkMinPixelSize = -1.0f;
+	float landmarkFarLodDistance = -1.0f;
+	float landmarkUltraFarLodDistance = -1.0f;
 	bool forceFarLod = false;
 	bool depthOccluderOnly = false;    // When true in DepthPrepass, only render large solid occluders (NullPS)
 	float occluderMinRadius = 384.0f;  // Dynamic occluder threshold for DepthPrepass occluder-only mode
@@ -508,8 +520,10 @@ private:
 		StaticModelExtra extra;
 		std::vector<std::uint32_t> targetModelIndices;
 		float approxBoundRadius = 128.0f;
+		float minInstanceScale = 1.0f;
 		float maxInstanceScale = 1.0f;
 		float maxWorldReach = 128.0f;
+		float minBoundRadius = 128.0f; // Lower bound on GPU framingSphere.radius * scale (for DepthPrepass dither safety)
 		float maxBoundRadius = 128.0f; // Exact conservative upper bound on GPU framingSphere.radius * scale
 		Aabb worldBox{ { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };
 		bool worldBoxValid = false;
@@ -518,6 +532,7 @@ private:
 		std::uint32_t placementCount = 0u;
 		std::uint32_t desiredCapacity = 4u;
 		bool hasDistantLod = false;
+		bool isLandmark = false; // Major skyline structure/landmark protected from Adaptive LOD & sloppy decimation
 		bool isOccluder = false; // True when maxBoundRadius >= config_.occluderMinRadius
 		// Milestone 5A RuleCatalog overrides
 		bool ruleForceInclude = false;
@@ -636,6 +651,7 @@ private:
 		double priority = 0.0;
 		std::string modelPath;
 		StaticModelExtra extra;
+		bool isLandmark = false;
 		bool forceInclude = false;
 		float emissiveScale = 1.0f;
 		bool disableAnimation = false;

@@ -40,7 +40,7 @@ namespace StreamLODHost
 		float3 c = ColorManagement::SRGBToWorking(srgbColor);
 #	if defined(EFFECTS11)
 		if (SharedData::enbSettings.Enable) {
-			c = pow(abs(c), SharedData::enbSettings.ColorPow);
+			c = pow(max(abs(c), float3(1e-5f, 1e-5f, 1e-5f)), max(SharedData::enbSettings.ColorPow, 0.01f));
 		}
 #	endif
 		return c;
@@ -181,7 +181,7 @@ namespace StreamLODHost
 		const float3 n1 = baseNormalWS + float3(0.0f, 0.0f, 1.0f);
 		const float3 n2 = detailTS * float3(-1.0f, -1.0f, 1.0f);
 		const float3 reoriented = n1 * (dot(n1, n2) / max(n1.z, 0.05f)) - n2;
-		return (dot(reoriented, reoriented) > 1e-6f) ? normalize(reoriented) : baseNormalWS;
+		return StreamLODSafeNormalize(reoriented, baseNormalWS);
 	}
 #endif
 
@@ -228,7 +228,7 @@ namespace StreamLODHost
 				const float waterRoughness = max(saturate(1.0f - glossinessSpecular), 0.05f);
 				roughness = min(roughness, lerp(roughness, waterRoughness, saturate(glossinessSpecular * 1.15f)));
 
-				const float3 viewDir = normalize(-worldPosCamRel);
+				const float3 viewDir = StreamLODSafeNormalize(-worldPosCamRel, float3(0.0f, 0.0f, 1.0f));
 				const float ndotv = saturate(abs(dot(normalWS, viewDir)));
 				const float waterFresnel = (0.02f + 0.98f * pow(saturate(1.0f - ndotv), 5.0f)) *
 					saturate(1.0f - waterRoughness);
@@ -321,7 +321,7 @@ namespace StreamLODHost
 					roughness = lerp(roughness, saturate(snowRmaos.x), mult);
 
 					const float3 reoriented = ReorientSnowNormal(normalOut, snowNormalSample);
-					normalOut = normalize(lerp(normalOut, reoriented, mult * 0.75f));
+					normalOut = StreamLODSafeNormalize(lerp(normalOut, reoriented, mult * 0.75f), normalOut);
 				}
 			}
 		}
@@ -435,8 +435,8 @@ namespace StreamLODHost
 					roughness = lerp(roughness, saturate(snowRmaos.x), totalSnow);
 
 					const float3 reoriented = ReorientSnowNormal(normalOut, snowNormalSample);
-					const float3 blanketed = normalize(lerp(reoriented, float3(0.0f, 0.0f, 1.0f), 0.15f));
-					normalOut = normalize(lerp(normalOut, blanketed, totalSnow * 0.65f));
+					const float3 blanketed = StreamLODSafeNormalize(lerp(reoriented, float3(0.0f, 0.0f, 1.0f), 0.15f), float3(0.0f, 0.0f, 1.0f));
+					normalOut = StreamLODSafeNormalize(lerp(normalOut, blanketed, totalSnow * 0.65f), normalOut);
 					appliedSnow = blendAlpha;
 				}
 			}
@@ -454,12 +454,12 @@ namespace StreamLODHost
 #if defined(LOD_BLENDING)
 			snowWorkingAlbedo =
 				pow(max(abs(snowWorkingAlbedo), float3(1e-4f, 1e-4f, 1e-4f)),
-					SharedData::lodBlendingSettings.LODObjectSnowGamma) *
+					max(SharedData::lodBlendingSettings.LODObjectSnowGamma, 0.01f)) *
 				SharedData::lodBlendingSettings.LODObjectSnowBrightness;
 #endif
 			albedo = lerp(albedo, snowWorkingAlbedo, dirMask);
 			roughness = lerp(roughness, 0.72f + (edgeWave - 0.5f) * 0.08f, dirMask);
-			normalOut = normalize(lerp(normalOut, float3(0.0f, 0.0f, 1.0f), dirMask * 0.22f));
+			normalOut = StreamLODSafeNormalize(lerp(normalOut, float3(0.0f, 0.0f, 1.0f), dirMask * 0.22f), normalOut);
 			appliedSnow = dirMask;
 		}
 
@@ -481,7 +481,7 @@ namespace StreamLODHost
 		if (SharedData::snowCoverSettings.EnableSnowCover != 0u && !SharedData::InInterior) {
 			const float3 absWorldPos = worldPosCamRel + StreamLODCameraPosAdjust(eyeIndex).xyz;
 			// Match DistantTree.hlsl & Lighting.hlsl TREE_ANIM upward bias for foliage canopies.
-			const float3 snowNormal = normalize(normalWS + float3(0.0f, 0.0f, 0.5f));
+			const float3 snowNormal = StreamLODSafeNormalize(normalWS + float3(0.0f, 0.0f, 0.5f), float3(0.0f, 0.0f, 1.0f));
 			float snowEnvMult = 0.0f;
 			const float baseMult = SnowCover::GetFoliageSnowBase(
 				snowNormal,

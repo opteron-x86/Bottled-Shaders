@@ -186,12 +186,18 @@ Texture2D<float4> TexRmaos : register(t1);
 
 void main(VS_OUTPUT input)
 {
-	// Sample diffuse alpha unconditionally before any discard so FXC emits 0 gradient warnings.
-	const float texAlpha = TexDiffuse.Sample(AnisoWrapSampler, input.TexCoord).a;
+	// Compute screen-space UV gradients unconditionally before any discard/branch (0 FXC warnings)
+	// so opaque trunks running DEPTH_ONLY for cross-fade dither skip the unused TexDiffuse fetch.
+	const float2 duv1 = ddx(input.TexCoord);
+	const float2 duv2 = ddy(input.TexCoord);
 
 	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
-	if (alphaTest && texAlpha < AlphaTestThreshold) {
-		discard;
+	[branch]
+	if (alphaTest) {
+		const float texAlpha = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2).a;
+		if (texAlpha < AlphaTestThreshold) {
+			discard;
+		}
 	}
 
 	const float streamFadeIn = input.FadeParams.x;
@@ -307,7 +313,7 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	}
 
 	// Soft wrapped Lambert for foliage canopies matching M1a impostors seamlessly across the handoff.
-	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const float3 sunDir = StreamLODSafeNormalize(SharedData::DirLightDirection.xyz, float3(0.0f, 0.0f, 1.0f));
 	const bool isFoliage = ((MaterialFlags & kMatFlagFoliage) != 0u) || alphaTest;
 	const float ndotl = isFoliage
 		? saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f)
@@ -361,21 +367,21 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 #			endif
 #		endif
 
-	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+	psout.Diffuse = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(litColor))), 1.0f);
 
 #		if defined(DEFERRED)
-	psout.MotionVector = MotionBlur::GetSSMotionVector(
+	psout.MotionVector = StreamLODSanitizeFloat2(MotionBlur::GetSSMotionVector(
 		input.WorldPosition,
-		input.PreviousWorldPosition);
+		input.PreviousWorldPosition));
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
-	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
-	psout.Albedo = float4(baseAlbedo, 1.0f);
+	const float3 normalVS = StreamLODSafeNormalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)), float3(0.0f, 0.0f, -1.0f));
+	psout.NormalRoughness = float4(StreamLODSanitizeFloat2(GBuffer::EncodeNormal(normalVS)), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(StreamLODSanitizeColor(baseAlbedo), 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	psout.Reflectance = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-	const float3 ambientContribution = ambientLight * baseAlbedo;
-	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	const float3 ambientContribution = StreamLODSanitizeColor(ambientLight * baseAlbedo);
+	const float masksZ = StreamLODSanitizeScalar(Color::RGBToYCoCg(ambientContribution).x, 0.0f);
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #		endif

@@ -250,9 +250,9 @@ float4 main(VS_OUTPUT input) : SV_TARGET0
 	// Warm core shift at the very center so bright lanterns have natural golden-white centers
 	const float3 baseCol = StreamLODHost::AlbedoToWorking(input.ColorAndAlpha.rgb);
 	const float3 coreTint = lerp(baseCol, max(baseCol, float3(1.0f, 0.92f, 0.78f)), saturate(core * 0.65f));
-	const float3 radiance = min(coreTint * (input.ColorAndAlpha.a * profile * fogTransmittance), float3(6.0f, 6.0f, 6.0f));
+	const float3 radiance = StreamLODSanitizeColor(min(coreTint * (input.ColorAndAlpha.a * profile * fogTransmittance), float3(6.0f, 6.0f, 6.0f)));
 
-	return float4(StreamLODHost::EncodeScene(radiance), 0.0f);
+	return float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(radiance)), 0.0f);
 }
 
 #endif // PSHADER

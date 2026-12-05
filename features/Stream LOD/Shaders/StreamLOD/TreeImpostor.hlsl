@@ -238,8 +238,8 @@ float main(VS_OUTPUT input) : SV_Depth
 		}
 	}
 
-	const float3 viewDirOS = normalize(input.ViewDirAndRadius.xyz);
-	const float3 viewDirWS = normalize(input.WorldViewAndRotZ.xyz);
+	const float3 viewDirOS = StreamLODSafeNormalize(input.ViewDirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
+	const float3 viewDirWS = StreamLODSafeNormalize(input.WorldViewAndRotZ.xyz, float3(0.0f, 1.0f, 0.0f));
 	const float worldRadius = input.ViewDirAndRadius.w;
 	const float3 cardPosOS = input.CardPosOS;
 
@@ -403,8 +403,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 		}
 	}
 
-	const float3 viewDirOS = normalize(input.ViewDirAndRadius.xyz);
-	const float3 viewDirWS = normalize(input.WorldViewAndRotZ.xyz);
+	const float3 viewDirOS = StreamLODSafeNormalize(input.ViewDirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
+	const float3 viewDirWS = StreamLODSafeNormalize(input.WorldViewAndRotZ.xyz, float3(0.0f, 1.0f, 0.0f));
 	const float rotZ = input.WorldViewAndRotZ.w;
 	const float worldRadius = input.ViewDirAndRadius.w;
 
@@ -469,7 +469,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	const float4 pixelClip = mul(StreamLODCameraViewProj(StreamLODGetEyeIndex(RenderFlags)), float4(pixelWorldPos, 1.0f));
 	psout.Depth = saturate(pixelClip.z / max(pixelClip.w, 1e-4f));
 
-	const float3 normalWS = normalize(StreamLODRotateZ(normalOS, rotZ));
+	const float3 normalWS = StreamLODSafeNormalize(StreamLODRotateZ(normalOS, rotZ), float3(0.0f, 0.0f, 1.0f));
 	float3 baseAlbedo = StreamLODHost::AlbedoToWorking(rawAlbedo);
 
 	// M6 host parity: seasonal foliage tint & SnowCover canopy accumulation matching Tree3D & DistantTree.hlsl.
@@ -485,7 +485,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 	}
 
 	// Soft wrapped Lambert for foliage canopies + TerrainShadows / CloudShadows.
-	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const float3 sunDir = StreamLODSafeNormalize(SharedData::DirLightDirection.xyz, float3(0.0f, 0.0f, 1.0f));
 	const float ndotl = saturate((dot(normalWS, sunDir) + 0.25f) / 1.25f);
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		pixelWorldPos,
@@ -536,21 +536,21 @@ PS_OUTPUT main(VS_OUTPUT input)
 #			endif
 #		endif
 
-	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+	psout.Diffuse = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(litColor))), 1.0f);
 
 #		if defined(DEFERRED)
-	psout.MotionVector = MotionBlur::GetSSMotionVector(
+	psout.MotionVector = StreamLODSanitizeFloat2(MotionBlur::GetSSMotionVector(
 		float4(pixelWorldPos, 1.0f),
-		float4(pixelPrevWorldPos, 1.0f));
+		float4(pixelPrevWorldPos, 1.0f)));
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
-	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
-	psout.Albedo = float4(baseAlbedo, 1.0f);
+	const float3 normalVS = StreamLODSafeNormalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)), float3(0.0f, 0.0f, -1.0f));
+	psout.NormalRoughness = float4(StreamLODSanitizeFloat2(GBuffer::EncodeNormal(normalVS)), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(StreamLODSanitizeColor(baseAlbedo), 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	psout.Reflectance = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-	const float3 ambientContribution = ambientLight * baseAlbedo;
-	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	const float3 ambientContribution = StreamLODSanitizeColor(ambientLight * baseAlbedo);
+	const float masksZ = StreamLODSanitizeScalar(Color::RGBToYCoCg(ambientContribution).x, 0.0f);
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #		endif

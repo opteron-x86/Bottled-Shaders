@@ -507,7 +507,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		}
 	}
 
-	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
+	const float3 sunDir = StreamLODSafeNormalize(SharedData::DirLightDirection.xyz, float3(0.0f, 0.0f, 1.0f));
 	const float worldShadow = ShadowSampling::GetWorldShadow(
 		input.WorldPosition.xyz,
 		StreamLODCameraPosAdjust(StreamLODGetEyeIndex(RenderFlags)).xyz);
@@ -827,7 +827,7 @@ PS_OUTPUT main(VS_OUTPUT input)
 		}
 
 #		if defined(LOD_BLENDING)
-		baseAlbedo = pow(abs(baseAlbedo), SharedData::lodBlendingSettings.LODTerrainGamma) *
+		baseAlbedo = pow(max(abs(baseAlbedo), float3(1e-5f, 1e-5f, 1e-5f)), max(SharedData::lodBlendingSettings.LODTerrainGamma, 0.01f)) *
 			SharedData::lodBlendingSettings.LODTerrainBrightness;
 #		endif
 
@@ -857,8 +857,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 
 		// Lightweight GGX wet-film sunlight sheen when rain wetness is active (zero ALU when dry).
 		if (reflectance.r > 0.001f && ndotl > 0.001f) {
-			const float3 viewDir = normalize(-input.WorldPosition.xyz);
-			const float3 halfVec = normalize(sunDir + viewDir);
+			const float3 viewDir = StreamLODSafeNormalize(-input.WorldPosition.xyz, float3(0.0f, 0.0f, 1.0f));
+			const float3 halfVec = StreamLODSafeNormalize(sunDir + viewDir, normalWS);
 			const float ndoth = saturate(dot(normalWS, halfVec));
 			const float ndotv = max(dot(normalWS, viewDir), 0.001f);
 			const float vdoth = saturate(dot(viewDir, halfVec));
@@ -867,9 +867,9 @@ PS_OUTPUT main(VS_OUTPUT input)
 			const float dDenom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
 			const float ggxD = a2 / (3.14159265f * max(dDenom * dDenom, 1e-5f));
 			const float kSpec = ((roughness + 1.0f) * (roughness + 1.0f)) * 0.125f;
-			const float ggxVis = 0.25f / ((ndotv * (1.0f - kSpec) + kSpec) * (ndotl * (1.0f - kSpec) + kSpec));
+			const float ggxVis = 0.25f / max((ndotv * (1.0f - kSpec) + kSpec) * (ndotl * (1.0f - kSpec) + kSpec), 1e-5f);
 			const float3 fresnel = reflectance + (1.0f - reflectance) * pow(saturate(1.0f - vdoth), 5.0f);
-			directSpecular = dirLightColor * (ggxD * ggxVis * ndotl) * fresnel;
+			directSpecular = StreamLODSanitizeColor(dirLightColor * (ggxD * ggxVis * ndotl) * fresnel);
 		}
 	}
 
@@ -906,21 +906,21 @@ PS_OUTPUT main(VS_OUTPUT input)
 #			endif
 #		endif
 
-	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+	psout.Diffuse = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(litColor))), 1.0f);
 
 #		if defined(DEFERRED)
-	psout.MotionVector = MotionBlur::GetSSMotionVector(
+	psout.MotionVector = StreamLODSanitizeFloat2(MotionBlur::GetSSMotionVector(
 		input.WorldPosition,
-		input.PreviousWorldPosition);
+		input.PreviousWorldPosition));
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
-	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
-	psout.Albedo = float4(baseAlbedo, 1.0f);
-	psout.Specular = float4(StreamLODHost::EncodeScene(directSpecular), 1.0f);
-	psout.Reflectance = float4(reflectance, 1.0f);
+	const float3 normalVS = StreamLODSafeNormalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)), float3(0.0f, 0.0f, -1.0f));
+	psout.NormalRoughness = float4(StreamLODSanitizeFloat2(GBuffer::EncodeNormal(normalVS)), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(StreamLODSanitizeColor(baseAlbedo), 1.0f);
+	psout.Specular = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(directSpecular))), 1.0f);
+	psout.Reflectance = float4(StreamLODSanitizeColor(reflectance), 1.0f);
 
-	const float3 ambientContribution = ambientLight * ao * baseAlbedo;
-	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	const float3 ambientContribution = StreamLODSanitizeColor(ambientLight * ao * baseAlbedo);
+	const float masksZ = StreamLODSanitizeScalar(Color::RGBToYCoCg(ambientContribution).x, 0.0f);
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #		endif

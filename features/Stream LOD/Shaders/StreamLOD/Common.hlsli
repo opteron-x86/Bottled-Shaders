@@ -117,6 +117,36 @@ float3 StreamLODRotateZ(float3 v, float radians)
 	return float3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
 }
 
+// NaN/Inf-safe normalization and output sanitization helpers (bit-exact IEEE-754 exponent check
+// via asuint so D3DCompiler never optimizes the check away or emits warning X3577 without /Gis).
+bool StreamLODIsFinite1(float v)
+{
+	return (asuint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+float3 StreamLODSafeNormalize(float3 v, float3 fallback)
+{
+	const float lenSq = dot(v, v);
+	return (StreamLODIsFinite1(lenSq) && lenSq > 1e-8f) ? (v * rsqrt(lenSq)) : fallback;
+}
+
+float3 StreamLODSanitizeColor(float3 c)
+{
+	const uint3 bits = asuint(c) & 0x7F800000u;
+	return all(bits != 0x7F800000u) ? max(c, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+}
+
+float2 StreamLODSanitizeFloat2(float2 v)
+{
+	const uint2 bits = asuint(v) & 0x7F800000u;
+	return all(bits != 0x7F800000u) ? v : float2(0.0f, 0.0f);
+}
+
+float StreamLODSanitizeScalar(float v, float fallback)
+{
+	return StreamLODIsFinite1(v) ? v : fallback;
+}
+
 // ============================================================================
 // Hemi-Octahedral Math (1:1 mirror of `core/src/OctahedralMath.cpp`)
 // ============================================================================

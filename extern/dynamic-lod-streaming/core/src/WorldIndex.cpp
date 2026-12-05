@@ -651,6 +651,37 @@ const LandCellData* WorldspaceSection::FindLandCell(CellCoord coord) const noexc
     return nullptr;
 }
 
+bool IsParkedOutOfWorldPlacement(const WorldspaceSection& ws, const Vec3& pos) noexcept
+{
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+    {
+        return true;
+    }
+    // Fast path: 99.99% of valid Skyrim placements sit well within (-29000, +29000).
+    if (std::abs(pos.z) < 29000.0f)
+    {
+        return false;
+    }
+
+    // Check against the local cell's real LAND height range so genuine high peaks
+    // (e.g., Throat of the World) are never filtered, while classic Z = +/-30000
+    // sky/abyss-parked refs (> 4000u above or below local terrain) are cleanly excluded.
+    const CellCoord cell = WorldToCell(pos);
+    if (const LandCellData* lc = ws.FindLandCell(cell); lc && lc->hasHeights)
+    {
+        float minH = lc->heights[0];
+        float maxH = lc->heights[0];
+        for (const float h : lc->heights)
+        {
+            if (h < minH) minH = h;
+            if (h > maxH) maxH = h;
+        }
+        return (pos.z > maxH + 4000.0f) || (pos.z < minH - 4000.0f);
+    }
+
+    return (std::abs(pos.z) >= 29500.0f) && (std::abs(pos.z - ws.defaultLandHeight) > 8000.0f);
+}
+
 void WorldIndex::FinalizeSpatialBuckets()
 {
     for (WorldspaceSection& ws : worldspaces)

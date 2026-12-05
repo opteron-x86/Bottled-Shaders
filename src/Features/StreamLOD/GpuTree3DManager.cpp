@@ -1368,9 +1368,11 @@ bool GpuTree3DManager::Render(ID3D11DeviceContext* ctx, const Tree3DRenderInput&
 
 		int wantNullPs = 0;
 		if (input.isDepthPrepass) {
-			// Hardware double-speed Z-only rasterization: opaque settled trunks need no PS or diffuse SRV!
+			// Hardware double-speed Z-only rasterization is safe ONLY when the trunk cannot dither-discard
+			// in the color pass (no alpha-test, no stream fade-in, no active-cell fade, and no 3D<->Impostor cross-fade).
+			// Otherwise run DEPTH_ONLY PS so depth and deferred color produce bit-identical IGN dither masks!
 			const bool alphaTest = (sub.materialFlags & TreeMeshMaterialFlags::AlphaTest) != 0u;
-			const bool settled = !input.anyActiveCellFading &&
+			const bool settled = !input.anyActiveCellFading && !input.crossFadeActive &&
 				((input.currentTimer <= 0.0f) || ((input.currentTimer - sub.readyTime) >= fadeDur));
 			wantNullPs = (!alphaTest && settled) ? 1 : 0;
 			if (wantNullPs != lastDepthNullPs) {

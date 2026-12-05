@@ -116,22 +116,30 @@ void GpuDistantLightManager::Release()
 	initialized_ = false;
 }
 
-ID3D11VertexShader* GpuDistantLightManager::GetLightVS()
+ID3D11VertexShader* GpuDistantLightManager::GetLightVS(bool reverseZ)
 {
+	if (cachedReverseZ_ != reverseZ) {
+		ClearShaderCache();
+		cachedReverseZ_ = reverseZ;
+	}
 	if (!lightVS_) {
 		std::vector<std::pair<const char*, const char*>> defines{ { "VSHADER", "" } };
-		host::AppendHostShaderDefines(defines, false, false);
+		host::AppendHostShaderDefines(defines, false, reverseZ);
 		lightVS_ = static_cast<ID3D11VertexShader*>(
 			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\DistantLights.hlsl", defines, "vs_5_0"));
 	}
 	return lightVS_;
 }
 
-ID3D11PixelShader* GpuDistantLightManager::GetLightPS()
+ID3D11PixelShader* GpuDistantLightManager::GetLightPS(bool reverseZ)
 {
+	if (cachedReverseZ_ != reverseZ) {
+		ClearShaderCache();
+		cachedReverseZ_ = reverseZ;
+	}
 	if (!lightPS_) {
 		std::vector<std::pair<const char*, const char*>> defines{ { "PSHADER", "" } };
-		host::AppendHostShaderDefines(defines, false, false);
+		host::AppendHostShaderDefines(defines, false, reverseZ);
 		lightPS_ = static_cast<ID3D11PixelShader*>(
 			Util::CompileShader(L"Data\\Shaders\\StreamLOD\\DistantLights.hlsl", defines, "ps_5_0"));
 	}
@@ -172,6 +180,9 @@ bool GpuDistantLightManager::BeginWorldspace(
 
 	for (const WorldLightPlacement& lp : ws->lightPlacements) {
 		if ((lp.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) {
+			continue;
+		}
+		if (IsParkedOutOfWorldPlacement(*ws, lp.position)) {
 			continue;
 		}
 		const bool initDisabled = (lp.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u;
@@ -337,8 +348,8 @@ bool GpuDistantLightManager::Render(ID3D11DeviceContext* ctx, const DistantLight
 		return false;
 	}
 
-	ID3D11VertexShader* vs = GetLightVS();
-	ID3D11PixelShader* ps = GetLightPS();
+	ID3D11VertexShader* vs = GetLightVS(input.reverseZ);
+	ID3D11PixelShader* ps = GetLightPS(input.reverseZ);
 	if (!vs || !ps) {
 		return false;
 	}

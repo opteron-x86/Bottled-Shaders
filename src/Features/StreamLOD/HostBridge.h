@@ -1054,10 +1054,11 @@ inline void AppendHostShaderDefines(
 	for (std::uint32_t y = 0u; y < length; ++y) {
 		for (std::uint32_t x = 0u; x < length; ++x) {
 			if (const RE::TESObjectCELL* cell = readCell(x, y)) {
-				const bool attached = cell->cellState.any(
-					RE::TESObjectCELL::CellState::kAttached,
-					static_cast<RE::TESObjectCELL::CellState>(6));
-				if (attached) {
+				// Exact equality check (`cellState == CellState::kAttached == 7`):
+				// note that REX::EnumSet::any(kAttached) performs a bitwise `& 7 != 0`, which
+				// falsely matched states 1..6 (kLoading/kLoaded/kAttaching) and dropped Dynamic LOD
+				// before Skyrim had finished attaching live cell 3D!
+				if (cell->IsAttached()) {
 					grid.SetLocalCellAttached(x, y, true);
 				}
 			}
@@ -1065,6 +1066,98 @@ inline void AppendHostShaderDefines(
 	}
 
 	return grid;
+}
+
+// Live 3D attach & BSFadeNode::currentFade readiness snapshot for a newly-attached border cell.
+struct CellLiveFadeReadiness
+{
+	bool attached = false;
+	std::uint32_t sampled = 0u;
+	std::uint32_t with3D = 0u;
+	std::uint32_t fadingIn = 0u;
+	std::uint32_t solid3D = 0u;
+};
+
+// Samples up to 48 visible TREE/STAT/MSTT references in an attached exterior cell to determine
+// whether Skyrim's native BSFadeNode models have finished loading 3D and fading in (~currentFade >= 0.88).
+// Called only for newly-attached border cells currently in the brief handoff window (0 calls when steady).
+[[nodiscard]] inline CellLiveFadeReadiness QueryCellLiveFadeReadiness(
+	std::int32_t cx,
+	std::int32_t cy)
+{
+	CellLiveFadeReadiness out{};
+	const auto* tes = globals::game::tes ? globals::game::tes : RE::TES::GetSingleton();
+	if (!tes || !tes->gridCells) {
+		return out;
+	}
+
+	const auto* gridCells = tes->gridCells;
+	const std::int32_t lx = cx - tes->currentGridX;
+	const std::int32_t ly = cy - tes->currentGridY;
+	if (lx < 0 || ly < 0 ||
+		static_cast<std::uint32_t>(lx) >= gridCells->length ||
+		static_cast<std::uint32_t>(ly) >= gridCells->length) {
+		return out;
+	}
+
+	const RE::TESObjectCELL* cell = nullptr;
+	if (REL::Module::IsAE() && REL::Module::IsAtLeast(SKSE::RUNTIME_SSE_1_7_99)) {
+		static REL::Relocation<RE::BSReadWriteLock*> terrainCellMapLock{ REL::ID(564236) };
+		const RE::BSReadLockGuard lock(*terrainCellMapLock);
+		cell = gridCells->GetCell(static_cast<std::uint32_t>(lx), static_cast<std::uint32_t>(ly));
+	} else {
+		cell = gridCells->GetCell(static_cast<std::uint32_t>(lx), static_cast<std::uint32_t>(ly));
+	}
+	if (!cell || !cell->IsAttached()) {
+		return out;
+	}
+	out.attached = true;
+
+	constexpr std::uint32_t kMaxSamples = 48u;
+	cell->ForEachReference([&](RE::TESObjectREFR* ref) -> RE::BSContainer::ForEachResult {
+		if (!ref || ref->IsDeleted() || ref->IsDisabled()) {
+			return RE::BSContainer::ForEachResult::kContinue;
+		}
+		const RE::TESBoundObject* base = ref->GetBaseObject();
+		if (!base) {
+			return RE::BSContainer::ForEachResult::kContinue;
+		}
+		const auto ft = base->GetFormType();
+		if (ft != RE::FormType::Tree && ft != RE::FormType::Static && ft != RE::FormType::MovableStatic) {
+			return RE::BSContainer::ForEachResult::kContinue;
+		}
+		// Skip tiny props and zero-bound invisible markers so they never stall cell readiness.
+		if (ft != RE::FormType::Tree) {
+			const auto& b = base->boundData;
+			const int dx = std::abs(static_cast<int>(b.boundMax.x) - static_cast<int>(b.boundMin.x));
+			const int dy = std::abs(static_cast<int>(b.boundMax.y) - static_cast<int>(b.boundMin.y));
+			const int dz = std::abs(static_cast<int>(b.boundMax.z) - static_cast<int>(b.boundMin.z));
+			if (std::max({ dx, dy, dz }) < 192) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+		}
+
+		++out.sampled;
+		if (RE::NiAVObject* obj3d = ref->Get3D()) {
+			++out.with3D;
+			if (RE::BSFadeNode* fade = obj3d->AsFadeNode()) {
+				const float f = fade->GetRuntimeData().currentFade;
+				if (f >= 0.88f) {
+					++out.solid3D;
+				} else if (f > 0.01f) {
+					++out.fadingIn;
+				}
+			} else {
+				++out.solid3D;
+			}
+		}
+
+		return (out.sampled >= kMaxSamples)
+			? RE::BSContainer::ForEachResult::kStop
+			: RE::BSContainer::ForEachResult::kContinue;
+	});
+
+	return out;
 }
 
 // Extracts active weather fog colors and distance ramp parameters from RE::Sky.

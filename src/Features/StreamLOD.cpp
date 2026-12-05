@@ -1250,8 +1250,9 @@ void StreamLOD::DrawGeneralTab()
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_adaptive_lod_tooltip"),
-							  "Automatically adjusts object LOD switch distances, small-object culling, and 3D tree distance each frame to keep your frame rate smooth.\n"
-							  "Runs purely on the GPU with zero stutters, zero reloads, and zero cache rebuilds."));
+							  "Automatically adjusts non-landmark object LOD distances, small-object culling, and 3D tree handoff distance each frame.\n"
+							  "Major landmarks (Dragonsreach, Blue Palace, High Hrothgar, castles, towers, mountains) and terrain stay protected.\n"
+							  "Runs purely on the GPU with no stutters, reloads, or cache rebuilds."));
 	}
 
 	if (settings.EnableAdaptiveLOD) {
@@ -1290,7 +1291,7 @@ void StreamLOD::DrawGeneralTab()
 		if (adaptiveOut_.cpuBoundGuarded) {
 			ImGui::TextColored(theme.StatusPalette.SuccessColor, "Adaptive Scale: %.0f%% (CPU-bound guard active — LOD unchanged)", pct);
 		} else if (pct < 99.5f) {
-			ImGui::TextColored(col, "Adaptive Scale: %.0f%% (Mid/Far %.0f%% | 3D Trees %.0f%% | Cull +%.1f px)",
+			ImGui::TextColored(col, "Adaptive Scale: %.0f%% (Objects %.0f%% | 3D Trees %.0f%% | Clutter +%.1f px | Landmarks Protected)",
 				pct,
 				adaptiveOut_.staticMidDistScale * 100.0f,
 				adaptiveOut_.tree3DMaxDistScale * 100.0f,
@@ -2487,6 +2488,9 @@ void StreamLOD::SetupResources()
 	cellFadeCB_ = std::make_unique<ConstantBuffer>(
 		ConstantBufferDesc<CellFadeCB>(),
 		"StreamLOD::CellFadeCB");
+	terrainCellFadeCB_ = std::make_unique<ConstantBuffer>(
+		ConstantBufferDesc<CellFadeCB>(),
+		"StreamLOD::TerrainCellFadeCB");
 	tree3DDrawParamsCB_ = std::make_unique<ConstantBuffer>(
 		ConstantBufferDesc<streamlod::adapter::Tree3DDrawParamsCB>(),
 		"StreamLOD::Tree3DDrawParamsCB");
@@ -3136,7 +3140,7 @@ void StreamLOD::ActivateWorldspace(
 	activeBosStats_ = {};
 	activeStaticBosStats_ = {};
 	staticLodSuppressionReady_ = false;
-	cellAttachTimes_.clear();
+	cellAttachStates_.clear();
 	cellDetachTimes_.clear();
 	cellAttachInitialized_ = false;
 	prepassAttemptedFrame_ = UINT32_MAX;
@@ -3228,6 +3232,9 @@ void StreamLOD::ActivateWorldspace(
 		for (const streamlod::WorldPlacement& rawPl : ws->placements) {
 			streamlod::WorldPlacement pl = rawPl;
 			if ((pl.flags & static_cast<uint16_t>(streamlod::PlacementFlags::Deleted)) != 0u) {
+				continue;
+			}
+			if (streamlod::IsParkedOutOfWorldPlacement(*ws, pl.position)) {
 				continue;
 			}
 			if (!bosEval.Empty() && pl.modelIndex < bundle->index.models.size()) {
@@ -3470,14 +3477,17 @@ void StreamLOD::ActivateWorldspace(
 void StreamLOD::BuildActiveCellFadeState(
 	const streamlod::ActiveCellGrid& liveGrid,
 	float nowTimer,
-	streamlod::ActiveCellGrid& outCullGrid,
-	CellFadeCB& outFadeCB)
+	ActiveCellFadeState& outState)
 {
-	for (float& f : outFadeCB.cellFade) {
-		f = 1.0f;
-	}
-	outCullGrid = liveGrid;
-	outCullGrid.attachedMask = 0u;
+	outState = {};
+	for (float& f : outState.terrainFadeCB.cellFade) f = 1.0f;
+	for (float& f : outState.depthObjectFadeCB.cellFade) f = 1.0f;
+	for (float& f : outState.colorObjectFadeCB.cellFade) f = 1.0f;
+	outState.terrainCullGrid = liveGrid;
+	outState.terrainCullGrid.attachedMask = 0u;
+	outState.depthObjectCullGrid = outState.terrainCullGrid;
+	outState.colorObjectCullGrid = outState.terrainCullGrid;
+	outState.anyObjectInAttachHandoff = false;
 
 	if (!settings.EnableActiveCellCulling || !liveGrid.valid || liveGrid.gridLength == 0u) {
 		return;
@@ -3485,8 +3495,10 @@ void StreamLOD::BuildActiveCellFadeState(
 
 	const float fadeDuration = settings.ActiveCellFadeSeconds;
 	if (fadeDuration <= 0.005f) {
-		outCullGrid = liveGrid;
-		cellAttachTimes_.clear();
+		outState.terrainCullGrid = liveGrid;
+		outState.depthObjectCullGrid = liveGrid;
+		outState.colorObjectCullGrid = liveGrid;
+		cellAttachStates_.clear();
 		cellDetachTimes_.clear();
 		cellAttachInitialized_ = false;
 		return;
@@ -3496,7 +3508,7 @@ void StreamLOD::BuildActiveCellFadeState(
 		std::abs(liveGrid.originCellX - lastGridOriginX_) > 2 ||
 		std::abs(liveGrid.originCellY - lastGridOriginY_) > 2;
 	if (bigJump) {
-		cellAttachTimes_.clear();
+		cellAttachStates_.clear();
 		cellDetachTimes_.clear();
 	}
 
@@ -3510,14 +3522,14 @@ void StreamLOD::BuildActiveCellFadeState(
 
 	// Move cells that just detached from `liveGrid` into `cellDetachTimes_` so walking away
 	// fades Dynamic LOD smoothly back in (0 -> 1) instead of snapping in 1 frame.
-	for (auto it = cellAttachTimes_.begin(); it != cellAttachTimes_.end();) {
+	for (auto it = cellAttachStates_.begin(); it != cellAttachStates_.end();) {
 		const int32_t cx = static_cast<int32_t>(it->first >> 32);
 		const int32_t cy = static_cast<int32_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFll));
 		if (!liveGrid.IsCellAttached(cx, cy)) {
 			if (!bigJump) {
 				cellDetachTimes_.try_emplace(it->first, nowTimer);
 			}
-			it = cellAttachTimes_.erase(it);
+			it = cellAttachStates_.erase(it);
 		} else {
 			++it;
 		}
@@ -3529,17 +3541,30 @@ void StreamLOD::BuildActiveCellFadeState(
 	const uint32_t padLen = std::min<uint32_t>(
 		liveGrid.gridLength + static_cast<uint32_t>(pad * 2),
 		streamlod::ActiveCellGrid::kMaxGridLength);
-	outCullGrid.originCellX = liveGrid.originCellX - pad;
-	outCullGrid.originCellY = liveGrid.originCellY - pad;
-	outCullGrid.gridLength = padLen;
-	outCullGrid.attachedMask = 0u;
-	outCullGrid.valid = true;
+	const auto initPaddedGrid = [&](streamlod::ActiveCellGrid& g) {
+		g.originCellX = liveGrid.originCellX - pad;
+		g.originCellY = liveGrid.originCellY - pad;
+		g.gridLength = padLen;
+		g.attachedMask = 0u;
+		g.valid = true;
+	};
+	initPaddedGrid(outState.terrainCullGrid);
+	initPaddedGrid(outState.depthObjectCullGrid);
+	initPaddedGrid(outState.colorObjectCullGrid);
 
-	// Attach overlap hold: keep Dynamic LOD solid briefly while Skyrim's native BSFadeNode finishes
-	// attaching and fading in the cell's 3D meshes, then smoothstep-dissolve 1 -> 0.
-	const float attachHold = std::min(fadeDuration * 0.35f, 0.18f);
-	const float attachDissolve = std::max(fadeDuration - attachHold, 0.06f);
+	// Terrain (TESObjectLAND) appears solid the moment cellState == kAttached (7), so dissolve
+	// terrain LOD swiftly (~0.22s) to prevent ground Z-fighting.
+	// Trees & Static Objects stream 3D asynchronously and ramp BSFadeNode::currentFade 0 -> 1, so:
+	//   1. Hold Dynamic LOD solid (1.0) in DeferredColor until live 3D finishes fading in (capped at 1.6s).
+	//   2. Exclude that border cell from Dynamic LOD DepthPrepass during handoff so Skyrim's live
+	//      fading-in BSFadeNode meshes render unoccluded in Main_RenderWorld, while Dynamic LOD
+	//      fills seamlessly behind them in DeferredColor with zero disappear-then-fade-in gap!
+	//   3. Once live models reach >= 88% fade, smoothly dissolve Dynamic LOD 1 -> 0 underneath them.
+	const float terrainFadeDuration = std::min(fadeDuration, 0.22f);
 	const float detachDuration = std::max(fadeDuration * 0.70f, 0.06f);
+	constexpr float kMaxLiveFadeHoldSec = 1.60f;
+	constexpr float kMinUnfadedHoldSec = 0.45f;
+	constexpr float kEmptyCellHoldSec = 0.25f;
 
 	const uint32_t liveLen = std::min<uint32_t>(liveGrid.gridLength, streamlod::ActiveCellGrid::kMaxGridLength);
 	for (uint32_t ly = 0u; ly < liveLen; ++ly) {
@@ -3551,22 +3576,77 @@ void StreamLOD::BuildActiveCellFadeState(
 			}
 			const int64_t key = packCellKey(cx, cy);
 			cellDetachTimes_.erase(key);
-			auto [it, inserted] = cellAttachTimes_.emplace(key, bigJump ? (nowTimer - 10.0f) : nowTimer);
-			const float age = std::max(0.0f, nowTimer - it->second);
+
+			CellAttachState initState{};
+			initState.attachTime = bigJump ? (nowTimer - 10.0f) : nowTimer;
+			initState.readyTime = bigJump ? (nowTimer - 10.0f) : -1.0f;
+			auto [it, inserted] = cellAttachStates_.emplace(key, initState);
+			CellAttachState& st = it->second;
+
+			const float attachAge = std::max(0.0f, nowTimer - st.attachTime);
 			const uint32_t px = lx + static_cast<uint32_t>(pad);
 			const uint32_t py = ly + static_cast<uint32_t>(pad);
 			const uint32_t slot = py * padLen + px;
-			if (age >= fadeDuration) {
-				outCullGrid.SetLocalCellAttached(px, py, true);
+
+			// 1. Terrain cutout (fast dissolve immediately upon kAttached)
+			if (attachAge >= terrainFadeDuration) {
+				outState.terrainCullGrid.SetLocalCellAttached(px, py, true);
 				if (slot < 64u) {
-					outFadeCB.cellFade[slot] = 0.0f;
+					outState.terrainFadeCB.cellFade[slot] = 0.0f;
 				}
 			} else if (slot < 64u) {
-				if (age <= attachHold) {
-					outFadeCB.cellFade[slot] = 1.0f;
+				outState.terrainFadeCB.cellFade[slot] = 1.0f - smoothStep01(attachAge / terrainFadeDuration);
+			}
+
+			// 2. Check live BSFadeNode 3D readiness ONLY while waiting for initial fade-in
+			if (st.readyTime < 0.0f) {
+				bool liveReady = (attachAge >= kMaxLiveFadeHoldSec);
+				if (!liveReady) {
+					const auto r = streamlod::host::QueryCellLiveFadeReadiness(cx, cy);
+					if (!r.attached) {
+						liveReady = false;
+					} else if (r.sampled == 0u) {
+						liveReady = (attachAge >= kEmptyCellHoldSec);
+					} else {
+						const bool mostHave3D = (r.with3D * 4u >= r.sampled * 3u); // >= 75% loaded
+						const bool mostSolid = (r.with3D > 0u) && (r.solid3D * 100u >= r.with3D * 85u);
+						if (mostHave3D && r.fadingIn == 0u && (mostSolid || attachAge >= kMinUnfadedHoldSec)) {
+							liveReady = true;
+						}
+					}
+				}
+				if (liveReady) {
+					st.readyTime = nowTimer;
+				}
+			}
+
+			// 3. Object/Tree DepthPrepass vs DeferredColor handoff
+			if (st.readyTime < 0.0f) {
+				// Still waiting for Skyrim's live 3D models to finish loading & fading in:
+				// exclude from DepthPrepass (so live models render unoccluded) and hold 1.0 in DeferredColor!
+				outState.depthObjectCullGrid.SetLocalCellAttached(px, py, true);
+				if (slot < 64u) {
+					outState.depthObjectFadeCB.cellFade[slot] = 0.0f;
+					outState.colorObjectFadeCB.cellFade[slot] = 1.0f;
+				}
+				outState.anyObjectInAttachHandoff = true;
+			} else {
+				const float readyAge = std::max(0.0f, nowTimer - st.readyTime);
+				if (readyAge >= fadeDuration) {
+					outState.depthObjectCullGrid.SetLocalCellAttached(px, py, true);
+					outState.colorObjectCullGrid.SetLocalCellAttached(px, py, true);
+					if (slot < 64u) {
+						outState.depthObjectFadeCB.cellFade[slot] = 0.0f;
+						outState.colorObjectFadeCB.cellFade[slot] = 0.0f;
+					}
 				} else {
-					const float t = (age - attachHold) / attachDissolve;
-					outFadeCB.cellFade[slot] = 1.0f - smoothStep01(t);
+					// Smoothly dissolve Dynamic LOD underneath the already-opaque live models.
+					outState.depthObjectCullGrid.SetLocalCellAttached(px, py, true);
+					if (slot < 64u) {
+						outState.depthObjectFadeCB.cellFade[slot] = 0.0f;
+						outState.colorObjectFadeCB.cellFade[slot] = 1.0f - smoothStep01(readyAge / fadeDuration);
+					}
+					outState.anyObjectInAttachHandoff = true;
 				}
 			}
 		}
@@ -3581,14 +3661,17 @@ void StreamLOD::BuildActiveCellFadeState(
 		}
 		const int32_t cx = static_cast<int32_t>(it->first >> 32);
 		const int32_t cy = static_cast<int32_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFll));
-		const int32_t px = cx - outCullGrid.originCellX;
-		const int32_t py = cy - outCullGrid.originCellY;
+		const int32_t px = cx - outState.colorObjectCullGrid.originCellX;
+		const int32_t py = cy - outState.colorObjectCullGrid.originCellY;
 		if (px >= 0 && py >= 0 &&
 			static_cast<uint32_t>(px) < padLen &&
 			static_cast<uint32_t>(py) < padLen) {
 			const uint32_t slot = static_cast<uint32_t>(py) * padLen + static_cast<uint32_t>(px);
 			if (slot < 64u) {
-				outFadeCB.cellFade[slot] = smoothStep01(age / detachDuration);
+				const float detachFade = smoothStep01(age / detachDuration);
+				outState.terrainFadeCB.cellFade[slot] = detachFade;
+				outState.depthObjectFadeCB.cellFade[slot] = detachFade;
+				outState.colorObjectFadeCB.cellFade[slot] = detachFade;
 			}
 		}
 		++it;
@@ -4398,22 +4481,9 @@ void StreamLOD::RenderPostDeferred()
 		return;
 	}
 
-	// Save caller D3D11 OM/RS/viewport state so Skyrim's post-world passes see zero state leakage.
-	ID3D11RenderTargetView* savedRTVs[8]{};
-	ID3D11DepthStencilView* savedDSV = nullptr;
-	ctx->OMGetRenderTargets(8, savedRTVs, &savedDSV);
-	ID3D11BlendState* savedBlend = nullptr;
-	float savedBlendFactor[4]{};
-	UINT savedSampleMask = 0xFFFFFFFFu;
-	ctx->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
-	ID3D11DepthStencilState* savedDSS = nullptr;
-	UINT savedStencilRef = 0u;
-	ctx->OMGetDepthStencilState(&savedDSS, &savedStencilRef);
-	ID3D11RasterizerState* savedRS = nullptr;
-	ctx->RSGetState(&savedRS);
-	UINT savedNumVPs = 1u;
-	D3D11_VIEWPORT savedVP{};
-	ctx->RSGetViewports(&savedNumVPs, &savedVP);
+	// Full D3D11 pipeline state guard (RTV/DSV/OM/RS/VP/IA/VS/PS/CB/SRV/Sampler) so Skyrim's
+	// post-world Sky/Water/Bloom/Upscaling passes see zero leaked bindings from DistantVfx/DistantLights.
+	streamlod::host::ScopedD3D11StateGuard stateGuard(ctx);
 
 	if (streamlod::host::BindMainColorAndReadOnlyDepthTarget(ctx)) {
 		const auto [screenW, screenH] = globals::game::renderer->GetScreenSize();
@@ -4433,7 +4503,7 @@ void StreamLOD::RenderPostDeferred()
 			vi.enableActiveCellCull = settings.EnableActiveCellCulling;
 			vi.reverseZ = postDeferredReverseZ_;
 			vi.maxDistance = std::min(settings.DistantVfxMaxDistance, settings.MaxRenderDistance);
-			vi.minDistance = 2048.0f;
+			vi.minDistance = 4096.0f;
 			vi.globalAlphaScale = settings.DistantVfxAlpha;
 			(void)distantVfxManager_.Render(ctx, vi);
 			if (globals::profiler) globals::profiler->EndPass();
@@ -4467,22 +4537,6 @@ void StreamLOD::RenderPostDeferred()
 			globals::profiler->MarkPassSkipped("StreamLOD::DistantLights");
 		}
 	}
-
-	// Restore exact D3D11 state and release Get*() references.
-	ctx->OMSetRenderTargets(8, savedRTVs, savedDSV);
-	ctx->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
-	ctx->OMSetDepthStencilState(savedDSS, savedStencilRef);
-	ctx->RSSetState(savedRS);
-	if (savedNumVPs > 0u) {
-		ctx->RSSetViewports(1, &savedVP);
-	}
-	for (auto*& rtv : savedRTVs) {
-		if (rtv) rtv->Release();
-	}
-	if (savedDSV) savedDSV->Release();
-	if (savedBlend) savedBlend->Release();
-	if (savedDSS) savedDSS->Release();
-	if (savedRS) savedRS->Release();
 }
 
 void StreamLOD::RenderReflections(RE::NiCamera* reflectionCamera)
@@ -4523,7 +4577,7 @@ void StreamLOD::RenderWorldPass(
 	bool* outHas3D,
 	bool* outDrawImpostors)
 {
-	if (!cellFadeCB_ || !renderParamsCB_) {
+	if (!cellFadeCB_ || !terrainCellFadeCB_ || !renderParamsCB_) {
 		return;
 	}
 
@@ -4564,15 +4618,6 @@ void StreamLOD::RenderWorldPass(
 		isDeferredColor &&
 		(depthPrepassMode > 0u) &&
 		(prepassDepthFrame_ == currentFrame);
-	const bool reuseTreePrepassCull =
-		hasPrepassDepthThisFrame &&
-		prepassCullValid_ &&
-		(prepassCullFrame_ == currentFrame);
-	const bool reuseStaticPrepassCull =
-		hasPrepassDepthThisFrame &&
-		prepassStaticCullValid_ &&
-		(prepassCullFrame_ == currentFrame) &&
-		prepassHasStatics_;
 
 	if (isDeferredColor) {
 		lastDepthPrepassActive_ = hasPrepassDepthThisFrame;
@@ -4690,11 +4735,10 @@ void StreamLOD::RenderWorldPass(
 
 	const auto [screenW, screenH] = globals::game::renderer->GetScreenSize();
 	streamlod::ActiveCellGrid liveGrid{};
-	streamlod::ActiveCellGrid cullGrid{};
-	CellFadeCB fadeCB{};
-	for (float& f : fadeCB.cellFade) {
-		f = 1.0f;
-	}
+	ActiveCellFadeState fadeState{};
+	for (float& f : fadeState.terrainFadeCB.cellFade) f = 1.0f;
+	for (float& f : fadeState.depthObjectFadeCB.cellFade) f = 1.0f;
+	for (float& f : fadeState.colorObjectFadeCB.cellFade) f = 1.0f;
 
 	float passTimer = globals::state->timer;
 	uint32_t passDitherFrame = currentFrame;
@@ -4702,18 +4746,44 @@ void StreamLOD::RenderWorldPass(
 	if (hasPrepassDepthThisFrame) {
 		// Keep bit-identical cell handoff grid, dither seed, and timer between DepthPrepass and DeferredColor!
 		liveGrid = prepassActiveGrid_;
-		cullGrid = prepassCullGrid_;
-		fadeCB = prepassCellFadeCB_;
+		fadeState = prepassFadeState_;
 		passTimer = prepassTimer_;
 		passDitherFrame = prepassDitherFrame_;
 	} else {
 		liveGrid = streamlod::host::ReadActiveCellGrid();
-		cullGrid = liveGrid;
+		fadeState.terrainCullGrid = liveGrid;
+		fadeState.depthObjectCullGrid = liveGrid;
+		fadeState.colorObjectCullGrid = liveGrid;
 		if (isPrimaryView) {
-			BuildActiveCellFadeState(liveGrid, passTimer, cullGrid, fadeCB);
+			BuildActiveCellFadeState(liveGrid, passTimer, fadeState);
 			lastActiveGrid_ = liveGrid;
 		}
 	}
+
+	const streamlod::ActiveCellGrid& cullGrid = isDepthPrepass
+		? fadeState.depthObjectCullGrid
+		: fadeState.colorObjectCullGrid;
+	const CellFadeCB& fadeCB = isDepthPrepass
+		? fadeState.depthObjectFadeCB
+		: fadeState.colorObjectFadeCB;
+	const streamlod::ActiveCellGrid& terrainCullGrid = fadeState.terrainCullGrid;
+	const CellFadeCB& terrainFadeCB = fadeState.terrainFadeCB;
+
+	// During the brief cell-attach handoff (~0.5-1.5s when walking across a cell border), DepthPrepass
+	// intentionally excludes the newly-attached border cell so Skyrim's live BSFadeNode meshes render
+	// unoccluded in Main_RenderWorld, while DeferredColor keeps Dynamic LOD visible behind them.
+	// Re-run the ~0.06ms GPU cull in DeferredColor ONLY during that handoff window (0 cost when steady).
+	const bool reuseTreePrepassCull =
+		hasPrepassDepthThisFrame &&
+		prepassCullValid_ &&
+		(prepassCullFrame_ == currentFrame) &&
+		!fadeState.anyObjectInAttachHandoff;
+	const bool reuseStaticPrepassCull =
+		hasPrepassDepthThisFrame &&
+		prepassStaticCullValid_ &&
+		(prepassCullFrame_ == currentFrame) &&
+		prepassHasStatics_ &&
+		!fadeState.anyObjectInAttachHandoff;
 
 	const bool needTreeCull = (drawImpostors || draw3DMeshes) && !reuseTreePrepassCull;
 	const bool needStaticCull = drawStatics && !reuseStaticPrepassCull;
@@ -4722,14 +4792,15 @@ void StreamLOD::RenderWorldPass(
 	// or reuse exact DepthPrepass frustum for CPU AABB culling during DeferredColor.
 	// Note: When DepthPrepass ran in Mode 1 (Terrain & Trees Only), statics were NOT written into
 	// kMAIN yet, so StaticCull in DeferredColor can safely use Hi-Z against active cells + terrain
-	// with zero self-occlusion, while TreeCull skips Hi-Z on any Deferred re-cull.
+	// with zero self-occlusion, while any Deferred re-cull after StaticDepth or TreeDepth skips Hi-Z.
 	streamlod::FrustumPlanes frustum{};
 	streamlod::host::HiZSnapshot hiZ{};
 	const auto& vf = cam->GetRuntimeData2().viewFrustum;
 	const float projScale = isPrimaryView
 		? (screenH / (2.0f * std::max(0.01f, std::abs(vf.fTop))))
 		: 256.0f;
-	const bool allowHiZForStatics = isPrimaryView && settings.EnableHiZCulling && (!hasPrepassDepthThisFrame || !prepassHasStatics_);
+	const bool allowHiZForStatics = isPrimaryView && settings.EnableHiZCulling &&
+		(!hasPrepassDepthThisFrame || (!prepassHasStatics_ && !fadeState.anyObjectInAttachHandoff));
 	const bool allowHiZForTrees = isPrimaryView && settings.EnableHiZCulling && !hasPrepassDepthThisFrame;
 	const bool needHiZ = (needStaticCull && allowHiZForStatics) || (needTreeCull && allowHiZForTrees);
 	if (isPrimaryView && !settings.EnableHiZCulling) {
@@ -4756,14 +4827,14 @@ void StreamLOD::RenderWorldPass(
 	bool drewTerrainInPrepass = false;
 	if (isDepthPrepass && drawTerrain && activePerFrame != nullptr) {
 		RenderParamsCB terrainRcb{};
-		terrainRcb.activeGridOriginX = cullGrid.originCellX;
-		terrainRcb.activeGridOriginY = cullGrid.originCellY;
-		terrainRcb.activeGridLength = cullGrid.gridLength;
+		terrainRcb.activeGridOriginX = terrainCullGrid.originCellX;
+		terrainRcb.activeGridOriginY = terrainCullGrid.originCellY;
+		terrainRcb.activeGridLength = terrainCullGrid.gridLength;
 		terrainRcb.flags = reverseZ ? kRenderFlagReverseZ : 0u;
 		terrainRcb.currentTimer = passTimer;
 		terrainRcb.ditherFrameCount = passDitherFrame;
 		renderParamsCB_->Update(terrainRcb);
-		cellFadeCB_->Update(fadeCB);
+		terrainCellFadeCB_->Update(terrainFadeCB);
 
 		if (streamlod::host::BindMainDepthOnlyTarget(ctx)) {
 			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
@@ -4789,9 +4860,9 @@ void StreamLOD::RenderWorldPass(
 			ti.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
 			ti.hasFrustum = isPrimaryView && settings.EnableFrustumCulling;
 			ti.frustum = frustum;
-			ti.activeCells = cullGrid;
+			ti.activeCells = terrainCullGrid;
 			ti.renderParamsCB = renderParamsCB_->CB();
-			ti.cellFadeCB = cellFadeCB_->CB();
+			ti.cellFadeCB = terrainCellFadeCB_->CB();
 			ti.perFrameCB = activePerFrame;
 			terrainManager_.Render(ctx, ti);
 			if (isPrimaryView) {
@@ -4820,26 +4891,35 @@ void StreamLOD::RenderWorldPass(
 		}
 	}
 
+	// Adaptive LOD strictly scales Trees and non-landmark Static Objects.
+	// Major landmarks (Dragonsreach, Blue Palace, High Hrothgar, castles, towers, bridges, mountains)
+	// always keep the un-scaled base MaxDistance, base Mid/Far switch distances, and gentle MinPixelSize.
 	const auto& adapt = isPrimaryView ? adaptiveOut_ : streamlod::AdaptiveLodOutput{};
 	const float effectiveTreeMaxDist = std::max(8192.0f, settings.MaxRenderDistance * adapt.treeMaxDistScale);
-	float staticMaxDist = (settings.StaticMaxDistance <= 0.0f)
-		? effectiveTreeMaxDist
-		: std::min(settings.StaticMaxDistance, effectiveTreeMaxDist);
+	const float baseStaticMaxDist = (settings.StaticMaxDistance <= 0.0f)
+		? settings.MaxRenderDistance
+		: std::min(settings.StaticMaxDistance, settings.MaxRenderDistance);
+	float staticMaxDist = baseStaticMaxDist;
 	if (adapt.staticMaxDistScale < 0.999f) {
 		const float baseStaticCap = (settings.StaticMaxDistance <= 0.0f)
 			? std::min(settings.MaxRenderDistance, 160000.0f)
 			: settings.StaticMaxDistance;
 		staticMaxDist = std::max(12288.0f, std::min(staticMaxDist, baseStaticCap * adapt.staticMaxDistScale));
 	}
-	const float effectiveStaticFarLodDist = (settings.StaticFarLodDistance > 0.0f)
-		? std::max(8192.0f, settings.StaticFarLodDistance * adapt.staticMidDistScale)
+	const float baseStaticFarLodDist = std::max(0.0f, settings.StaticFarLodDistance);
+	const float baseStaticUltraFarLodDist = std::max(0.0f, settings.StaticUltraFarLodDistance);
+	const float effectiveStaticFarLodDist = (baseStaticFarLodDist > 0.0f)
+		? std::max(8192.0f, baseStaticFarLodDist * adapt.staticMidDistScale)
 		: ((adapt.staticMidDistScale < 0.999f) ? std::max(8192.0f, 36000.0f * adapt.staticMidDistScale) : 0.0f);
-	const float effectiveStaticUltraFarLodDist = (settings.StaticUltraFarLodDistance > 0.0f)
-		? std::max(16384.0f, settings.StaticUltraFarLodDistance * adapt.staticFarDistScale)
+	const float effectiveStaticUltraFarLodDist = (baseStaticUltraFarLodDist > 0.0f)
+		? std::max(16384.0f, baseStaticUltraFarLodDist * adapt.staticFarDistScale)
 		: ((adapt.staticFarDistScale < 0.999f) ? std::max(16384.0f, 80000.0f * adapt.staticFarDistScale) : 0.0f);
 	const float staticMinPixelSize = isPrimaryView
 		? std::clamp(settings.StaticMinPixelSize + adapt.staticMinPixelAdd, 0.0f, 24.0f)
 		: std::max(3.0f, settings.StaticMinPixelSize);
+	const float landmarkMinPixelSize = isPrimaryView
+		? std::min(settings.StaticMinPixelSize, 2.0f)
+		: std::max(2.0f, std::min(settings.StaticMinPixelSize, 3.0f));
 
 	// 1. Static Object GPU Culling (Milestone 3/4)
 	bool staticsCulled = false;
@@ -4857,6 +4937,10 @@ void StreamLOD::RenderWorldPass(
 			sc.minRenderDistance = 0.0f;
 			sc.farLodDistance = effectiveStaticFarLodDist;
 			sc.ultraFarLodDistance = effectiveStaticUltraFarLodDist;
+			sc.landmarkMaxRenderDistance = baseStaticMaxDist;
+			sc.landmarkMinPixelSize = landmarkMinPixelSize;
+			sc.landmarkFarLodDistance = baseStaticFarLodDist;
+			sc.landmarkUltraFarLodDistance = baseStaticUltraFarLodDist;
 			sc.forceFarLod = !isPrimaryView;
 			sc.projScale = projScale;
 			sc.minPixelSize = staticMinPixelSize;
@@ -4979,8 +5063,7 @@ void StreamLOD::RenderWorldPass(
 		prepassTimer_ = passTimer;
 		prepassDitherFrame_ = passDitherFrame;
 		prepassActiveGrid_ = liveGrid;
-		prepassCullGrid_ = cullGrid;
-		prepassCellFadeCB_ = fadeCB;
+		prepassFadeState_ = fadeState;
 		prepassFrustum_ = frustum;
 	}
 
@@ -5036,6 +5119,7 @@ void StreamLOD::RenderWorldPass(
 		rcb.timingReserved[1] = 0.0f;
 		renderParamsCB_->Update(rcb);
 		cellFadeCB_->Update(fadeCB);
+		terrainCellFadeCB_->Update(terrainFadeCB);
 
 		if (isDeferredColor) {
 			postDeferredValidFrame_ = currentFrame;
@@ -5096,9 +5180,9 @@ void StreamLOD::RenderWorldPass(
 				ti.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
 				ti.hasFrustum = isPrimaryView && settings.EnableFrustumCulling;
 				ti.frustum = frustum;
-				ti.activeCells = isPrimaryView ? cullGrid : liveGrid;
+				ti.activeCells = isPrimaryView ? terrainCullGrid : liveGrid;
 				ti.renderParamsCB = renderParamsCB_->CB();
-				ti.cellFadeCB = cellFadeCB_->CB();
+				ti.cellFadeCB = terrainCellFadeCB_->CB();
 				ti.perFrameCB = activePerFrame;
 				terrainManager_.Render(ctx, ti);
 				if (isPrimaryView) {
@@ -5143,6 +5227,10 @@ void StreamLOD::RenderWorldPass(
 				sr.minPixelSize = staticMinPixelSize;
 				sr.farLodDistance = effectiveStaticFarLodDist;
 				sr.ultraFarLodDistance = effectiveStaticUltraFarLodDist;
+				sr.landmarkMaxRenderDistance = baseStaticMaxDist;
+				sr.landmarkMinPixelSize = landmarkMinPixelSize;
+				sr.landmarkFarLodDistance = baseStaticFarLodDist;
+				sr.landmarkUltraFarLodDistance = baseStaticUltraFarLodDist;
 				sr.forceFarLod = !isPrimaryView;
 				sr.depthOccluderOnly = isDepthPrepass && (depthPrepassMode == 2u);
 				sr.occluderMinRadius = settings.StaticOccluderMinRadius;
@@ -5186,6 +5274,7 @@ void StreamLOD::RenderWorldPass(
 				tr.currentTimer = passTimer;
 				tr.fadeInSeconds = settings.ImpostorFadeInSeconds;
 				tr.anyActiveCellFading = anyCellFading;
+				tr.crossFadeActive = (crossFadeInvWidth > 0.0f);
 				tr.frustum = frustum;
 				tr.enableFrustumCull = settings.EnableFrustumCulling;
 				tr.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
@@ -5254,7 +5343,7 @@ void StreamLOD::RenderWorldPass(
 				const auto& meta = terrainManager_.GetAtlasMeta();
 				streamlod::adapter::DistantGrassRenderInput gi{};
 				gi.renderParamsCB = renderParamsCB_->CB();
-				gi.cellFadeCB = cellFadeCB_->CB();
+				gi.cellFadeCB = terrainCellFadeCB_->CB();
 				gi.perFrameCBOverride = activePerFrame;
 				gi.srvHeightmap = terrainManager_.GetHeightmapSRV();
 				gi.srvWorldNormal = terrainManager_.GetWorldNormalSRV();
@@ -5278,7 +5367,7 @@ void StreamLOD::RenderWorldPass(
 				gi.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
 				gi.cameraForward = { cam->world.rotate.entry[0][0], cam->world.rotate.entry[1][0], cam->world.rotate.entry[2][0] };
 				gi.frustum = frustum;
-				gi.activeCells = cullGrid;
+				gi.activeCells = terrainCullGrid;
 				gi.enableFrustumCull = settings.EnableFrustumCulling;
 				gi.reverseZ = reverseZ;
 				gi.deferredPass = true;
@@ -5289,8 +5378,8 @@ void StreamLOD::RenderWorldPass(
 				// native grass still stops at the 5x5 attached active-cell border (~10240u). Using active-cell
 				// culling + CellFade seamlessly starts distant grass immediately outside attached cells with
 				// zero bare gap and zero double-grass overlap!
-				const float activeGridHalfSpan = (cullGrid.valid && cullGrid.gridLength > 0u)
-					? (static_cast<float>(cullGrid.gridLength) * 0.5f * 4096.0f)
+				const float activeGridHalfSpan = (terrainCullGrid.valid && terrainCullGrid.gridLength > 0u)
+					? (static_cast<float>(terrainCullGrid.gridLength) * 0.5f * 4096.0f)
 					: 10240.0f;
 				const float autoGrassDist = streamlod::host::QueryActiveGrassFadeDistance();
 				if (settings.DistantGrassMinDistanceOverride > 0.0f) {

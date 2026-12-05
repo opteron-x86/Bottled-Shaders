@@ -16,7 +16,7 @@ namespace streamlod::adapter
 {
 namespace
 {
-constexpr std::uint32_t kStaticDdcFormatVersion = 7u;
+constexpr std::uint32_t kStaticDdcFormatVersion = 8u;
 constexpr std::uint32_t kCullGroupSize = 64u;
 constexpr std::uint32_t kFinalizeGroupSize = 64u;
 constexpr std::uint32_t kMaxSubmeshesPerStaticModel = 128u;
@@ -37,6 +37,7 @@ constexpr std::uint32_t kStaticCullFlagForceFarLod = 1u << 3;
 
 constexpr std::uint32_t kStaticBucketHasMid = 1u << 24;
 constexpr std::uint32_t kStaticBucketHasUltra = 1u << 25;
+constexpr std::uint32_t kStaticBucketIsLandmark = 1u << 26;
 
 // Exact Skyrim NiMatrix3::SetEulerAnglesXYZ(rx, ry, rz) -> unit quaternion (x, y, z, w).
 // Precomputed once per instance on CPU at worldspace load so GPU CullStatics & VS execute
@@ -471,6 +472,10 @@ struct StaticMaterialMergeKeyHash
 	mixFloat(std::max(0.0f, input.minRenderDistance));
 	mixFloat(std::max(0.0f, input.farLodDistance));
 	mixFloat(std::max(0.0f, input.ultraFarLodDistance));
+	mixFloat(input.landmarkMaxRenderDistance);
+	mixFloat(input.landmarkMinPixelSize);
+	mixFloat(input.landmarkFarLodDistance);
+	mixFloat(input.landmarkUltraFarLodDistance);
 	mixFloat(std::max(1.0f, input.projScale));
 	mixFloat(std::max(0.0f, input.minPixelSize));
 	mixFloat(std::max(0.0f, input.occlusionBias));
@@ -1764,6 +1769,9 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) {
 			continue;
 		}
+		if (IsParkedOutOfWorldPlacement(*ws, pl.position)) {
+			continue;
+		}
 		if (bosEval && !bosEval->Empty() && pl.modelIndex < worldIndex.models.size()) {
 			const FormId origBaseId = worldIndex.models[pl.modelIndex].baseFormId;
 			if (bosEval->Apply(pl, origBaseId, outBosStats) == BosPlacementOutcome::Removed) {
@@ -2060,6 +2068,8 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 
 	for (auto& v : variants_) {
 		v.desiredCapacity = std::clamp(v.placementCount, 4u, 32768u);
+		v.minInstanceScale = 1.0e6f;
+		v.maxInstanceScale = 0.01f;
 	}
 
 	// Build lightweight cache-friendly spatial index: sorted (cellY, cellX) -> contiguous variantId slice,
@@ -2099,6 +2109,9 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 		}
 		StaticVariantRecord& vr = variants_[varId];
 		const float scale = std::max(inst.posAndScale[3], 0.01f);
+		if (scale < vr.minInstanceScale) {
+			vr.minInstanceScale = scale;
+		}
 		if (scale > vr.maxInstanceScale) {
 			vr.maxInstanceScale = scale;
 		}
@@ -2209,7 +2222,15 @@ bool GpuStaticObjectManager::BeginWorldspaceCommon(
 	std::vector<std::uint32_t> caps;
 	caps.reserve(variants_.size());
 	for (auto& v : variants_) {
-		v.isOccluder = (v.maxBoundRadius >= config_.occluderMinRadius);
+		if (v.minInstanceScale > v.maxInstanceScale || v.minInstanceScale > 1.0e5f) {
+			v.minInstanceScale = 1.0f;
+			v.maxInstanceScale = std::max(v.maxInstanceScale, 1.0f);
+		}
+		v.minBoundRadius = std::max(1.0f, v.approxBoundRadius * v.minInstanceScale);
+		v.isLandmark = IsLandmarkStaticModel(v.modelPath, v.extra, v.maxBoundRadius, v.ruleForceInclude);
+		v.isOccluder = v.ruleIsOccluder.has_value()
+			? *v.ruleIsOccluder
+			: (v.maxBoundRadius >= config_.occluderMinRadius);
 		const std::uint32_t tierSlots = v.desiredCapacity * kStaticLodTierCount;
 		totalAllSlots += tierSlots;
 		caps.push_back(tierSlots);
@@ -2989,6 +3010,7 @@ void GpuStaticObjectManager::EnqueueInRangeVariants()
 			pj.priority = v.lastPriority;
 			pj.modelPath = v.modelPath;
 			pj.extra = v.extra;
+			pj.isLandmark = v.isLandmark;
 			pj.forceInclude = v.ruleForceInclude;
 			pj.emissiveScale = v.ruleEmissiveScale;
 			pj.disableAnimation = v.ruleDisableAnimation;
@@ -3120,6 +3142,9 @@ void GpuStaticObjectManager::UpdateSpatialResidency(const Vec3& cameraPos, float
 		if (v.hasDistantLod) {
 			score *= 2.5;
 		}
+		if (v.isLandmark) {
+			score *= 6.0;
+		}
 		if (radius >= 1024.0) {
 			score *= 4.0;
 		}
@@ -3242,10 +3267,13 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 	const std::uint32_t ultraFarRatioPct = static_cast<std::uint32_t>(std::lround(config_.ultraFarLodTriangleRatio * 100.0f));
 	const float snowCosThreshold = ComputeSnowCosThreshold(job.extra);
 
+	const bool isPreAuthoredLod = usedAuthoredLod || IsPreAuthoredLodMeshPath(activeMeshPath);
+	const bool isLandmarkMesh = job.isLandmark;
+
 	ContentHasher hasher;
 	hasher.UpdateU32(kStaticDdcFormatVersion);
 	hasher.UpdateU32(StaticMeshAssetBlob::kVersion);
-	hasher.UpdateU32(usedAuthoredLod ? 1u : 0u);
+	hasher.UpdateU32((usedAuthoredLod ? 1u : 0u) | (isPreAuthoredLod ? 2u : 0u) | (isLandmarkMesh ? 4u : 0u));
 	hasher.UpdateU32(ratioPct);
 	hasher.UpdateU32(config_.maxSubmeshTriangles);
 	hasher.UpdateU32(farRatioPct);
@@ -3349,7 +3377,10 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			}
 
 			const std::size_t inputTris = sm.indices.size() / 3u;
-			float effectiveRatio = usedAuthoredLod ? 1.0f : config_.targetTriangleRatio;
+			float effectiveRatio = isPreAuthoredLod ? 1.0f : config_.targetTriangleRatio;
+			if (isLandmarkMesh && !isPreAuthoredLod) {
+				effectiveRatio = std::max(effectiveRatio, 0.70f);
+			}
 			if (config_.maxSubmeshTriangles > 0u && inputTris > config_.maxSubmeshTriangles) {
 				const float clampRatio =
 					static_cast<float>(config_.maxSubmeshTriangles) / static_cast<float>(inputTris);
@@ -3590,17 +3621,33 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 
 		// Generate shared-vertex border-locked Mid LOD1 & Ultra-Far LOD2 index buffers (zero extra vertex VRAM!)
 		// BEFORE packing NifVertex -> 24-byte PackedStaticVertex.
+		// Pre-authored `_lod.nif` castle/palace base meshes (e.g. wrcastlemainbuilding01lod.nif, sbluepalace_lod.nif)
+		// are already artist-decimated and must NOT be further crushed into broken silhouettes unless huge (>4000 tris).
+		// Major landmarks use higher triangle floors, gentler ratios, and never allow sloppy topology-breaking collapses.
+		const float effMidRatio = isLandmarkMesh
+			? std::max(config_.farLodTriangleRatio, 0.50f)
+			: config_.farLodTriangleRatio;
+		const float effUltraRatio = isLandmarkMesh
+			? std::max(config_.ultraFarLodTriangleRatio, 0.30f)
+			: config_.ultraFarLodTriangleRatio;
+		const std::uint32_t effMidMinTris = isPreAuthoredLod
+			? std::max(config_.farLodMinTriangles, 4000u)
+			: (isLandmarkMesh ? std::max(config_.farLodMinTriangles, 900u) : config_.farLodMinTriangles);
+		const std::uint32_t effUltraMinTris = isPreAuthoredLod
+			? std::max(config_.ultraFarLodMinTriangles, 6000u)
+			: (isLandmarkMesh ? std::max(config_.ultraFarLodMinTriangles, 2400u) : std::max(config_.ultraFarLodMinTriangles, 320u));
+
 		for (std::size_t si = 0u; si < blob.submeshes.size(); ++si) {
 			SimplifiedStaticSubmeshAsset& asset = blob.submeshes[si];
 			auto& verts = unpackedVerts[si];
 			const std::size_t lod0Tris = asset.indices.size() / 3u;
 			const bool wantMid =
-				(config_.farLodTriangleRatio < 0.99f) &&
-				(lod0Tris > config_.farLodMinTriangles) &&
+				(effMidRatio < 0.99f) &&
+				(lod0Tris > effMidMinTris) &&
 				!verts.empty();
 			const bool wantUltraFar =
-				(config_.ultraFarLodTriangleRatio < 0.99f) &&
-				(lod0Tris > config_.ultraFarLodMinTriangles) &&
+				(effUltraRatio < 0.99f) &&
+				(lod0Tris > effUltraMinTris) &&
 				!verts.empty();
 
 			if (wantMid || wantUltraFar) {
@@ -3626,10 +3673,10 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				if (wantMid) {
 					std::vector<std::uint32_t> midIdx = MeshSimplifier::SimplifyIndicesInPlace(
 						tmpSub,
-						config_.farLodTriangleRatio,
-						24u,
+						effMidRatio,
+						isLandmarkMesh ? 96u : 24u,
 						config_.maxSubmeshTriangles,
-						/*allowUnlockedFallback=*/true,
+						/*allowUnlockedFallback=*/!isLandmarkMesh,
 						/*allowSloppyFallback=*/false);
 					if (validateTierIndices(midIdx, tmpSub.indices.size())) {
 						asset.midIndices = std::move(midIdx);
@@ -3638,13 +3685,15 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				}
 
 				if (wantUltraFar) {
+					const bool allowSloppyUltra =
+						!isLandmarkMesh && !isPreAuthoredLod && !tmpSub.material.alphaTestEnabled && (lod0Tris > 512u);
 					std::vector<std::uint32_t> ultraIdx = MeshSimplifier::SimplifyIndicesInPlace(
 						tmpSub,
-						config_.ultraFarLodTriangleRatio,
-						12u,
+						effUltraRatio,
+						isLandmarkMesh ? 64u : 12u,
 						config_.maxSubmeshTriangles,
-						/*allowUnlockedFallback=*/true,
-						/*allowSloppyFallback=*/!tmpSub.material.alphaTestEnabled);
+						/*allowUnlockedFallback=*/!isLandmarkMesh,
+						/*allowSloppyFallback=*/allowSloppyUltra);
 					const std::size_t refSize = !asset.midIndices.empty() ? asset.midIndices.size() : tmpSub.indices.size();
 					if (validateTierIndices(ultraIdx, refSize)) {
 						asset.ultraFarIndices = std::move(ultraIdx);
@@ -3920,7 +3969,14 @@ bool GpuStaticObjectManager::UploadReadyModel(
 
 	// Conservatively expand variant world/in-range/cluster AABBs if actual loaded NIF framing sphere exceeds world_index bounds.
 	const float exactLocalRadius = std::max(job.blob.framingSphere.radius, 1.0f);
-	const std::uint32_t tierAvailFlags = (anyMidLod ? 1u : 0u) | (anyUltraFarLod ? 2u : 0u);
+	variant.minBoundRadius = std::max(1.0f, exactLocalRadius * variant.minInstanceScale);
+	variant.maxBoundRadius = exactLocalRadius * variant.maxInstanceScale;
+	variant.isLandmark = variant.isLandmark ||
+		IsLandmarkStaticModel(variant.modelPath, variant.extra, variant.maxBoundRadius, variant.ruleForceInclude);
+	const std::uint32_t tierAvailFlags =
+		(anyMidLod ? 1u : 0u) |
+		(anyUltraFarLod ? 2u : 0u) |
+		(variant.isLandmark ? 4u : 0u);
 	for (const std::uint32_t slot : newSlots) {
 		if (slot < residentSubmeshes_.size()) {
 			residentSubmeshes_[slot].boundRadius = exactLocalRadius;
@@ -3933,7 +3989,6 @@ bool GpuStaticObjectManager::UploadReadyModel(
 			}
 		}
 	}
-	variant.maxBoundRadius = exactLocalRadius * variant.maxInstanceScale;
 	variant.isOccluder = variant.ruleIsOccluder.has_value()
 		? *variant.ruleIsOccluder
 		: (variant.maxBoundRadius >= config_.occluderMinRadius);
@@ -3975,7 +4030,8 @@ bool GpuStaticObjectManager::UploadReadyModel(
 	const std::uint32_t packedBucketIndex =
 		bucketIndex |
 		(anyMidLod ? kStaticBucketHasMid : 0u) |
-		(anyUltraFarLod ? kStaticBucketHasUltra : 0u);
+		(anyUltraFarLod ? kStaticBucketHasUltra : 0u) |
+		(variant.isLandmark ? kStaticBucketIsLandmark : 0u);
 	for (const std::uint32_t modelIdx : variant.targetModelIndices) {
 		if (modelIdx < bucketsCPU_.size()) {
 			GpuStaticModelBucket& b = bucketsCPU_[modelIdx];
@@ -4433,18 +4489,39 @@ bool GpuStaticObjectManager::DispatchCullAndFinalize(
 		? input.enableVisibilitySRVOverride
 		: (visibilityBitsBuf_ ? visibilityBitsBuf_->srv.get() : nullptr);
 
-	const float farDist = std::max(0.0f, input.farLodDistance);
-	const float rawUltraFarDist = std::max(0.0f, input.ultraFarLodDistance);
-	const float ultraFarDist = (rawUltraFarDist > 1.0f && farDist > 1.0f)
-		? std::max(rawUltraFarDist, farDist)
-		: rawUltraFarDist;
-	float midHalfBand = (!input.forceFarLod && farDist > 1.0f) ? std::clamp(farDist * 0.08f, 800.0f, 3200.0f) : 0.0f;
-	float farHalfBand = (!input.forceFarLod && ultraFarDist > 1.0f) ? std::clamp(ultraFarDist * 0.08f, 1200.0f, 5000.0f) : 0.0f;
-	if (farDist > 1.0f && ultraFarDist > farDist) {
-		const float maxNonOverlap = std::max(0.0f, (ultraFarDist - farDist) * 0.40f);
-		midHalfBand = std::min(midHalfBand, maxNonOverlap);
-		farHalfBand = std::min(farHalfBand, maxNonOverlap);
-	}
+	const auto computeTierBands = [forceFar = input.forceFarLod](
+		float rawMid, float rawFar,
+		float& outMid, float& outFar, float& outMidHalf, float& outFarHalf) {
+		outMid = std::max(0.0f, rawMid);
+		const float clampedFar = std::max(0.0f, rawFar);
+		outFar = (clampedFar > 1.0f && outMid > 1.0f) ? std::max(clampedFar, outMid) : clampedFar;
+		outMidHalf = (!forceFar && outMid > 1.0f) ? std::clamp(outMid * 0.08f, 800.0f, 3200.0f) : 0.0f;
+		outFarHalf = (!forceFar && outFar > 1.0f) ? std::clamp(outFar * 0.08f, 1200.0f, 5000.0f) : 0.0f;
+		if (outMid > 1.0f && outFar > outMid) {
+			const float maxNonOverlap = std::max(0.0f, (outFar - outMid) * 0.40f);
+			outMidHalf = std::min(outMidHalf, maxNonOverlap);
+			outFarHalf = std::min(outFarHalf, maxNonOverlap);
+		}
+	};
+
+	float farDist = 0.0f, ultraFarDist = 0.0f, midHalfBand = 0.0f, farHalfBand = 0.0f;
+	computeTierBands(input.farLodDistance, input.ultraFarLodDistance, farDist, ultraFarDist, midHalfBand, farHalfBand);
+
+	const float lmMaxDist = (input.landmarkMaxRenderDistance >= 0.0f)
+		? std::max(1.0f, input.landmarkMaxRenderDistance)
+		: maxDist;
+	const float lmMinPixelSize = (input.landmarkMinPixelSize >= 0.0f)
+		? std::max(0.0f, input.landmarkMinPixelSize)
+		: cb.minPixelSize;
+	const float lmRawFarDist = (input.landmarkFarLodDistance >= 0.0f)
+		? input.landmarkFarLodDistance
+		: input.farLodDistance;
+	const float lmRawUltraDist = (input.landmarkUltraFarLodDistance >= 0.0f)
+		? input.landmarkUltraFarLodDistance
+		: input.ultraFarLodDistance;
+	float lmFarDist = 0.0f, lmUltraDist = 0.0f, lmMidHalfBand = 0.0f, lmFarHalfBand = 0.0f;
+	computeTierBands(lmRawFarDist, lmRawUltraDist, lmFarDist, lmUltraDist, lmMidHalfBand, lmFarHalfBand);
+
 	cb.instanceCount = instanceCount_;
 	cb.flags = (input.enableFrustumCull ? kStaticCullFlagFrustum : 0u) |
 	           (input.reverseZ ? kStaticCullFlagReverseZ : 0u) |
@@ -4458,6 +4535,14 @@ bool GpuStaticObjectManager::DispatchCullAndFinalize(
 	cb.tierCrossFadeHalf[1] = farHalfBand;
 	cb.tierCrossFadeHalf[2] = farDist;
 	cb.tierCrossFadeHalf[3] = ultraFarDist;
+	cb.landmarkCullParams[0] = lmMaxDist * lmMaxDist;
+	cb.landmarkCullParams[1] = lmMinPixelSize;
+	cb.landmarkCullParams[2] = 0.0f;
+	cb.landmarkCullParams[3] = 0.0f;
+	cb.landmarkTierCrossFadeHalf[0] = lmMidHalfBand;
+	cb.landmarkTierCrossFadeHalf[1] = lmFarHalfBand;
+	cb.landmarkTierCrossFadeHalf[2] = lmFarDist;
+	cb.landmarkTierCrossFadeHalf[3] = lmUltraDist;
 
 	staticCullParamsCB_->Update(cb);
 
@@ -4524,28 +4609,49 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 	const bool occluderOnlyDepth = isDepthPrepass && input.depthOccluderOnly;
 	const float occluderMinRad = std::clamp(input.occluderMinRadius, 64.0f, 4096.0f);
 	const float fadeDur = std::max(0.05f, input.fadeInSeconds);
-	const float farLodDist = std::max(0.0f, input.farLodDistance);
-	const float rawUltraFarDist = std::max(0.0f, input.ultraFarLodDistance);
-	const float ultraFarLodDist = (rawUltraFarDist > 1.0f && farLodDist > 1.0f)
-		? std::max(rawUltraFarDist, farLodDist)
-		: rawUltraFarDist;
-	float midHalfBand = (!input.forceFarLod && farLodDist > 1.0f) ? std::clamp(farLodDist * 0.08f, 800.0f, 3200.0f) : 0.0f;
-	float farHalfBand = (!input.forceFarLod && ultraFarLodDist > 1.0f) ? std::clamp(ultraFarLodDist * 0.08f, 1200.0f, 5000.0f) : 0.0f;
-	if (farLodDist > 1.0f && ultraFarLodDist > farLodDist) {
-		const float maxNonOverlap = std::max(0.0f, (ultraFarLodDist - farLodDist) * 0.40f);
-		midHalfBand = std::min(midHalfBand, maxNonOverlap);
-		farHalfBand = std::min(farHalfBand, maxNonOverlap);
-	}
-	const float farLodMin = std::max(0.0f, farLodDist - midHalfBand);
-	const float farLodMax = farLodDist + midHalfBand;
-	const float ultraFarMin = std::max(0.0f, ultraFarLodDist - farHalfBand);
-	const float ultraFarMax = ultraFarLodDist + farHalfBand;
-	const float farLodDistSq = (farLodDist > 1.0f) ? (farLodMin * farLodMin) : 0.0f;
-	const float ultraFarLodDistSq = (ultraFarLodDist > 1.0f) ? (ultraFarMin * ultraFarMin) : 0.0f;
-	const float midMaxDistSq = (ultraFarLodDist > 1.0f) ? (ultraFarMax * ultraFarMax) : 1e30f;
-	const float nearMaxDistSq = (farLodDist > 1.0f)
-		? (farLodMax * farLodMax)
-		: ((ultraFarLodDist > 1.0f) ? (ultraFarMax * ultraFarMax) : 1e30f);
+
+	struct TierDistSet
+	{
+		float farLodDist = 0.0f;
+		float ultraFarLodDist = 0.0f;
+		float midHalfBand = 0.0f;
+		float farHalfBand = 0.0f;
+		float farLodDistSq = 0.0f;
+		float ultraFarLodDistSq = 0.0f;
+		float midMaxDistSq = 1e30f;
+		float nearMaxDistSq = 1e30f;
+	};
+	const auto buildTierSet = [forceFar = input.forceFarLod](float rawMid, float rawFar) -> TierDistSet {
+		TierDistSet s{};
+		s.farLodDist = std::max(0.0f, rawMid);
+		const float clampedFar = std::max(0.0f, rawFar);
+		s.ultraFarLodDist = (clampedFar > 1.0f && s.farLodDist > 1.0f)
+			? std::max(clampedFar, s.farLodDist)
+			: clampedFar;
+		s.midHalfBand = (!forceFar && s.farLodDist > 1.0f) ? std::clamp(s.farLodDist * 0.08f, 800.0f, 3200.0f) : 0.0f;
+		s.farHalfBand = (!forceFar && s.ultraFarLodDist > 1.0f) ? std::clamp(s.ultraFarLodDist * 0.08f, 1200.0f, 5000.0f) : 0.0f;
+		if (s.farLodDist > 1.0f && s.ultraFarLodDist > s.farLodDist) {
+			const float maxNonOverlap = std::max(0.0f, (s.ultraFarLodDist - s.farLodDist) * 0.40f);
+			s.midHalfBand = std::min(s.midHalfBand, maxNonOverlap);
+			s.farHalfBand = std::min(s.farHalfBand, maxNonOverlap);
+		}
+		const float farLodMin = std::max(0.0f, s.farLodDist - s.midHalfBand);
+		const float farLodMax = s.farLodDist + s.midHalfBand;
+		const float ultraFarMin = std::max(0.0f, s.ultraFarLodDist - s.farHalfBand);
+		const float ultraFarMax = s.ultraFarLodDist + s.farHalfBand;
+		s.farLodDistSq = (s.farLodDist > 1.0f) ? (farLodMin * farLodMin) : 0.0f;
+		s.ultraFarLodDistSq = (s.ultraFarLodDist > 1.0f) ? (ultraFarMin * ultraFarMin) : 0.0f;
+		s.midMaxDistSq = (s.ultraFarLodDist > 1.0f) ? (ultraFarMax * ultraFarMax) : 1e30f;
+		s.nearMaxDistSq = (s.farLodDist > 1.0f)
+			? (farLodMax * farLodMax)
+			: ((s.ultraFarLodDist > 1.0f) ? (ultraFarMax * ultraFarMax) : 1e30f);
+		return s;
+	};
+
+	const TierDistSet regTiers = buildTierSet(input.farLodDistance, input.ultraFarLodDistance);
+	const TierDistSet lmTiers = buildTierSet(
+		(input.landmarkFarLodDistance >= 0.0f) ? input.landmarkFarLodDistance : input.farLodDistance,
+		(input.landmarkUltraFarLodDistance >= 0.0f) ? input.landmarkUltraFarLodDistance : input.ultraFarLodDistance);
 
 	const bool callerProvidedCamPos =
 		(input.cameraPos.x != 0.0f || input.cameraPos.y != 0.0f || input.cameraPos.z != 0.0f);
@@ -4565,7 +4671,15 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 
 	const float maxRenderDist = std::max(0.0f, input.maxRenderDistance);
 	const float maxRenderDistSq = (maxRenderDist > 1.0f) ? (maxRenderDist * maxRenderDist) : 0.0f;
-	const bool doPixelSizeCull = (input.projScale > 1.0f && input.minPixelSize > 0.01f && hasValidCamPos);
+	const float lmMaxRenderDist = (input.landmarkMaxRenderDistance >= 0.0f)
+		? std::max(0.0f, input.landmarkMaxRenderDistance)
+		: maxRenderDist;
+	const float lmMaxRenderDistSq = (lmMaxRenderDist > 1.0f) ? (lmMaxRenderDist * lmMaxRenderDist) : 0.0f;
+	const float regMinPx = std::max(0.0f, input.minPixelSize);
+	const float lmMinPx = (input.landmarkMinPixelSize >= 0.0f)
+		? std::max(0.0f, input.landmarkMinPixelSize)
+		: regMinPx;
+	const bool hasProjScale = (input.projScale > 1.0f && hasValidCamPos);
 
 	// Zero-stall, zero-pop-in async Hi-Z/sub-pixel empty-draw skipping (primary views only):
 	// Only active when camera pose (pos <= 48u & rotation <= 1.8 deg), active cell grid, and
@@ -4650,17 +4764,44 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 			continue;
 		}
 
+		const TierDistSet& tiers = v.isLandmark ? lmTiers : regTiers;
+		const float vMaxDist = v.isLandmark ? lmMaxRenderDist : maxRenderDist;
+		const float vMaxDistSq = v.isLandmark ? lmMaxRenderDistSq : maxRenderDistSq;
+		const float vMinPx = v.isLandmark ? lmMinPx : regMinPx;
+		const bool vDoPixelCull = hasProjScale && (vMinPx > 0.01f);
+
 		// Exact conservative distance cap combining MaxRenderDistance & MinPixelSize (5% safety margin).
-		float effectiveMaxDistSq = maxRenderDistSq;
-		if (doPixelSizeCull) {
+		float effectiveMaxDistSq = vMaxDistSq;
+		if (vDoPixelCull) {
 			const float rawPxDist =
-				(std::max(v.maxBoundRadius, 1.0f) * input.projScale / input.minPixelSize) * 1.05f;
+				(std::max(v.maxBoundRadius, 1.0f) * input.projScale / vMinPx) * 1.05f;
 			const float clampedPxDist = std::min(rawPxDist, 1.0e7f);
 			const float pxDistSq = clampedPxDist * clampedPxDist;
 			effectiveMaxDistSq = (effectiveMaxDistSq > 0.0f)
 				? std::min(effectiveMaxDistSq, pxDistSq)
 				: pxDistSq;
 		}
+
+		// Compute conservative distance threshold at which ANY instance of this variant enters
+		// `ComputeStaticDistanceAndTierFade` dither fade (either pixel-size ramp [minPx .. 1.65*minPx]
+		// or the final 8% horizon dissolve). In DepthPrepass, variants entering dither fade MUST NOT
+		// use NullPS solid depth, or deferred color dither-discards leave bright unshaded white blocks!
+		float ditherFadeStartDistSq = 1e30f;
+		if (isDepthPrepass) {
+			if (vDoPixelCull) {
+				const float pxFadeWidth = std::max(vMinPx * 0.65f, 1.0f);
+				const float pxFadeTop = (vMinPx + pxFadeWidth) * 1.05f;
+				const float minRad = std::max(std::min(v.minBoundRadius, v.maxBoundRadius), 1.0f);
+				const float pxStart = std::min((minRad * input.projScale) / pxFadeTop, 1.0e7f);
+				ditherFadeStartDistSq = std::min(ditherFadeStartDistSq, pxStart * pxStart);
+			}
+			if (vMaxDist > 1.0f) {
+				const float horizonBand = std::max(vMaxDist * 0.08f, 1024.0f) + 256.0f;
+				const float horizonStart = std::max(0.0f, vMaxDist - horizonBand);
+				ditherFadeStartDistSq = std::min(ditherFadeStartDistSq, horizonStart * horizonStart);
+			}
+		}
+		bool variantDistFading = isDepthPrepass && !hasValidCamPos && (ditherFadeStartDistSq < 1e29f);
 
 		std::array<bool, kStaticLodTierCount> wantTier{ false, false, false };
 
@@ -4709,30 +4850,38 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 				}
 				if (!hasValidCamPos) {
 					wantTier[0] = true;
-					wantTier[1] = (farLodDistSq > 1.0f);
-					wantTier[2] = (ultraFarLodDistSq > 1.0f);
+					wantTier[1] = (tiers.farLodDistSq > 1.0f);
+					wantTier[2] = (tiers.ultraFarLodDistSq > 1.0f);
 					break;
 				}
 
-				if (minDistSq <= nearMaxDistSq) {
+				if (minDistSq <= tiers.nearMaxDistSq) {
 					wantTier[0] = true;
 				}
-				if ((farLodDistSq > 1.0f && !wantTier[1]) || (ultraFarLodDistSq > 1.0f && !wantTier[2])) {
+				const bool needMaxDist =
+					(tiers.farLodDistSq > 1.0f && !wantTier[1]) ||
+					(tiers.ultraFarLodDistSq > 1.0f && !wantTier[2]) ||
+					(isDepthPrepass && !variantDistFading && ditherFadeStartDistSq < 1e29f);
+				if (needMaxDist) {
 					const float fx = std::max(std::abs(camPos.x - vc.box.min.x), std::abs(vc.box.max.x - camPos.x));
 					const float fy = std::max(std::abs(camPos.y - vc.box.min.y), std::abs(vc.box.max.y - camPos.y));
 					const float fz = std::max(std::abs(camPos.z - vc.box.min.z), std::abs(vc.box.max.z - camPos.z));
 					const float maxDistSq = fx * fx + fy * fy + fz * fz;
-					if (farLodDistSq > 1.0f && maxDistSq >= farLodDistSq &&
-						(ultraFarLodDistSq <= 1.0f || minDistSq <= midMaxDistSq)) {
+					if (tiers.farLodDistSq > 1.0f && maxDistSq >= tiers.farLodDistSq &&
+						(tiers.ultraFarLodDistSq <= 1.0f || minDistSq <= tiers.midMaxDistSq)) {
 						wantTier[1] = true;
 					}
-					if (ultraFarLodDistSq > 1.0f && maxDistSq >= ultraFarLodDistSq) {
+					if (tiers.ultraFarLodDistSq > 1.0f && maxDistSq >= tiers.ultraFarLodDistSq) {
 						wantTier[2] = true;
+					}
+					if (isDepthPrepass && maxDistSq >= ditherFadeStartDistSq) {
+						variantDistFading = true;
 					}
 				}
 				if (wantTier[0] &&
-					(farLodDistSq <= 1.0f || wantTier[1]) &&
-					(ultraFarLodDistSq <= 1.0f || wantTier[2])) {
+					(tiers.farLodDistSq <= 1.0f || wantTier[1]) &&
+					(tiers.ultraFarLodDistSq <= 1.0f || wantTier[2]) &&
+					(!isDepthPrepass || variantDistFading || ditherFadeStartDistSq >= 1e29f)) {
 					break;
 				}
 			}
@@ -4742,8 +4891,8 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 				wantTier[2] = true;
 			} else {
 				wantTier[0] = true;
-				wantTier[1] = (farLodDistSq > 1.0f);
-				wantTier[2] = (ultraFarLodDistSq > 1.0f);
+				wantTier[1] = (tiers.farLodDistSq > 1.0f);
+				wantTier[2] = (tiers.ultraFarLodDistSq > 1.0f);
 			}
 			if (hasValidCamPos && boxValid) {
 				const float clx = std::clamp(camPos.x, box.min.x, box.max.x) - camPos.x;
@@ -4757,10 +4906,13 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 					const float fy = std::max(std::abs(camPos.y - box.min.y), std::abs(box.max.y - camPos.y));
 					const float fz = std::max(std::abs(camPos.z - box.min.z), std::abs(box.max.z - camPos.z));
 					const float maxDistSq = fx * fx + fy * fy + fz * fz;
-					wantTier[0] = (minDistSq <= nearMaxDistSq);
-					wantTier[1] = (farLodDistSq > 1.0f) && (maxDistSq >= farLodDistSq) &&
-						(ultraFarLodDistSq <= 1.0f || minDistSq <= midMaxDistSq);
-					wantTier[2] = (ultraFarLodDistSq > 1.0f) && (maxDistSq >= ultraFarLodDistSq);
+					wantTier[0] = (minDistSq <= tiers.nearMaxDistSq);
+					wantTier[1] = (tiers.farLodDistSq > 1.0f) && (maxDistSq >= tiers.farLodDistSq) &&
+						(tiers.ultraFarLodDistSq <= 1.0f || minDistSq <= tiers.midMaxDistSq);
+					wantTier[2] = (tiers.ultraFarLodDistSq > 1.0f) && (maxDistSq >= tiers.ultraFarLodDistSq);
+					if (isDepthPrepass && maxDistSq >= ditherFadeStartDistSq) {
+						variantDistFading = true;
+					}
 				}
 			}
 		}
@@ -4805,9 +4957,10 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 			(wantTier[0] && wantTier[1]) ||
 			(wantTier[1] && wantTier[2]) ||
 			(wantTier[0] && wantTier[2]);
-		if (occluderOnlyDepth && variantCrossFading) {
-			// Skip NullPS solid prepass while a large occluder straddles a tier cross-fade band
-			// so complementary dither in the deferred pass never depth-fights against solid prepass depth.
+		const bool variantAnyDitherFade = !variantSettled || variantCrossFading || variantDistFading;
+		if (occluderOnlyDepth && variantAnyDitherFade) {
+			// Skip NullPS solid prepass while a large occluder straddles a tier cross-fade, pixel-fade,
+			// or horizon-fade band so dithered color discards never fight against solid prepass depth.
 			continue;
 		}
 
@@ -4825,7 +4978,7 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 				continue; // Pure NullPS solid occluders only
 			}
 			const bool doubleSided = (sub.materialFlags & StaticMeshMaterialFlags::DoubleSided) != 0u;
-			const bool needsDepthPs = isDepthPrepass ? (alphaTest || !variantSettled || variantCrossFading) : alphaTest;
+			const bool needsDepthPs = isDepthPrepass ? (alphaTest || variantAnyDitherFade) : alphaTest;
 			const std::uint32_t bKey = (needsDepthPs ? 2u : 0u) | (doubleSided ? 1u : 0u);
 			auto& dstBucket = drawBuckets_[bKey];
 			for (std::uint32_t t = 0u; t < kStaticLodTierCount; ++t) {
@@ -4958,15 +5111,26 @@ bool GpuStaticObjectManager::Render(ID3D11DeviceContext* ctx, const StaticRender
 	fcb.snowTintAndStr[1] = input.snowTint[1];
 	fcb.snowTintAndStr[2] = input.snowTint[2];
 	fcb.snowTintAndStr[3] = input.snowStrength;
-	fcb.staticTierFade[0] = farLodDist;
-	fcb.staticTierFade[1] = midHalfBand;
-	fcb.staticTierFade[2] = ultraFarLodDist;
-	fcb.staticTierFade[3] = farHalfBand;
-	const float pxFadeWidth = (input.minPixelSize > 0.01f) ? std::max(input.minPixelSize * 0.65f, 1.0f) : 0.0f;
-	fcb.staticPixelAndDist[0] = doPixelSizeCull ? input.minPixelSize : 0.0f;
-	fcb.staticPixelAndDist[1] = (doPixelSizeCull && pxFadeWidth > 0.0f) ? (1.0f / pxFadeWidth) : 0.0f;
-	fcb.staticPixelAndDist[2] = doPixelSizeCull ? input.projScale : 0.0f;
+	fcb.staticTierFade[0] = regTiers.farLodDist;
+	fcb.staticTierFade[1] = regTiers.midHalfBand;
+	fcb.staticTierFade[2] = regTiers.ultraFarLodDist;
+	fcb.staticTierFade[3] = regTiers.farHalfBand;
+	const bool doRegPxFade = hasProjScale && (regMinPx > 0.01f);
+	const float regPxFadeWidth = doRegPxFade ? std::max(regMinPx * 0.65f, 1.0f) : 0.0f;
+	fcb.staticPixelAndDist[0] = doRegPxFade ? regMinPx : 0.0f;
+	fcb.staticPixelAndDist[1] = (doRegPxFade && regPxFadeWidth > 0.0f) ? (1.0f / regPxFadeWidth) : 0.0f;
+	fcb.staticPixelAndDist[2] = doRegPxFade ? input.projScale : 0.0f;
 	fcb.staticPixelAndDist[3] = maxRenderDist;
+	fcb.landmarkTierFade[0] = lmTiers.farLodDist;
+	fcb.landmarkTierFade[1] = lmTiers.midHalfBand;
+	fcb.landmarkTierFade[2] = lmTiers.ultraFarLodDist;
+	fcb.landmarkTierFade[3] = lmTiers.farHalfBand;
+	const bool doLmPxFade = hasProjScale && (lmMinPx > 0.01f);
+	const float lmPxFadeWidth = doLmPxFade ? std::max(lmMinPx * 0.65f, 1.0f) : 0.0f;
+	fcb.landmarkPixelAndDist[0] = doLmPxFade ? lmMinPx : 0.0f;
+	fcb.landmarkPixelAndDist[1] = (doLmPxFade && lmPxFadeWidth > 0.0f) ? (1.0f / lmPxFadeWidth) : 0.0f;
+	fcb.landmarkPixelAndDist[2] = doLmPxFade ? input.projScale : 0.0f;
+	fcb.landmarkPixelAndDist[3] = lmMaxRenderDist;
 	staticFrameParamsCB_->Update(fcb);
 	ID3D11Buffer* frameCB[1]{ staticFrameParamsCB_->CB() };
 

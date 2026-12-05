@@ -395,10 +395,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 	// Ground-contact root AO darkening transitioning to natural blade tips.
 	const float rootAO = lerp(0.60f, 1.0f, smoothstep(0.0f, 0.80f, heightT));
 
-	float3 normalWS = (dot(input.NormalWS, input.NormalWS) > 1e-6f)
-		? normalize(input.NormalWS)
-		: float3(0.0f, 0.0f, 1.0f);
-	normalWS = normalize(lerp(normalWS, float3(0.0f, 0.0f, 1.0f), 0.35f));
+	float3 normalWS = StreamLODSafeNormalize(input.NormalWS, float3(0.0f, 0.0f, 1.0f));
+	normalWS = StreamLODSafeNormalize(lerp(normalWS, float3(0.0f, 0.0f, 1.0f), 0.35f), float3(0.0f, 0.0f, 1.0f));
 
 	float roughness = 0.88f;
 	float3 reflectance = float3(0.02f, 0.02f, 0.02f);
@@ -436,8 +434,8 @@ PS_OUTPUT main(VS_OUTPUT input)
 		reflectance);
 
 	// Soft wrapped foliage Lambert + subtle sunlit translucency on blade tips.
-	const float3 sunDir = normalize(SharedData::DirLightDirection.xyz);
-	const float3 viewDir = normalize(-input.WorldPosition.xyz);
+	const float3 sunDir = StreamLODSafeNormalize(SharedData::DirLightDirection.xyz, float3(0.0f, 0.0f, 1.0f));
+	const float3 viewDir = StreamLODSafeNormalize(-input.WorldPosition.xyz, float3(0.0f, 1.0f, 0.0f));
 	const float ndotl = saturate((dot(normalWS, sunDir) + 0.35f) / 1.35f);
 	const float backlit = pow(saturate(dot(-viewDir, sunDir)), 3.0f) * 0.22f * heightT;
 	const float worldShadow = ShadowSampling::GetWorldShadow(
@@ -487,21 +485,21 @@ PS_OUTPUT main(VS_OUTPUT input)
 #		endif
 #	endif
 
-	psout.Diffuse = float4(StreamLODHost::EncodeScene(litColor), 1.0f);
+	psout.Diffuse = float4(StreamLODSanitizeColor(StreamLODHost::EncodeScene(StreamLODSanitizeColor(litColor))), 1.0f);
 
 #	if defined(DEFERRED)
-	psout.MotionVector = MotionBlur::GetSSMotionVector(
+	psout.MotionVector = StreamLODSanitizeFloat2(MotionBlur::GetSSMotionVector(
 		input.WorldPosition,
-		input.PreviousWorldPosition);
+		input.PreviousWorldPosition));
 
-	const float3 normalVS = normalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)));
-	psout.NormalRoughness = float4(GBuffer::EncodeNormal(normalVS), saturate(1.0f - roughness), 1.0f);
-	psout.Albedo = float4(baseAlbedo, 1.0f);
+	const float3 normalVS = StreamLODSafeNormalize(StreamLODWorldToView(normalWS, false, StreamLODGetEyeIndex(RenderFlags)), float3(0.0f, 0.0f, -1.0f));
+	psout.NormalRoughness = float4(StreamLODSanitizeFloat2(GBuffer::EncodeNormal(normalVS)), saturate(1.0f - roughness), 1.0f);
+	psout.Albedo = float4(StreamLODSanitizeColor(baseAlbedo), 1.0f);
 	psout.Specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
-	psout.Reflectance = float4(reflectance, 1.0f);
+	psout.Reflectance = float4(StreamLODSanitizeColor(reflectance), 1.0f);
 
-	const float3 ambientContribution = ambientLight * baseAlbedo;
-	const float masksZ = Color::RGBToYCoCg(ambientContribution).x;
+	const float3 ambientContribution = StreamLODSanitizeColor(ambientLight * baseAlbedo);
+	const float masksZ = StreamLODSanitizeScalar(Color::RGBToYCoCg(ambientContribution).x, 0.0f);
 	psout.Masks = float4(0.0f, 0.0f, masksZ, 1.0f);
 	psout.Masks2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 #	endif

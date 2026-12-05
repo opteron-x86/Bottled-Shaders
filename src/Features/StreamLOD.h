@@ -419,11 +419,27 @@ private:
 	void PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11DeviceContext* ctx);
 	void ActivateWorldspace(ID3D11Device* device, ID3D11DeviceContext* ctx, streamlod::WorldspaceId worldspaceId);
 	void UpdateEnableParentBitset(ID3D11DeviceContext* ctx, bool forceUpdate);
+	struct CellAttachState
+	{
+		float attachTime = 0.0f;
+		float readyTime = -1.0f; // <0 while waiting for live BSFadeNode 3D models to finish loading & fading in
+	};
+
+	struct ActiveCellFadeState
+	{
+		streamlod::ActiveCellGrid terrainCullGrid{};
+		CellFadeCB terrainFadeCB{};
+		streamlod::ActiveCellGrid depthObjectCullGrid{};
+		CellFadeCB depthObjectFadeCB{};
+		streamlod::ActiveCellGrid colorObjectCullGrid{};
+		CellFadeCB colorObjectFadeCB{};
+		bool anyObjectInAttachHandoff = false;
+	};
+
 	void BuildActiveCellFadeState(
 		const streamlod::ActiveCellGrid& liveGrid,
 		float nowTimer,
-		streamlod::ActiveCellGrid& outCullGrid,
-		CellFadeCB& outFadeCB);
+		ActiveCellFadeState& outState);
 
 	bool CreateQuadAndTestMeshResources(ID3D11Device* device);
 	bool CreatePipelineStates(ID3D11Device* device);
@@ -483,6 +499,7 @@ private:
 	// Shared D3D11 resources
 	std::unique_ptr<ConstantBuffer> renderParamsCB_;
 	std::unique_ptr<ConstantBuffer> cellFadeCB_;
+	std::unique_ptr<ConstantBuffer> terrainCellFadeCB_;
 	std::unique_ptr<ConstantBuffer> tree3DDrawParamsCB_;
 	std::unique_ptr<ConstantBuffer> prepassPerFrameCB_;
 	winrt::com_ptr<ID3D11Buffer> quadIndexBuf_;
@@ -557,7 +574,7 @@ private:
 	bool staticLodSuppressionReady_ = false;
 
 	// Smooth padded active-cell attach-overlap & detach fade tracking
-	std::unordered_map<int64_t, float> cellAttachTimes_;
+	std::unordered_map<int64_t, CellAttachState> cellAttachStates_;
 	std::unordered_map<int64_t, float> cellDetachTimes_;
 	bool cellAttachInitialized_ = false;
 	int32_t lastGridOriginX_ = 0;
@@ -584,8 +601,7 @@ private:
 	float prepassCrossFadeEnd_ = 0.0f;
 	streamlod::FrustumPlanes prepassFrustum_{};
 	streamlod::ActiveCellGrid prepassActiveGrid_{};
-	streamlod::ActiveCellGrid prepassCullGrid_{};
-	CellFadeCB prepassCellFadeCB_{};
+	ActiveCellFadeState prepassFadeState_{};
 	bool lastDepthPrepassActive_ = false;
 	bool lastPrepassUsedFallbackPerFrame_ = false;
 	bool prepassDiagLogged_ = false;
