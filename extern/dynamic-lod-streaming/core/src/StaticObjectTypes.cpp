@@ -128,6 +128,7 @@ namespace
         "meshes\\water\\",
         "meshes\\interface\\",
         "meshes\\loadscreenart\\",
+        "loadscreen",
         "meshes\\actors\\",
         "meshes\\weapons\\",
         "meshes\\armor\\",
@@ -195,11 +196,45 @@ namespace
     }
 
     // Small interior/prop directories excluded unless the plugin explicitly flagged HasDistantLOD / MNAM.
+    // Note: Bethesda places many large exterior structures under `meshes\clutter\` (Giant camps,
+    // campfires, stockades, statues, shrines, Sky Haven Temple exterior towers, carts, tents,
+    // Hagraven ritual sticks, mammoth bones), so we only exclude small/indoor clutter subcategories
+    // here and enforce exterior span thresholds on the remaining `clutter\` paths below.
     if (!hasExplicitLod)
     {
         static constexpr std::string_view kSoftExcludedSubstrings[] = {
-            "meshes\\clutter\\",
-            "\\clutter\\",
+            "\\clutter\\containers\\",
+            "\\clutter\\food\\",
+            "\\clutter\\ingredients\\",
+            "\\clutter\\potions\\",
+            "\\clutter\\books\\",
+            "\\clutter\\dishes\\",
+            "\\clutter\\silver\\",
+            "\\clutter\\gold\\",
+            "\\clutter\\soulgem\\",
+            "\\clutter\\jewelry\\",
+            "\\clutter\\candles\\",
+            "\\clutter\\upperclass\\",
+            "\\clutter\\lowerclass\\",
+            "\\clutter\\middleclass\\",
+            "\\clutter\\rugs\\",
+            "\\clutter\\carpets\\",
+            "\\clutter\\curtains\\",
+            "\\clutter\\paintings\\",
+            "\\clutter\\dining\\",
+            "\\clutter\\tavern\\",
+            "\\clutter\\alchemy\\",
+            "\\clutter\\enchanting\\",
+            "\\clutter\\blacksmith\\",
+            "\\clutter\\prison\\",
+            "\\clutter\\skeevernest\\",
+            "\\clutter\\eyeofmagnus\\",
+            "\\clutter\\blackpool\\",
+            "\\clutter\\nightingale\\",
+            "\\clutter\\pelts\\",
+            "\\clutter\\deadanimals\\",
+            "\\clutter\\dbhood\\",
+            "\\clutter\\weapons\\",
             "meshes\\furniture\\",
             "\\furniture\\",
             "meshes\\plants\\",
@@ -515,6 +550,40 @@ bool IsQualifyingStaticModel(
     {
         effectiveMinSpan = std::max(minSpan, 140.0f);
     }
+    else if (ContainsLower(lowerPath, "\\clutter\\") || lowerPath.starts_with("clutter\\"))
+    {
+        // Known exterior camp, fort, monument, and architectural clutter kits qualify at normal minSpan;
+        // miscellaneous clutter paths require a stricter 180u exterior span floor.
+        static constexpr std::string_view kExteriorClutterKits[] = {
+            "\\clutter\\giant\\",
+            "\\clutter\\stockade\\",
+            "\\clutter\\woodfires\\",
+            "\\clutter\\bones\\",
+            "\\clutter\\hagraven\\",
+            "\\clutter\\civilwar\\",
+            "\\clutter\\imperial\\",
+            "\\clutter\\tents\\",
+            "\\clutter\\carts\\",
+            "\\clutter\\statues\\",
+            "\\clutter\\mehrunes\\",
+            "\\clutter\\powershrines\\",
+            "\\architecture\\",
+            "\\dungeons\\"
+        };
+        bool isExteriorKit = false;
+        for (const std::string_view kit : kExteriorClutterKits)
+        {
+            if (ContainsLower(lowerPath, kit))
+            {
+                isExteriorKit = true;
+                break;
+            }
+        }
+        if (!isExteriorKit)
+        {
+            effectiveMinSpan = std::max(effectiveMinSpan, 180.0f);
+        }
+    }
 
     if (maxSpan < effectiveMinSpan)
     {
@@ -589,8 +658,12 @@ bool IsLandmarkStaticModel(
 
     // Never treat small ground clutter, loose rocks, furniture, plants, or debris as landmarks
     // (unless they already crossed the >= 650u world radius threshold above).
+    // Preserve architectural clutter kits (e.g. `Architecture\SkyHavenTemple\Clutter\*`) and `Clutter\Statues\*`.
+    const bool isArchOrStatueClutter =
+        ContainsLower(lowerPath, "\\architecture\\") ||
+        ContainsLower(lowerPath, "\\clutter\\statues\\") ||
+        ContainsLower(lowerPath, "\\clutter\\mehrunes\\");
     static constexpr std::string_view kNonLandmarkSubstrings[] = {
-        "\\clutter\\",
         "\\furniture\\",
         "\\plants\\",
         "\\flora\\",
@@ -611,6 +684,10 @@ bool IsLandmarkStaticModel(
         "grass",
         "weed"
     };
+    if (!isArchOrStatueClutter && ContainsLower(lowerPath, "\\clutter\\"))
+    {
+        return false;
+    }
     for (const std::string_view pat : kNonLandmarkSubstrings)
     {
         if (ContainsLower(lowerPath, pat))

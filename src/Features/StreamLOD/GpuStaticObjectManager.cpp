@@ -1741,8 +1741,16 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		return false;
 	}
 
-	// Optional M6 Seasons of Skyrim static form/EDID swap lookup table.
+	// Optional M6 Seasons of Skyrim static form/EDID swap lookup table + Winter dynamic snow.
 	const bool applySeasons = seasonCatalog && activeSeason != Season::Default && seasonCatalog->RuleCount() > 0u;
+	const bool applyWinterDynamicSnow =
+		activeSeason == Season::Winter &&
+		seasonCatalog &&
+		seasonCatalog->HasSnowOverSkyrimPlugin() &&
+		seasonCatalog->Config().IsWorldspaceEnabledForSeason(Season::Winter, ws->editorId);
+	std::uint32_t seasonSwappedStatics = 0u;
+	std::uint32_t seasonRemovedStatics = 0u;
+	std::uint32_t winterDynamicSnowStatics = 0u;
 	std::unordered_map<FormId, std::uint32_t> modelByFormId;
 	std::unordered_map<std::string, std::uint32_t> modelByEdid;
 	if (applySeasons) {
@@ -1759,6 +1767,26 @@ bool GpuStaticObjectManager::BeginWorldspace(
 			}
 		}
 	}
+
+	auto isWinterSnowExcludedMesh = [](std::string_view modelPath) {
+		std::string lo(modelPath.size(), '\0');
+		for (std::size_t i = 0u; i < modelPath.size(); ++i) {
+			const char c = modelPath[i];
+			lo[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+		}
+		return lo.find("campfire") != std::string::npos ||
+		       lo.find("woodfires") != std::string::npos ||
+		       lo.find("burning") != std::string::npos ||
+		       lo.find("fire") != std::string::npos ||
+		       lo.find("flame") != std::string::npos ||
+		       lo.find("brazier") != std::string::npos ||
+		       lo.find("water") != std::string::npos ||
+		       lo.find("ice") != std::string::npos ||
+		       lo.find("glacier") != std::string::npos ||
+		       lo.find("snow") != std::string::npos ||
+		       lo.find("banner") != std::string::npos ||
+		       lo.find("sign") != std::string::npos;
+	};
 
 	std::vector<GpuStaticInstanceData> instances;
 	instances.reserve(ws->staticPlacements.size());
@@ -1778,22 +1806,32 @@ bool GpuStaticObjectManager::BeginWorldspace(
 				continue;
 			}
 		}
+		bool seasonalSwapped = false;
 		if (applySeasons && pl.modelIndex < worldIndex.models.size()) {
 			const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
 			if (const auto sw = seasonCatalog->ResolveFormSwap(activeSeason, bm.baseFormId, bm.editorId, ws->editorId)) {
 				if (sw->remove) {
+					++seasonRemovedStatics;
 					continue;
 				}
 				if (sw->targetFormId != kInvalidFormId) {
 					if (auto it = modelByFormId.find(sw->targetFormId); it != modelByFormId.end()) {
-						pl.modelIndex = it->second;
+						if (it->second != pl.modelIndex) {
+							pl.modelIndex = it->second;
+							seasonalSwapped = true;
+							++seasonSwappedStatics;
+						}
 					}
 				} else if (!sw->targetEditorId.empty()) {
 					std::string lo = sw->targetEditorId;
 					std::transform(lo.begin(), lo.end(), lo.begin(),
 						[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
 					if (auto it = modelByEdid.find(lo); it != modelByEdid.end()) {
-						pl.modelIndex = it->second;
+						if (it->second != pl.modelIndex) {
+							pl.modelIndex = it->second;
+							seasonalSwapped = true;
+							++seasonSwappedStatics;
+						}
 					}
 				}
 			}
@@ -1834,6 +1872,12 @@ bool GpuStaticObjectManager::BeginWorldspace(
 				instFlags |= InstanceFlags::HasDistantLod;
 			}
 		}
+		if (applyWinterDynamicSnow && !seasonalSwapped &&
+			(instFlags & static_cast<std::uint32_t>(InstanceFlags::DirectionalSnow)) == 0u &&
+			!isDoor && !isWinterSnowExcludedMesh(model.modelPath)) {
+			instFlags |= InstanceFlags::DirectionalSnow;
+			++winterDynamicSnowStatics;
+		}
 
 		const std::uint32_t instIdx = static_cast<std::uint32_t>(instances.size());
 		const bool needsLivePoll =
@@ -1873,6 +1917,15 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		gpu.colorAndFade[2] = 1.0f;
 		gpu.colorAndFade[3] = 1.0f;
 		instances.push_back(gpu);
+	}
+
+	if (seasonSwappedStatics > 0u || seasonRemovedStatics > 0u || winterDynamicSnowStatics > 0u) {
+		logger::info(
+			"[StreamLOD] M6 Seasons ({}): static objects swapped={}, removed={}, winterDynamicSnow={}",
+			SeasonDisplayName(activeSeason),
+			seasonSwappedStatics,
+			seasonRemovedStatics,
+			winterDynamicSnowStatics);
 	}
 
 	if (instances.empty()) {

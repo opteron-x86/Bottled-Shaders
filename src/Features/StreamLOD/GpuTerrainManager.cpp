@@ -975,10 +975,25 @@ bool GpuTerrainManager::BeginWorldspace(
 			}
 
 			std::uint32_t swappedMats = 0u;
+			auto endsWithRmaos = [](std::string_view p) noexcept {
+				constexpr std::string_view kSuffix = "_rmaos.dds";
+				if (p.size() < kSuffix.size()) return false;
+				for (std::size_t i = 0u; i < kSuffix.size(); ++i) {
+					const char a = p[p.size() - kSuffix.size() + i];
+					const char al = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
+					if (al != kSuffix[i]) return false;
+				}
+				return true;
+			};
+			auto startsWithPbr = [](std::string_view p) {
+				const std::string norm = NormalizeVfsPath(p);
+				return norm.starts_with("textures\\pbr\\");
+			};
 			for (TerrainLayerMaterial& mat : atlasOpt->materials) {
 				auto itLt = worldIndex->landTextures.find(mat.landTextureFormId);
 				const std::string_view origEdid = (itLt != worldIndex->landTextures.end()) ? std::string_view(itLt->second.editorId) : std::string_view{};
-				const auto swap = seasonCatalog->ResolveFormSwap(activeSeason, mat.landTextureFormId, origEdid, wsEdid);
+				const auto swap = seasonCatalog->ResolveFormSwap(
+					activeSeason, mat.landTextureFormId, origEdid, wsEdid, SeasonFormCategory::LandTexture);
 				if (!swap || swap->remove) {
 					continue;
 				}
@@ -1005,14 +1020,20 @@ bool GpuTerrainManager::BeginWorldspace(
 				mat.landTextureFormId = targetLtexId;
 				mat.diffusePath = itTxst->second.diffusePath;
 				mat.normalPath = itTxst->second.normalPath;
-				mat.rmaosPath = itTxst->second.rmaosOrSpecPath;
+				mat.rmaosPath.clear();
 				mat.isTruePbr = false;
 				mat.roughnessScale = 1.0f;
 				mat.roughnessOffset = 0.0f;
+				if (!itTxst->second.rmaosOrSpecPath.empty() && endsWithRmaos(itTxst->second.rmaosOrSpecPath)) {
+					mat.rmaosPath = itTxst->second.rmaosOrSpecPath;
+					mat.isTruePbr = true;
+				}
 				if (pbrCatalog) {
 					if (const TruePbrRule* rule = pbrCatalog->Match(mat.diffusePath)) {
 						mat.isTruePbr = true;
-						if (!rule->diffusePath.empty()) mat.diffusePath = rule->diffusePath;
+						if (!rule->diffusePath.empty() && !startsWithPbr(mat.diffusePath)) {
+							mat.diffusePath = rule->diffusePath;
+						}
 						if (!rule->normalPath.empty()) mat.normalPath = rule->normalPath;
 						if (!rule->rmaosPath.empty()) mat.rmaosPath = rule->rmaosPath;
 						mat.roughnessScale = rule->roughnessScale;

@@ -328,7 +328,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 	}
 
 	const WorldspaceSection* ws = worldspaceOverride ? worldspaceOverride : worldIndex.FindWorldspace(worldspaceId);
-	if (!ws || ws->vfxPlacements.empty()) {
+	if (!ws || (ws->vfxPlacements.empty() && ws->staticPlacements.empty())) {
 		return false;
 	}
 
@@ -343,16 +343,35 @@ bool GpuDistantVfxManager::BeginWorldspace(
 	std::unordered_map<std::string, std::vector<PendingPlacement>> byPath;
 	std::unordered_map<std::string, ResolvedRule> ruleByPath;
 
-	for (const WorldPlacement& pl : ws->vfxPlacements) {
-		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) continue;
-		if (IsParkedOutOfWorldPlacement(*ws, pl.position)) continue;
+	auto isHybridFireVfxPath = [](std::string_view modelPath) {
+		std::string lo(modelPath.size(), '\0');
+		for (std::size_t i = 0u; i < modelPath.size(); ++i) {
+			const char c = modelPath[i];
+			lo[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+		}
+		if (lo.find("off.nif") != std::string::npos || lo.find("unlit") != std::string::npos) {
+			return false;
+		}
+		const bool burningCampfire =
+			(lo.find("campfire") != std::string::npos ||
+			 lo.find("bonfire") != std::string::npos ||
+			 lo.find("brazier") != std::string::npos) &&
+			(lo.find("burning") != std::string::npos || lo.find("lit") != std::string::npos);
+		return burningCampfire ||
+		       lo.find("slighthousefire") != std::string::npos ||
+		       lo.find("giantflame") != std::string::npos;
+	};
+
+	auto considerPlacement = [&](const WorldPlacement& pl) {
+		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) return;
+		if (IsParkedOutOfWorldPlacement(*ws, pl.position)) return;
 		const bool initDisabled = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u;
 		const bool isPersistent = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
-		if (initDisabled && pl.enableParentFormId == kInvalidFormId && !isPersistent) continue;
-		if (pl.modelIndex >= worldIndex.models.size()) continue;
+		if (initDisabled && pl.enableParentFormId == kInvalidFormId && !isPersistent) return;
+		if (pl.modelIndex >= worldIndex.models.size()) return;
 
 		const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
-		if (bm.modelPath.empty()) continue;
+		if (bm.modelPath.empty()) return;
 
 		ResolvedRule r{};
 		if (ruleCatalog && !ruleCatalog->Empty()) {
@@ -363,7 +382,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 			rq.formId = bm.baseFormId;
 			rq.kind = BaseFormKind::Vfx;
 			r = ruleCatalog->Evaluate(rq);
-			if (r.exclude.value_or(false)) continue;
+			if (r.exclude.value_or(false)) return;
 		}
 
 		float rad = 192.0f;
@@ -374,6 +393,19 @@ bool GpuDistantVfxManager::BeginWorldspace(
 		if (r.matchedRuleCount > 0u) {
 			ruleByPath[bm.modelPath] = r;
 		}
+	};
+
+	for (const WorldPlacement& pl : ws->vfxPlacements) {
+		considerPlacement(pl);
+	}
+
+	// Also pick up hybrid burning campfire/bonfire/lighthouse NIFs from `staticPlacements` so their
+	// opaque wood logs & stones render in StaticObject3D while their BSEffectShader flames render here!
+	for (const WorldPlacement& pl : ws->staticPlacements) {
+		if (pl.modelIndex >= worldIndex.models.size()) continue;
+		const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
+		if (bm.modelPath.empty() || !isHybridFireVfxPath(bm.modelPath)) continue;
+		considerPlacement(pl);
 	}
 
 	if (byPath.empty()) {

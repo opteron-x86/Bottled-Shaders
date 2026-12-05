@@ -154,7 +154,7 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		return vsout;
 	}
 	const float dist = sqrt(max(distSq, 1.0f));
-	const float nearFadeBand = isWaterSurface ? 3072.0f : 2048.0f;
+	const float nearFadeBand = isWaterSurface ? 3072.0f : 1536.0f;
 	const float nearFade = smoothstep(minDist, minDist + nearFadeBand, dist);
 	const float farFade = 1.0f - smoothstep(maxDist * 0.82f, maxDist, dist);
 	const float fadeDuration = max(ImpostorTuning.z, 0.01f);

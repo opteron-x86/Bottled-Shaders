@@ -26,6 +26,17 @@ namespace
     return s;
 }
 
+void StripUtf8Bom(std::string_view& text) noexcept
+{
+    if (text.size() >= 3u &&
+        static_cast<unsigned char>(text[0]) == 0xEFu &&
+        static_cast<unsigned char>(text[1]) == 0xBBu &&
+        static_cast<unsigned char>(text[2]) == 0xBFu)
+    {
+        text.remove_prefix(3u);
+    }
+}
+
 [[nodiscard]] std::string ToLowerAscii(std::string_view s)
 {
     std::string out(s.size(), '\0');
@@ -34,6 +45,17 @@ namespace
         out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
     }
     return out;
+}
+
+[[nodiscard]] bool EndsWithAscii(std::string_view s, std::string_view suffix) noexcept
+{
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+[[nodiscard]] std::string_view FilenameOfLower(std::string_view path) noexcept
+{
+    const std::size_t sep = path.find_last_of("\\/");
+    return (sep == std::string_view::npos) ? path : path.substr(sep + 1u);
 }
 
 [[nodiscard]] std::vector<std::string_view> SplitChar(std::string_view s, char delim)
@@ -52,6 +74,44 @@ namespace
         start = pos + 1u;
     }
     return out;
+}
+
+[[nodiscard]] bool ParseIntDecimal(std::string_view token, int& outVal) noexcept
+{
+    token = TrimAscii(token);
+    if (token.empty())
+    {
+        return false;
+    }
+    int val = 0;
+    const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val, 10);
+    if (ec != std::errc{} || ptr != token.data() + token.size())
+    {
+        return false;
+    }
+    outVal = val;
+    return true;
+}
+
+[[nodiscard]] bool ParseBoolToken(std::string_view token, bool& outVal) noexcept
+{
+    token = TrimAscii(token);
+    if (token.empty())
+    {
+        return false;
+    }
+    const std::string lower = ToLowerAscii(token);
+    if (lower == "true" || lower == "1" || lower == "yes" || lower == "on")
+    {
+        outVal = true;
+        return true;
+    }
+    if (lower == "false" || lower == "0" || lower == "no" || lower == "off")
+    {
+        outVal = false;
+        return true;
+    }
+    return false;
 }
 
 [[nodiscard]] bool ParseHexU32(std::string_view token, std::uint32_t& outVal) noexcept
@@ -97,15 +157,45 @@ namespace
     return std::nullopt;
 }
 
-[[nodiscard]] bool IsSwapCategoryKeyword(std::string_view lowerToken) noexcept
+[[nodiscard]] std::optional<SeasonFormCategory> ParseSwapCategoryKeyword(std::string_view lowerToken) noexcept
 {
-    return lowerToken == "forms" ||
-           lowerToken == "ltex" ||
-           lowerToken == "landtextures" ||
-           lowerToken == "trees" ||
-           lowerToken == "statics" ||
-           lowerToken == "objects" ||
-           lowerToken == "references";
+    if (lowerToken == "ltex" || lowerToken == "landtextures" || lowerToken == "land textures")
+    {
+        return SeasonFormCategory::LandTexture;
+    }
+    if (lowerToken == "statics")
+    {
+        return SeasonFormCategory::Static;
+    }
+    if (lowerToken == "movablestatics" || lowerToken == "movable statics")
+    {
+        return SeasonFormCategory::MovableStatic;
+    }
+    if (lowerToken == "activators")
+    {
+        return SeasonFormCategory::Activator;
+    }
+    if (lowerToken == "furniture")
+    {
+        return SeasonFormCategory::Furniture;
+    }
+    if (lowerToken == "trees")
+    {
+        return SeasonFormCategory::Tree;
+    }
+    if (lowerToken == "flora")
+    {
+        return SeasonFormCategory::Flora;
+    }
+    if (lowerToken == "visualeffects" || lowerToken == "visual effects")
+    {
+        return SeasonFormCategory::VisualEffect;
+    }
+    if (lowerToken == "forms" || lowerToken == "objects" || lowerToken == "references")
+    {
+        return SeasonFormCategory::Any;
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] bool IsNumericOrChanceField(std::string_view token) noexcept
@@ -257,77 +347,396 @@ void AppendWorldspaceFilterList(
         }
     }
 }
+
+[[nodiscard]] int MapSkyrimMonthNameToIndex(std::string_view lowerKey) noexcept
+{
+    if (lowerKey == "morning star") return 0;
+    if (lowerKey == "sun's dawn" || lowerKey == "suns dawn") return 1;
+    if (lowerKey == "first seed") return 2;
+    if (lowerKey == "rain's hand" || lowerKey == "rains hand") return 3;
+    if (lowerKey == "second seed") return 4;
+    if (lowerKey == "mid year") return 5;
+    if (lowerKey == "sun's height" || lowerKey == "suns height") return 6;
+    if (lowerKey == "last seed") return 7;
+    if (lowerKey == "hearthfire") return 8;
+    if (lowerKey == "frost fall" || lowerKey == "frostfall") return 9;
+    if (lowerKey == "sun's dusk" || lowerKey == "suns dusk") return 10;
+    if (lowerKey == "evening star") return 11;
+    return -1;
+}
+
+[[nodiscard]] bool ShouldSkipCategoryForAutoWin(const SeasonConfig& cfg, SeasonFormCategory cat) noexcept
+{
+    switch (cat)
+    {
+        case SeasonFormCategory::LandTexture:
+            return cfg.skipAutoLandTextures;
+        case SeasonFormCategory::Activator:
+            return cfg.skipAutoActivators;
+        case SeasonFormCategory::Furniture:
+            return cfg.skipAutoFurniture;
+        case SeasonFormCategory::MovableStatic:
+            return cfg.skipAutoMovableStatics;
+        case SeasonFormCategory::Static:
+            return cfg.skipAutoStatics;
+        case SeasonFormCategory::Tree:
+            return cfg.skipAutoTrees;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool IsCategoryEnabledInSeasonConfig(
+    const SeasonConfig& cfg,
+    Season season,
+    SeasonFormCategory cat) noexcept
+{
+    if (!cfg.configFound || season == Season::Default)
+    {
+        return true;
+    }
+    const auto& ps = cfg.perSeason[static_cast<std::size_t>(season)];
+    switch (cat)
+    {
+        case SeasonFormCategory::Static:
+            return ps.enableStatics;
+        case SeasonFormCategory::Tree:
+            return ps.enableTrees;
+        case SeasonFormCategory::MovableStatic:
+            return ps.enableMovableStatics;
+        case SeasonFormCategory::Activator:
+            return ps.enableActivators;
+        case SeasonFormCategory::Furniture:
+            return ps.enableFurniture;
+        default:
+            return true;
+    }
+}
 } // namespace
+
+bool SeasonConfig::IsWorldspaceEnabledForSeason(Season season, std::string_view worldspaceEdid) const
+{
+    if (season == Season::Default)
+    {
+        return false;
+    }
+    const auto& list = perSeason[static_cast<std::size_t>(season)].worldspacesLower;
+    if (list.empty() || worldspaceEdid.empty())
+    {
+        return true;
+    }
+    const std::string wsLower = ToLowerAscii(worldspaceEdid);
+    return std::find(list.begin(), list.end(), wsLower) != list.end();
+}
+
+void SeasonSwapCatalog::ParseConfigIni(std::string_view text)
+{
+    StripUtf8Bom(text);
+    config_.configFound = true;
+
+    enum class ConfigSection : std::uint8_t
+    {
+        None = 0,
+        Settings = 1,
+        Season = 2,
+    };
+
+    ConfigSection curSec = ConfigSection::None;
+    Season curSeason = Season::Default;
+
+    std::size_t pos = 0u;
+    while (pos < text.size())
+    {
+        const std::size_t nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? text.size() : nl + 1u;
+
+        const std::size_t semi = line.find(';');
+        const std::size_t hash = line.find('#');
+        const std::size_t commentPos = std::min(semi, hash);
+        if (commentPos != std::string_view::npos)
+        {
+            line = line.substr(0u, commentPos);
+        }
+
+        line = TrimAscii(line);
+        if (line.empty())
+        {
+            continue;
+        }
+
+        if (line.front() == '[' && line.back() == ']')
+        {
+            const std::string lowerHeader = ToLowerAscii(TrimAscii(line.substr(1u, line.size() - 2u)));
+            if (lowerHeader == "settings")
+            {
+                curSec = ConfigSection::Settings;
+                curSeason = Season::Default;
+            }
+            else if (const auto s = ParseSeasonToken(lowerHeader); s && *s != Season::Default)
+            {
+                curSec = ConfigSection::Season;
+                curSeason = *s;
+            }
+            else
+            {
+                curSec = ConfigSection::None;
+                curSeason = Season::Default;
+            }
+            continue;
+        }
+
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos)
+        {
+            continue;
+        }
+
+        const std::string keyLower = ToLowerAscii(TrimAscii(line.substr(0u, eq)));
+        const std::string_view valRaw = TrimAscii(line.substr(eq + 1u));
+
+        if (curSec == ConfigSection::Settings)
+        {
+            int iv = 0;
+            if (keyLower == "season type")
+            {
+                if (ParseIntDecimal(valRaw, iv))
+                {
+                    config_.seasonType = std::clamp(iv, 0, 5);
+                }
+            }
+            else if (const int monthIdx = MapSkyrimMonthNameToIndex(keyLower); monthIdx >= 0)
+            {
+                if (ParseIntDecimal(valRaw, iv))
+                {
+                    config_.monthSeasons[static_cast<std::size_t>(monthIdx)] = SeasonFromPo3Enum(iv);
+                }
+            }
+        }
+        else if (curSec == ConfigSection::Season && curSeason != Season::Default)
+        {
+            auto& ps = config_.perSeason[static_cast<std::size_t>(curSeason)];
+            bool bv = false;
+            if (keyLower == "worldspaces")
+            {
+                ps.worldspacesLower.clear();
+                for (std::string_view part : SplitChar(valRaw, '|'))
+                {
+                    for (std::string_view item : SplitChar(part, ','))
+                    {
+                        item = TrimAscii(item);
+                        if (item.empty()) continue;
+                        std::string lo = ToLowerAscii(item);
+                        if (lo == "all" || lo == "*") continue;
+                        if (std::find(ps.worldspacesLower.begin(), ps.worldspacesLower.end(), lo) == ps.worldspacesLower.end())
+                        {
+                            ps.worldspacesLower.push_back(std::move(lo));
+                        }
+                    }
+                }
+            }
+            else if (keyLower == "statics" && ParseBoolToken(valRaw, bv))
+            {
+                ps.enableStatics = bv;
+            }
+            else if (keyLower == "trees" && ParseBoolToken(valRaw, bv))
+            {
+                ps.enableTrees = bv;
+            }
+            else if ((keyLower == "movable statics" || keyLower == "movablestatics") && ParseBoolToken(valRaw, bv))
+            {
+                ps.enableMovableStatics = bv;
+            }
+            else if (keyLower == "activators" && ParseBoolToken(valRaw, bv))
+            {
+                ps.enableActivators = bv;
+            }
+            else if (keyLower == "furniture" && ParseBoolToken(valRaw, bv))
+            {
+                ps.enableFurniture = bv;
+            }
+            else if (curSeason == Season::Winter)
+            {
+                if (keyLower == "ignore auto generated win formswap" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.ignoreAutoGeneratedWinFormSwap = bv;
+                }
+                else if (keyLower == "skip land textures" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoLandTextures = bv;
+                }
+                else if (keyLower == "skip activator" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoActivators = bv;
+                }
+                else if (keyLower == "skip furniture" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoFurniture = bv;
+                }
+                else if (keyLower == "skip movable statics" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoMovableStatics = bv;
+                }
+                else if (keyLower == "skip statics" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoStatics = bv;
+                }
+                else if (keyLower == "skip tree" && ParseBoolToken(valRaw, bv))
+                {
+                    config_.skipAutoTrees = bv;
+                }
+            }
+        }
+    }
+}
 
 SeasonSwapCatalog SeasonSwapCatalog::LoadFromVfs(
     const VirtualFileSystem& vfs,
     std::span<const PluginSlot> loadOrder)
 {
     SeasonSwapCatalog catalog;
+
+    // Detect `SnowOverSkyrim.esp` in the active load order so Winter can match
+    // po3_SeasonsOfSkyrim's dynamic directional snow shader behavior.
+    for (const PluginSlot& slot : loadOrder)
+    {
+        if (ToLowerAscii(slot.name) == "snowoverskyrim.esp")
+        {
+            catalog.hasSnowOverSkyrimPlugin_ = true;
+            break;
+        }
+    }
+
+    // 1. Parse official `Data\SKSE\Plugins\po3_SeasonsOfSkyrim.ini` configuration first.
+    if (const auto cfgBytes = vfs.ReadFile("skse\\plugins\\po3_seasonsofskyrim.ini"))
+    {
+        const std::string_view cfgText(reinterpret_cast<const char*>(cfgBytes->data()), cfgBytes->size());
+        catalog.ParseConfigIni(cfgText);
+    }
+
+    struct SwapFileEntry
+    {
+        std::string path;
+        Season fileSeason = Season::Default;
+        bool isAutoWin = false;
+        bool countOnlyIfRulesAdded = false;
+    };
+
     std::unordered_set<std::string> seen;
-    std::vector<std::string> iniPaths;
+    std::vector<SwapFileEntry> autoWinFiles;
+    std::vector<SwapFileEntry> modSeasonFiles;
+    std::vector<SwapFileEntry> legacyFiles;
 
-    auto addUnique = [&](std::string p) {
-        if (!p.empty() && seen.insert(p).second)
+    auto addFile = [&](std::vector<SwapFileEntry>& bucket, SwapFileEntry entry) {
+        if (!entry.path.empty() && seen.insert(entry.path).second)
         {
-            iniPaths.push_back(std::move(p));
+            bucket.push_back(std::move(entry));
         }
     };
 
-    // 1. Standard top-level `Data\*_SEASONS.ini` files (fast non-recursive root scan).
-    for (std::string& p : vfs.EnumerateRootFiles("_seasons.ini"))
+    // 2. Official `po3_SeasonsOfSkyrim` swap directory: `Data\Seasons\*_{WIN,SPR,SUM,AUT}.ini`
+    //    (plus `MainFormSwap_WIN.ini`, loaded first so mod INIs override auto-generated swaps).
+    for (std::string& p : vfs.EnumerateFiles("seasons", ".ini"))
     {
-        addUnique(std::move(p));
-    }
+        const std::string lower = ToLowerAscii(p);
+        const std::string_view fname = FilenameOfLower(lower);
 
-    // 2. Optional `Data\Seasons\*_SEASONS.ini` subdirectory.
-    for (std::string& p : vfs.EnumerateFiles("seasons", "_seasons.ini"))
-    {
-        addUnique(std::move(p));
-    }
-
-    // 3. Explicit `po3_SeasonsOfSkyrim.ini` / `po3_Seasons.ini` paths (if present).
-    static constexpr std::string_view kExplicitCandidates[] = {
-        "po3_seasonsofskyrim.ini",
-        "po3_seasons.ini",
-        "skse\\plugins\\po3_seasonsofskyrim.ini",
-    };
-    for (const std::string_view candidate : kExplicitCandidates)
-    {
-        if (vfs.Exists(candidate))
-        {
-            addUnique(std::string(candidate));
-        }
-    }
-
-    std::sort(iniPaths.begin(), iniPaths.end());
-
-    for (const std::string& path : iniPaths)
-    {
-        const auto bytes = vfs.ReadFile(path);
-        if (!bytes)
+        if (fname == "serialization.ini" || EndsWithAscii(fname, "_snow.ini"))
         {
             continue;
         }
-        const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-        catalog.ParseIni(text, loadOrder);
-        ++catalog.filesParsed_;
+
+        if (fname == "mainformswap_win.ini")
+        {
+            if (!catalog.config_.ignoreAutoGeneratedWinFormSwap)
+            {
+                addFile(autoWinFiles, { std::move(p), Season::Winter, true, false });
+            }
+        }
+        else if (EndsWithAscii(fname, "_win.ini"))
+        {
+            addFile(modSeasonFiles, { std::move(p), Season::Winter, false, false });
+        }
+        else if (EndsWithAscii(fname, "_spr.ini"))
+        {
+            addFile(modSeasonFiles, { std::move(p), Season::Spring, false, false });
+        }
+        else if (EndsWithAscii(fname, "_sum.ini"))
+        {
+            addFile(modSeasonFiles, { std::move(p), Season::Summer, false, false });
+        }
+        else if (EndsWithAscii(fname, "_aut.ini"))
+        {
+            addFile(modSeasonFiles, { std::move(p), Season::Autumn, false, false });
+        }
+        else if (EndsWithAscii(fname, "_seasons.ini"))
+        {
+            addFile(legacyFiles, { std::move(p), Season::Default, false, false });
+        }
     }
+
+    // 3. Legacy / custom top-level `Data\*_SEASONS.ini` and root `po3_Seasons*.ini`.
+    for (std::string& p : vfs.EnumerateRootFiles("_seasons.ini"))
+    {
+        addFile(legacyFiles, { std::move(p), Season::Default, false, false });
+    }
+    static constexpr std::string_view kLegacyRootCandidates[] = {
+        "po3_seasonsofskyrim.ini",
+        "po3_seasons.ini",
+    };
+    for (const std::string_view candidate : kLegacyRootCandidates)
+    {
+        if (vfs.Exists(candidate))
+        {
+            addFile(legacyFiles, { std::string(candidate), Season::Default, false, true });
+        }
+    }
+
+    auto sortByPath = [](std::vector<SwapFileEntry>& v) {
+        std::sort(v.begin(), v.end(), [](const SwapFileEntry& a, const SwapFileEntry& b) {
+            return a.path < b.path;
+        });
+    };
+    sortByPath(autoWinFiles);
+    sortByPath(modSeasonFiles);
+    sortByPath(legacyFiles);
+
+    auto processBucket = [&](const std::vector<SwapFileEntry>& bucket) {
+        for (const SwapFileEntry& entry : bucket)
+        {
+            const auto bytes = vfs.ReadFile(entry.path);
+            if (!bytes)
+            {
+                continue;
+            }
+            const std::string_view text(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+            const std::size_t rulesBefore = catalog.rules_.size();
+
+            const bool useCfgWs = (entry.fileSeason != Season::Default && catalog.config_.configFound);
+            catalog.ParseIni(text, loadOrder, entry.fileSeason, useCfgWs, entry.isAutoWin);
+            if (!entry.countOnlyIfRulesAdded || catalog.rules_.size() > rulesBefore)
+            {
+                ++catalog.filesParsed_;
+            }
+        }
+    };
+
+    // Priority order: auto-generated WIN base first -> mod-authored seasonal INIs -> legacy INIs.
+    processBucket(autoWinFiles);
+    processBucket(modSeasonFiles);
+    processBucket(legacyFiles);
 
     return catalog;
 }
 
 void SeasonSwapCatalog::ParseIni(
     std::string_view text,
-    std::span<const PluginSlot> loadOrder)
+    std::span<const PluginSlot> loadOrder,
+    Season defaultSeason,
+    bool useConfigWorldspaces,
+    bool isAutoGeneratedWin)
 {
-    if (text.size() >= 3u &&
-        static_cast<unsigned char>(text[0]) == 0xEFu &&
-        static_cast<unsigned char>(text[1]) == 0xBBu &&
-        static_cast<unsigned char>(text[2]) == 0xBFu)
-    {
-        text.remove_prefix(3u);
-    }
+    StripUtf8Bom(text);
 
     std::unordered_map<std::string, const PluginSlot*> pluginByLowerName;
     const bool hasLoadOrder = !loadOrder.empty();
@@ -342,7 +751,9 @@ void SeasonSwapCatalog::ParseIni(
 
     bool inSwapSection = false;
     Season sectionSeason = Season::Default;
+    SeasonFormCategory sectionCategory = SeasonFormCategory::Any;
     bool sectionWildcardSeason = false;
+    bool sectionSkipByConfig = false;
     std::vector<std::string> sectionIncWs;
     std::vector<std::string> sectionExcWs;
 
@@ -374,7 +785,9 @@ void SeasonSwapCatalog::ParseIni(
             const std::string_view header = TrimAscii(line.substr(1u, line.size() - 2u));
             inSwapSection = false;
             sectionSeason = Season::Default;
+            sectionCategory = SeasonFormCategory::Any;
             sectionWildcardSeason = false;
+            sectionSkipByConfig = false;
             sectionIncWs.clear();
             sectionExcWs.clear();
 
@@ -391,8 +804,9 @@ void SeasonSwapCatalog::ParseIni(
                     sectionSeason = *parsedSeason;
                     sawSeason = true;
                 }
-                else if (IsSwapCategoryKeyword(lower))
+                else if (const auto parsedCat = ParseSwapCategoryKeyword(lower))
                 {
+                    sectionCategory = *parsedCat;
                     sawCategory = true;
                 }
                 else if (sawSeason || sawCategory)
@@ -409,19 +823,46 @@ void SeasonSwapCatalog::ParseIni(
             else if (sawCategory)
             {
                 inSwapSection = true;
-                sectionWildcardSeason = true;
+                if (defaultSeason != Season::Default)
+                {
+                    // Official `Data\Seasons\*_{WIN,SPR,SUM,AUT}.ini`: filename suffix defines season!
+                    sectionSeason = defaultSeason;
+                    sectionWildcardSeason = false;
+                }
+                else
+                {
+                    sectionWildcardSeason = true;
+                }
+            }
+
+            if (inSwapSection)
+            {
+                if (isAutoGeneratedWin && ShouldSkipCategoryForAutoWin(config_, sectionCategory))
+                {
+                    sectionSkipByConfig = true;
+                }
+                else if (!sectionWildcardSeason && !IsCategoryEnabledInSeasonConfig(config_, sectionSeason, sectionCategory))
+                {
+                    sectionSkipByConfig = true;
+                }
             }
             continue;
         }
 
-        if (!inSwapSection)
+        if (!inSwapSection || sectionSkipByConfig)
         {
             continue;
         }
 
         // Swap rules require at least one '|' delimiter (`Source|Target...`).
-        // Key=Value INI settings lines inside season sections are safely ignored.
-        if (line.find('|') == std::string_view::npos)
+        // Key=Value INI settings lines (e.g. `Worldspaces = Tamriel|WhiterunWorld`) MUST be ignored!
+        const std::size_t firstPipe = line.find('|');
+        if (firstPipe == std::string_view::npos)
+        {
+            continue;
+        }
+        const std::size_t firstEq = line.find('=');
+        if (firstEq != std::string_view::npos && firstEq < firstPipe)
         {
             continue;
         }
@@ -457,6 +898,7 @@ void SeasonSwapCatalog::ParseIni(
 
         Rule rule{};
         rule.season = sectionSeason;
+        rule.category = sectionCategory;
         rule.wildcardSeason = sectionWildcardSeason;
         rule.sourceFormId = (src.kind == ParsedToken::Kind::FormId) ? src.formId : kInvalidFormId;
         rule.sourceEdidLower = (src.kind == ParsedToken::Kind::EditorId) ? src.editorIdLower : std::string{};
@@ -491,10 +933,17 @@ void SeasonSwapCatalog::ParseIni(
                 rule.season = *inlineSeason;
                 rule.wildcardSeason = false;
             }
-            else if (!IsSwapCategoryKeyword(extraLower))
+            else if (!ParseSwapCategoryKeyword(extraLower).has_value())
             {
                 AppendWorldspaceFilterList(extra, rule.includeWorldspacesLower, rule.excludeWorldspacesLower);
             }
+        }
+
+        // If the file came from `Data\Seasons\*_{WIN,SPR,SUM,AUT}.ini` and the rule did not specify its
+        // own worldspace include filter, enforce `po3_SeasonsOfSkyrim.ini` `[Season] Worldspaces = ...`.
+        if (rule.includeWorldspacesLower.empty() && useConfigWorldspaces)
+        {
+            rule.useConfigWorldspaces = true;
         }
 
         const std::size_t ruleIdx = rules_.size();
@@ -514,7 +963,8 @@ std::optional<SeasonSwapTarget> SeasonSwapCatalog::ResolveFormSwap(
     Season season,
     FormId origForm,
     std::string_view origEdid,
-    std::string_view worldspaceEdid) const
+    std::string_view worldspaceEdid,
+    SeasonFormCategory categoryFilter) const
 {
     if (rules_.empty())
     {
@@ -530,6 +980,14 @@ std::optional<SeasonSwapTarget> SeasonSwapCatalog::ResolveFormSwap(
 
     auto considerIndex = [&](std::size_t idx) {
         const Rule& r = rules_[idx];
+
+        // 0. Optional category filter
+        if (categoryFilter != SeasonFormCategory::Any &&
+            r.category != SeasonFormCategory::Any &&
+            r.category != categoryFilter)
+        {
+            return;
+        }
 
         // 1. Season match check
         int seasonSpec = -1;
@@ -575,6 +1033,13 @@ std::optional<SeasonSwapTarget> SeasonSwapCatalog::ResolveFormSwap(
             }
             wsSpec = 1; // Worldspace-specific rule takes precedence over global rule
         }
+        else if (r.useConfigWorldspaces)
+        {
+            if (!config_.IsWorldspaceEnabledForSeason(season, wsLower))
+            {
+                return;
+            }
+        }
 
         const bool isBetter =
             (!bestRule) ||
@@ -619,18 +1084,68 @@ std::optional<SeasonSwapTarget> SeasonSwapCatalog::ResolveFormSwap(
     return bestRule->target;
 }
 
+SeasonCatalogStats SeasonSwapCatalog::ComputeStats() const noexcept
+{
+    SeasonCatalogStats s{};
+    for (const Rule& r : rules_)
+    {
+        switch (r.category)
+        {
+            case SeasonFormCategory::LandTexture:
+                ++s.landTextureRules;
+                break;
+            case SeasonFormCategory::Static:
+            case SeasonFormCategory::MovableStatic:
+            case SeasonFormCategory::Activator:
+            case SeasonFormCategory::Furniture:
+                ++s.staticRules;
+                break;
+            case SeasonFormCategory::Tree:
+            case SeasonFormCategory::Flora:
+                ++s.treeRules;
+                break;
+            default:
+                ++s.otherRules;
+                break;
+        }
+        switch (r.season)
+        {
+            case Season::Winter:
+                ++s.winterRules;
+                break;
+            case Season::Spring:
+                ++s.springRules;
+                break;
+            case Season::Summer:
+                ++s.summerRules;
+                break;
+            case Season::Autumn:
+                ++s.autumnRules;
+                break;
+            default:
+                break;
+        }
+    }
+    return s;
+}
+
 ContentHash SeasonSwapCatalog::ComputeFingerprint() const
 {
     ContentHasher hasher;
     hasher.UpdateU32(0x53535750u); // 'SSWP'
-    hasher.UpdateU32(1u);
+    hasher.UpdateU32(2u);
+    hasher.UpdateU32(static_cast<std::uint32_t>(config_.configFound ? 1u : 0u) |
+                     (hasSnowOverSkyrimPlugin_ ? 2u : 0u) |
+                     (static_cast<std::uint32_t>(config_.seasonType & 0xFF) << 8u));
     hasher.UpdateU64(static_cast<std::uint64_t>(rules_.size()));
     for (const Rule& r : rules_)
     {
         hasher.UpdateU32(
             static_cast<std::uint32_t>(r.season) |
+            (static_cast<std::uint32_t>(r.category) << 4u) |
             (r.wildcardSeason ? (1u << 8u) : 0u) |
-            (r.target.remove ? (1u << 9u) : 0u));
+            (r.target.remove ? (1u << 9u) : 0u) |
+            (r.useConfigWorldspaces ? (1u << 10u) : 0u));
         hasher.UpdateU32(r.sourceFormId);
         hasher.UpdateU32(static_cast<std::uint32_t>(r.sourceEdidLower.size()));
         hasher.Update(r.sourceEdidLower);

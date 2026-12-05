@@ -180,7 +180,7 @@ class WorldIndex
 {
 public:
     static constexpr std::uint32_t kMagic = 0x58494C53u; // 'SLIX'
-    static constexpr std::uint32_t kFormatVersion = 4u;
+    static constexpr std::uint32_t kFormatVersion = 5u;
 
     ContentHash loadOrderFingerprint{};
     std::vector<IndexedBaseModel> models;

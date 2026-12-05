@@ -1853,11 +1853,45 @@ void StreamLOD::DrawWorldAndEffectsTab()
 							  "Automatically swaps seasonal trees, snowy ground, and props to match Seasons of Skyrim's active season."));
 	}
 	if (settings.EnableSeasonsOfSkyrim) {
-		const char* seasonItems[] = { "Auto (Skyrim Calendar)", "Spring", "Summer", "Autumn", "Winter" };
+		const char* seasonItems[] = { "Auto (Seasons of Skyrim / Calendar)", "Spring", "Summer", "Autumn", "Winter" };
 		int seasonIdx = static_cast<int>(std::min(settings.SeasonOverride, 4u));
 		if (ImGui::Combo(T(TKEY("season_override"), "Season Selection"), &seasonIdx, seasonItems, 5)) {
 			settings.SeasonOverride = static_cast<uint32_t>(seasonIdx);
 			worldspaceDirty_ = true;
+		}
+
+		std::shared_ptr<WorldDataBundle> bundleSnap;
+		{
+			std::scoped_lock lk(worldDataMutex_);
+			bundleSnap = worldData_;
+		}
+		if (bundleSnap) {
+			if (bundleSnap->seasonRulesLoaded > 0u) {
+				ImGui::TextDisabled("Active: %s | %u swaps from %u file(s) (%zu terrain, %zu objects, %zu trees)%s",
+					std::string(streamlod::SeasonDisplayName(activeSeason_)).c_str(),
+					bundleSnap->seasonRulesLoaded,
+					bundleSnap->seasonRuleFiles,
+					bundleSnap->seasonStats.landTextureRules,
+					bundleSnap->seasonStats.staticRules,
+					bundleSnap->seasonStats.treeRules,
+					bundleSnap->seasonHasSnowPlugin ? " + SnowOverSkyrim" : "");
+			} else {
+				ImGui::TextDisabled("No seasonal swap INIs found in Data\\Seasons\\ (launch once with Seasons of Skyrim SKSE to generate MainFormSwap_WIN.ini).");
+			}
+			if (settings.SeasonOverride != 0u) {
+				ImGui::TextWrapped("Manual selection overrides Dynamic LOD only. Active cells follow Seasons of Skyrim (change in-game month + enter/exit an interior, or set Season Type in po3_SeasonsOfSkyrim.ini).");
+			} else if (bundleSnap->seasonConfigFound) {
+				const char* modeDesc = "Calendar";
+				switch (bundleSnap->seasonConfigType) {
+					case 0: modeDesc = "Disabled"; break;
+					case 1: modeDesc = "Permanent Winter"; break;
+					case 2: modeDesc = "Permanent Spring"; break;
+					case 3: modeDesc = "Permanent Summer"; break;
+					case 4: modeDesc = "Permanent Autumn"; break;
+					default: modeDesc = "Calendar"; break;
+				}
+				ImGui::TextDisabled("po3_SeasonsOfSkyrim.ini: Season Type = %d (%s)", bundleSnap->seasonConfigType, modeDesc);
+			}
 		}
 	}
 
@@ -2713,6 +2747,10 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 			bundle->customRulesLoaded = ruleStats.rulesLoaded;
 			bundle->seasonRuleFiles = static_cast<uint32_t>(bundle->seasonCatalog->FilesParsed());
 			bundle->seasonRulesLoaded = static_cast<uint32_t>(bundle->seasonCatalog->RuleCount());
+			bundle->seasonStats = bundle->seasonCatalog->ComputeStats();
+			bundle->seasonConfigFound = bundle->seasonCatalog->Config().configFound;
+			bundle->seasonConfigType = bundle->seasonCatalog->Config().seasonType;
+			bundle->seasonHasSnowPlugin = bundle->seasonCatalog->HasSnowOverSkyrimPlugin();
 			bundle->loadMilliseconds = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
 			{
@@ -2750,7 +2788,7 @@ void StreamLOD::StartAsyncWorldDiscovery(bool forceRescan)
 	});
 }
 
-streamlod::Season StreamLOD::ComputeDesiredSeason() const noexcept
+streamlod::Season StreamLOD::ComputeDesiredSeason(const streamlod::SeasonConfig* seasonCfg) const noexcept
 {
 	if (!settings.EnableSeasonsOfSkyrim) {
 		return streamlod::Season::Default;
@@ -2759,10 +2797,8 @@ streamlod::Season StreamLOD::ComputeDesiredSeason() const noexcept
 		return static_cast<streamlod::Season>(settings.SeasonOverride);
 	}
 	const int month = streamlod::host::QuerySkyrimCalendarMonth();
-	if (month >= 0 && month <= 11) {
-		return streamlod::SeasonFromSkyrimMonth(static_cast<uint32_t>(month));
-	}
-	return streamlod::Season::Default;
+	const streamlod::SeasonConfig& cfg = seasonCfg ? *seasonCfg : cachedSeasonConfig_;
+	return cfg.ResolveAutoSeason(month);
 }
 
 void StreamLOD::SyncTerrainShadowsAndGrassAfterAtlasReady(ID3D11Device* device)
@@ -2966,16 +3002,22 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 	if (currentWs == streamlod::kInvalidFormId) {
 		return;
 	}
+	std::shared_ptr<WorldDataBundle> bundleSnap;
+	{
+		std::scoped_lock lk(worldDataMutex_);
+		bundleSnap = worldData_;
+	}
+	if (bundleSnap && bundleSnap->seasonCatalog &&
+		cachedSeasonConfigSource_ != bundleSnap->seasonCatalog.get()) {
+		cachedSeasonConfig_ = bundleSnap->seasonCatalog->Config();
+		cachedSeasonConfigSource_ = bundleSnap->seasonCatalog.get();
+	}
+
 	const streamlod::Season desiredSeason = ComputeDesiredSeason();
 	if (currentWs == activeWorldspaceId_ &&
 		desiredSeason != activeSeason_ &&
 		settings.EnableSeasonsOfSkyrim) {
-		std::shared_ptr<WorldDataBundle> bCheck;
-		{
-			std::scoped_lock lk(worldDataMutex_);
-			bCheck = worldData_;
-		}
-		if (bCheck && bCheck->seasonCatalog && bCheck->seasonCatalog->RuleCount() > 0u) {
+		if (bundleSnap && bundleSnap->seasonCatalog && bundleSnap->seasonCatalog->RuleCount() > 0u) {
 			worldspaceDirty_ = true;
 		} else {
 			activeSeason_ = desiredSeason;
@@ -3182,7 +3224,11 @@ void StreamLOD::ActivateWorldspace(
 	}
 
 	activeWorldspaceName_ = rawWs->editorId;
-	activeSeason_ = ComputeDesiredSeason();
+	if (bundle->seasonCatalog) {
+		cachedSeasonConfig_ = bundle->seasonCatalog->Config();
+		cachedSeasonConfigSource_ = bundle->seasonCatalog.get();
+	}
+	activeSeason_ = ComputeDesiredSeason(bundle->seasonCatalog ? &bundle->seasonCatalog->Config() : nullptr);
 	terrainShadowsFedAtlasGen_ = 0u;
 	grassInitializedAtlasGen_ = 0u;
 	terrainShadowsLiveActive_ = false;
@@ -3227,6 +3273,8 @@ void StreamLOD::ActivateWorldspace(
 	std::unordered_map<uint32_t, uint32_t> modelPlacementCounts;
 	std::vector<uint32_t> activeModelIndices;
 
+	uint32_t seasonTreeSwapped = 0u;
+	uint32_t seasonTreeRemoved = 0u;
 	if (!ws->placements.empty()) {
 		instances.reserve(ws->placements.size());
 		for (const streamlod::WorldPlacement& rawPl : ws->placements) {
@@ -3247,15 +3295,22 @@ void StreamLOD::ActivateWorldspace(
 				const auto& bm = bundle->index.models[pl.modelIndex];
 				if (const auto sw = bundle->seasonCatalog->ResolveFormSwap(activeSeason_, bm.baseFormId, bm.editorId, activeLandWorldspaceEdid_)) {
 					if (sw->remove) {
+						++seasonTreeRemoved;
 						continue;
 					}
 					if (sw->targetFormId != streamlod::kInvalidFormId) {
 						if (auto it = treeModelByForm.find(sw->targetFormId); it != treeModelByForm.end()) {
-							pl.modelIndex = it->second;
+							if (it->second != pl.modelIndex) {
+								pl.modelIndex = it->second;
+								++seasonTreeSwapped;
+							}
 						}
 					} else if (!sw->targetEditorId.empty()) {
 						if (auto it = treeModelByEdid.find(ToLowerAsciiStr(sw->targetEditorId)); it != treeModelByEdid.end()) {
-							pl.modelIndex = it->second;
+							if (it->second != pl.modelIndex) {
+								pl.modelIndex = it->second;
+								++seasonTreeSwapped;
+							}
 						}
 					}
 				}
@@ -3449,7 +3504,7 @@ void StreamLOD::ActivateWorldspace(
 
 	logger::info(
 		"[StreamLOD] Activated worldspace '{}' (0x{:08X}, parentComp={}, landWs='{}', season={}): "
-		"{} trees ({} models, {} EnableParent), {} LAND cells, {} static instances ({} queued models, {} bldg masks), "
+		"{} trees ({} models, {} EnableParent, seasonSwap={}, seasonRem={}), {} LAND cells, {} static instances ({} queued models, {} bldg masks), "
 		"{} distant lights, {} distant VFX ({} models) | BOS trees(rem={}, swap={}, xform={}) statics(rem={}, swap={}, xform={})",
 		activeWorldspaceName_,
 		worldspaceId,
@@ -3459,6 +3514,8 @@ void StreamLOD::ActivateWorldspace(
 		instances.size(),
 		activeModelIndices_.size(),
 		enableParentLinks_.size(),
+		seasonTreeSwapped,
+		seasonTreeRemoved,
 		ws->landCells.size(),
 		staticObjectManager_.GetInstanceCount(),
 		staticObjectManager_.GetStats().totalModelsQueued,
@@ -4503,7 +4560,7 @@ void StreamLOD::RenderPostDeferred()
 			vi.enableActiveCellCull = settings.EnableActiveCellCulling;
 			vi.reverseZ = postDeferredReverseZ_;
 			vi.maxDistance = std::min(settings.DistantVfxMaxDistance, settings.MaxRenderDistance);
-			vi.minDistance = 4096.0f;
+			vi.minDistance = 2048.0f; // WaterSurface river rapids enforce >= 8192u + per-pixel cell cutout in DistantVfx.hlsl
 			vi.globalAlphaScale = settings.DistantVfxAlpha;
 			(void)distantVfxManager_.Render(ctx, vi);
 			if (globals::profiler) globals::profiler->EndPass();

@@ -325,6 +325,10 @@ private:
 		uint32_t customRulesLoaded = 0u;
 		uint32_t seasonRuleFiles = 0u;
 		uint32_t seasonRulesLoaded = 0u;
+		streamlod::SeasonCatalogStats seasonStats{};
+		bool seasonConfigFound = false;
+		int seasonConfigType = 5;
+		bool seasonHasSnowPlugin = false;
 	};
 
 	struct EnableParentLink
@@ -633,13 +637,15 @@ private:
 	bool activeWorldspaceCompositedParent_ = false;
 	std::string activeLandWorldspaceEdid_;
 	streamlod::Season activeSeason_ = streamlod::Season::Default;
+	streamlod::SeasonConfig cachedSeasonConfig_{};
+	const streamlod::SeasonSwapCatalog* cachedSeasonConfigSource_ = nullptr;
 	uint64_t terrainShadowsFedAtlasGen_ = 0u;
 	bool terrainShadowsLiveActive_ = false;
 	uint64_t grassInitializedAtlasGen_ = 0u;
 	std::vector<streamlod::adapter::GrassBuildingFootprint> activeBuildingFootprints_;
 
 	void SyncTerrainShadowsAndGrassAfterAtlasReady(ID3D11Device* device);
-	[[nodiscard]] streamlod::Season ComputeDesiredSeason() const noexcept;
+	[[nodiscard]] streamlod::Season ComputeDesiredSeason(const streamlod::SeasonConfig* seasonCfg = nullptr) const noexcept;
 	void RenderWorldMapPass(ID3D11Device* device, ID3D11DeviceContext* ctx, RE::NiCamera* cam, bool reverseZ);
 
 	// Quality Presets, DXGI VRAM Telemetry, Runtime Cache Manager & Tabbed UI Helpers
