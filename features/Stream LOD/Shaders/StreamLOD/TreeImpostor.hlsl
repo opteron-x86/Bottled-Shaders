@@ -141,7 +141,8 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	if (CrossFadeParams.y > 0.0f) {
 		const GpuTree3DModelBucket bucket = Tree3DBuckets[modelIdx];
 		if (bucket.bucketIndex != STREAMLOD_INVALID_BUCKET) {
-			crossFadeT = saturate((centerDist - CrossFadeParams.x) * CrossFadeParams.y);
+			const float rawCrossFade = saturate((centerDist - CrossFadeParams.x) * CrossFadeParams.y);
+			crossFadeT = rawCrossFade * rawCrossFade * (3.0f - 2.0f * rawCrossFade);
 		}
 	}
 	vsout.CrossFadeT = crossFadeT;

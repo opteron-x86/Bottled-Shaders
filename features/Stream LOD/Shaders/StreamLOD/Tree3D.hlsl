@@ -150,9 +150,10 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		CellFade);
 	const float streamFadeIn =
 		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade;
-	const float crossFadeT = (CrossFadeParams.y > 0.0f && impReady)
+	const float rawCrossFade = (CrossFadeParams.y > 0.0f && impReady)
 		? saturate((centerDist - CrossFadeParams.x) * CrossFadeParams.y)
 		: 0.0f;
+	const float crossFadeT = rawCrossFade * rawCrossFade * (3.0f - 2.0f * rawCrossFade);
 	vsout.FadeParams = float2(streamFadeIn, crossFadeT);
 
 	// Match Lighting.hlsl vanilla distance fog formula.

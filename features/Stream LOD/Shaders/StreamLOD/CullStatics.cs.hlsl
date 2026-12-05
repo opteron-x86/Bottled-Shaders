@@ -68,6 +68,8 @@ cbuffer StaticCullParams : register(b0)
 	uint ModelCount;
 	float FarLodDistSq;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
 	float UltraFarLodDistSq; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
+
+	float4 TierCrossFadeHalf; // x = midHalfBand, y = farHalfBand, z = midDist, w = farDist
 };
 
 StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t0);
@@ -264,24 +266,59 @@ void main(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex)
 #endif
 
 	// 6. Compact surviving static instance into its per-model 3-tier indirect bucket,
-	//    coalescing absent Mid/Ultra-Far tiers identically to CPU Render() to eliminate split draws.
+	//    coalescing absent Mid/Ultra-Far tiers identically to CPU Render() to eliminate split draws,
+	//    and emitting both neighbor tiers across the narrow cross-fade band for pop-free transitions.
 	if (visible) {
 		const bool forceFar = (CullFlags & kStaticCullFlagForceFarLod) != 0u;
-		uint tier = 0u;
+		uint tierA = 0u;
+		uint tierB = 0xFFFFFFFFu;
 		if (forceFar) {
-			tier = hasUltraFarLod ? 2u : (hasMidLod ? 1u : 0u);
-		} else if (UltraFarLodDistSq > 1.0f && distSq > UltraFarLodDistSq) {
-			tier = hasUltraFarLod ? 2u : (hasMidLod ? 1u : 0u);
-		} else if (FarLodDistSq > 1.0f && distSq > FarLodDistSq) {
-			tier = hasMidLod ? 1u : 0u;
+			tierA = hasUltraFarLod ? 2u : (hasMidLod ? 1u : 0u);
+		} else {
+			const float3 instDv = inst.posAndScale.xyz - StreamLODStereoMidpointPos();
+			const float instDist = sqrt(dot(instDv, instDv));
+			const float midDist = TierCrossFadeHalf.z;
+			const float midHalf = TierCrossFadeHalf.x;
+			const float farDist = TierCrossFadeHalf.w;
+			const float farHalf = TierCrossFadeHalf.y;
+
+			if (hasUltraFarLod && farDist > 1.0f && instDist > (farDist - farHalf)) {
+				const uint lowerTier = hasMidLod ? 1u : 0u;
+				if (farHalf > 1.0f && instDist < (farDist + farHalf)) {
+					tierA = lowerTier;
+					tierB = 2u;
+				} else {
+					tierA = 2u;
+				}
+			} else if (hasMidLod && midDist > 1.0f && instDist > (midDist - midHalf)) {
+				if (midHalf > 1.0f && instDist < (midDist + midHalf)) {
+					tierA = 0u;
+					tierB = 1u;
+				} else {
+					tierA = 1u;
+				}
+			} else {
+				tierA = 0u;
+			}
 		}
-		const uint counterByteOffset = (bucketIdx * 3u + tier) * 4u;
-		uint localSlot = 0u;
-		StaticModelCounts.InterlockedAdd(counterByteOffset, 1u, localSlot);
-		if (localSlot < bucket.instanceCapacity) {
-			const uint writeIdx = bucket.instanceOffset + tier * bucket.instanceCapacity + localSlot;
-			StaticVisibleIndices[writeIdx] = idx;
+
+		const uint counterByteA = (bucketIdx * 3u + tierA) * 4u;
+		uint localSlotA = 0u;
+		StaticModelCounts.InterlockedAdd(counterByteA, 1u, localSlotA);
+		if (localSlotA < bucket.instanceCapacity) {
+			const uint writeIdxA = bucket.instanceOffset + tierA * bucket.instanceCapacity + localSlotA;
+			StaticVisibleIndices[writeIdxA] = idx;
 			InterlockedAdd(sGroupVisibleCount, 1u);
+		}
+
+		if (tierB != 0xFFFFFFFFu) {
+			const uint counterByteB = (bucketIdx * 3u + tierB) * 4u;
+			uint localSlotB = 0u;
+			StaticModelCounts.InterlockedAdd(counterByteB, 1u, localSlotB);
+			if (localSlotB < bucket.instanceCapacity) {
+				const uint writeIdxB = bucket.instanceOffset + tierB * bucket.instanceCapacity + localSlotB;
+				StaticVisibleIndices[writeIdxB] = idx;
+			}
 		}
 	}
 

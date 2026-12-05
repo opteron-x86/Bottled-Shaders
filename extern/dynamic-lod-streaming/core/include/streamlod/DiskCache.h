@@ -60,6 +60,13 @@ struct DiskCacheStats
     std::uint64_t totalBytes = 0u;
 };
 
+struct DiskCachePruneResult
+{
+    std::uint64_t filesRemoved = 0u;
+    std::uint64_t bytesFreed = 0u;
+    std::uint64_t remainingBytes = 0u;
+};
+
 // Content-addressed, versioned, crash-safe disk cache mirroring Community Shaders' DDC pattern.
 // Layout: <root>/<namespace>/<hh>/<32-hex-hash>.<ext>
 // Each file carries a small header with magic, formatVersion, payloadSize, and payload CRC32,
@@ -114,6 +121,15 @@ public:
     // Returns the number of regular files deleted.
     std::uint64_t ClearOtherCategories(std::span<const std::string_view> keepCategories) const;
 
+    // Enforces an LRU disk size cap across all non-.tmp files under `<root>`.
+    // When total bytes exceed `maxTotalBytes` (0 = unlimited), deletes least-recently-used
+    // files (by last_write_time, refreshed lazily on cache hits) until remaining size is
+    // <= `targetTotalBytes` (defaults to 85% of `maxTotalBytes` for hysteresis), and removes
+    // any empty shard directories left behind.
+    [[nodiscard]] DiskCachePruneResult PruneToMaxBytes(
+        std::uint64_t maxTotalBytes,
+        std::uint64_t targetTotalBytes = 0u) const;
+
 private:
     std::filesystem::path rootDir_;
     std::uint32_t formatVersion_ = 1u;
@@ -133,6 +149,11 @@ struct StreamLodCacheInventory
 
 // Scans `cacheRoot` (`world_index.bin` + `DDC/{trees,trees3d,terrain,statics}`) without throwing.
 [[nodiscard]] StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::path& cacheRoot);
+
+// Prunes `<cacheRoot>/DDC` down to `maxDdcBytes` using LRU eviction while keeping `world_index.bin`.
+[[nodiscard]] DiskCachePruneResult PruneStreamLodDdcToMaxBytes(
+    const std::filesystem::path& cacheRoot,
+    std::uint64_t maxDdcBytes);
 
 // Formats a byte size into a concise human-readable string (e.g., "0 B", "412 KB", "84.2 MB", "1.35 GB").
 [[nodiscard]] std::string FormatByteSize(std::uint64_t bytes);

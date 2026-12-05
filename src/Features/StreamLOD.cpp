@@ -102,7 +102,13 @@ inline void to_json(nlohmann::json& j, const StreamLOD::Settings& s)
 		{ "MaxRenderDistance", s.MaxRenderDistance },
 		{ "MinPixelSize", s.MinPixelSize },
 		{ "OcclusionBias", s.OcclusionBias },
-		{ "EnableReflectionsPass", s.EnableReflectionsPass }
+		{ "EnableReflectionsPass", s.EnableReflectionsPass },
+		{ "EnableAdaptiveLOD", s.EnableAdaptiveLOD },
+		{ "AdaptiveLodMode", s.AdaptiveLodMode },
+		{ "AdaptiveTargetFps", s.AdaptiveTargetFps },
+		{ "AdaptiveTargetGpuMs", s.AdaptiveTargetGpuMs },
+		{ "AdaptiveLodAggressive", s.AdaptiveLodAggressive },
+		{ "CacheMaxSizeGB", s.CacheMaxSizeGB }
 	};
 }
 
@@ -209,6 +215,12 @@ inline void from_json(const nlohmann::json& j, StreamLOD::Settings& s)
 	read("MinPixelSize", s.MinPixelSize, def.MinPixelSize);
 	read("OcclusionBias", s.OcclusionBias, def.OcclusionBias);
 	read("EnableReflectionsPass", s.EnableReflectionsPass, def.EnableReflectionsPass);
+	read("EnableAdaptiveLOD", s.EnableAdaptiveLOD, def.EnableAdaptiveLOD);
+	read("AdaptiveLodMode", s.AdaptiveLodMode, def.AdaptiveLodMode);
+	read("AdaptiveTargetFps", s.AdaptiveTargetFps, def.AdaptiveTargetFps);
+	read("AdaptiveTargetGpuMs", s.AdaptiveTargetGpuMs, def.AdaptiveTargetGpuMs);
+	read("AdaptiveLodAggressive", s.AdaptiveLodAggressive, def.AdaptiveLodAggressive);
+	read("CacheMaxSizeGB", s.CacheMaxSizeGB, def.CacheMaxSizeGB);
 }
 
 namespace
@@ -288,6 +300,10 @@ void ClampStreamLODSettings(StreamLOD::Settings& s)
 	s.DistantGrassHeightScale = std::clamp(s.DistantGrassHeightScale, 0.5f, 2.0f);
 	s.DistantGrassWindStrength = std::clamp(s.DistantGrassWindStrength, 0.0f, 2.0f);
 	s.MaxRenderDistance = std::clamp(s.MaxRenderDistance, 8192.0f, 524288.0f);
+	s.AdaptiveLodMode = std::min(s.AdaptiveLodMode, 1u);
+	s.AdaptiveTargetFps = std::clamp(s.AdaptiveTargetFps, 30.0f, 240.0f);
+	s.AdaptiveTargetGpuMs = std::clamp(s.AdaptiveTargetGpuMs, 0.5f, 12.0f);
+	s.CacheMaxSizeGB = std::min(s.CacheMaxSizeGB, 64u);
 }
 
 std::string ToLowerAsciiStr(std::string_view sv)
@@ -928,6 +944,106 @@ void StreamLOD::ClearCacheBucket(std::string_view bucket)
 	});
 }
 
+void StreamLOD::StartAsyncCachePrune(uint64_t maxDdcBytes)
+{
+	if (maxDdcBytes == 0u) {
+		return;
+	}
+	if (cacheClearInProgress_.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+
+	const auto cacheDir = streamlod::host::GetStreamLODCacheDir();
+	{
+		std::scoped_lock lk(cacheInventoryMutex_);
+		cacheActionStatus_ = std::format("Pruning oldest cache files to stay under {}...", streamlod::FormatByteSize(maxDdcBytes));
+	}
+
+	cacheClearThread_ = std::jthread([this, cacheDir, maxDdcBytes]() {
+		const auto res = streamlod::PruneStreamLodDdcToMaxBytes(cacheDir, maxDdcBytes);
+		const auto inv = streamlod::ComputeStreamLodCacheInventory(cacheDir);
+		std::string statusMsg;
+		if (res.filesRemoved > 0u) {
+			statusMsg = std::format(
+				"Auto-pruned {} old cache files ({} freed; {} remaining).",
+				res.filesRemoved,
+				streamlod::FormatByteSize(res.bytesFreed),
+				streamlod::FormatByteSize(res.remainingBytes));
+			logger::info("[StreamLOD] {}", statusMsg);
+		} else {
+			statusMsg = std::format(
+				"Cache is within limit ({} / {}).",
+				streamlod::FormatByteSize(inv.total.totalBytes),
+				streamlod::FormatByteSize(maxDdcBytes));
+		}
+		{
+			std::scoped_lock lk(cacheInventoryMutex_);
+			cacheInventory_ = inv;
+			cacheActionStatus_ = std::move(statusMsg);
+		}
+		cacheInventoryValid_.store(true, std::memory_order_release);
+		cacheClearInProgress_.store(false, std::memory_order_release);
+	});
+}
+
+void StreamLOD::UpdateAdaptiveLodForFrame(uint32_t currentFrame)
+{
+	if (lastAdaptiveFrame_ == currentFrame) {
+		return;
+	}
+	lastAdaptiveFrame_ = currentFrame;
+
+	if (!settings.EnableAdaptiveLOD) {
+		adaptiveLodController_.Reset();
+		adaptiveOut_ = {};
+		hasLastAdaptiveTime_ = false;
+		return;
+	}
+
+	// Keep CS profiler sampling active while Adaptive LOD runs so GPU ms telemetry stays live.
+	if (globals::profiler) {
+		globals::profiler->KeepActive();
+	}
+
+	// Hold current adaptive quality steady while paused in Skyrim menus / map / loading screen.
+	if (auto* ui = RE::UI::GetSingleton()) {
+		if (ui->GameIsPaused() || ui->IsMenuOpen(RE::MapMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) {
+			hasLastAdaptiveTime_ = false;
+			return;
+		}
+	}
+
+	const auto now = std::chrono::steady_clock::now();
+	if (!hasLastAdaptiveTime_) {
+		lastAdaptiveTime_ = now;
+		hasLastAdaptiveTime_ = true;
+		return;
+	}
+	const float rawDt = std::chrono::duration<float>(now - lastAdaptiveTime_).count();
+	lastAdaptiveTime_ = now;
+	if (rawDt <= 0.0f || rawDt > 0.5f) {
+		// Skip abnormal spikes (alt-tab, shader compile hitch, screenshot flush) so they don't dip LOD.
+		return;
+	}
+
+	streamlod::AdaptiveLodConfig cfg{};
+	cfg.enabled = true;
+	cfg.mode = (settings.AdaptiveLodMode == 1u)
+		? streamlod::AdaptiveLodMode::TargetGpuBudgetMs
+		: streamlod::AdaptiveLodMode::TargetFps;
+	cfg.targetFps = settings.AdaptiveTargetFps;
+	cfg.targetGpuBudgetMs = settings.AdaptiveTargetGpuMs;
+	cfg.aggressive = settings.AdaptiveLodAggressive;
+
+	const float dt = std::clamp(rawDt, 0.001f, 0.1f);
+	const float totalFrameMs = dt * 1000.0f;
+	const float lodGpuMs = GetLastFrameGpuTimeMs();
+	const bool gpuValid = (lodGpuMs > 0.001f);
+
+	adaptiveLodController_.Update(cfg, dt, totalFrameMs, lodGpuMs, gpuValid);
+	adaptiveOut_ = adaptiveLodController_.CurrentOutput(cfg);
+}
+
 streamlod::adapter::ImpostorBakeConfig StreamLOD::BuildBakerConfig() const
 {
 	streamlod::adapter::ImpostorBakeConfig cfg{};
@@ -1124,6 +1240,67 @@ void StreamLOD::DrawGeneralTab()
 	}
 
 	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("adaptive_lod_section"), "Adaptive LOD (Auto Performance Scaling)"));
+
+	if (ImGui::Checkbox(T(TKEY("enable_adaptive_lod"), "Enable Adaptive LOD"), &settings.EnableAdaptiveLOD)) {
+		if (!settings.EnableAdaptiveLOD) {
+			adaptiveLodController_.Reset();
+			adaptiveOut_ = {};
+		}
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_adaptive_lod_tooltip"),
+							  "Automatically adjusts object LOD switch distances, small-object culling, and 3D tree distance each frame to keep your frame rate smooth.\n"
+							  "Runs purely on the GPU with zero stutters, zero reloads, and zero cache rebuilds."));
+	}
+
+	if (settings.EnableAdaptiveLOD) {
+		static constexpr const char* kAdaptiveModeLabels[] = {
+			"Target Frame Rate (FPS)",
+			"Target Dynamic LOD GPU Budget (ms)"
+		};
+		int modeIdx = static_cast<int>(std::min(settings.AdaptiveLodMode, 1u));
+		if (ImGui::Combo(T(TKEY("adaptive_lod_mode"), "Scaling Mode"), &modeIdx, kAdaptiveModeLabels, 2)) {
+			settings.AdaptiveLodMode = static_cast<uint32_t>(std::clamp(modeIdx, 0, 1));
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("adaptive_lod_mode_tooltip"),
+								  "Target Frame Rate: scales LOD down whenever your total FPS dips below your target (ignores CPU-bound dips when Dynamic LOD itself is tiny).\n"
+								  "Target GPU Budget: keeps Dynamic LOD's own GPU time under a fixed millisecond budget regardless of FPS caps or VSync."));
+		}
+
+		if (settings.AdaptiveLodMode == 0u) {
+			ImGui::SliderFloat(T(TKEY("adaptive_target_fps"), "Target Frame Rate"), &settings.AdaptiveTargetFps, 30.0f, 240.0f, "%.0f FPS");
+		} else {
+			ImGui::SliderFloat(T(TKEY("adaptive_target_gpu_ms"), "Dynamic LOD GPU Budget"), &settings.AdaptiveTargetGpuMs, 0.5f, 10.0f, "%.1f ms");
+		}
+
+		ImGui::Checkbox(T(TKEY("adaptive_lod_aggressive"), "Aggressive Scaling (Allow Trimming Horizon Distance)"), &settings.AdaptiveLodAggressive);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("adaptive_lod_aggressive_tooltip"),
+								  "Off (Recommended): scales down to a 40% floor by simplifying mid/far objects and handing near 3D trees to impostors sooner, while protecting your horizon and landmarks.\n"
+								  "On: allows scaling down to 15% and pulling max draw distances closer under heavy GPU load."));
+		}
+
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+		const float pct = adaptiveOut_.qualityScale * 100.0f;
+		const ImVec4 col = (pct >= 90.0f)
+			? theme.StatusPalette.SuccessColor
+			: ((pct >= 55.0f) ? theme.StatusPalette.Warning : theme.StatusPalette.Error);
+		if (adaptiveOut_.cpuBoundGuarded) {
+			ImGui::TextColored(theme.StatusPalette.SuccessColor, "Adaptive Scale: %.0f%% (CPU-bound guard active — LOD unchanged)", pct);
+		} else if (pct < 99.5f) {
+			ImGui::TextColored(col, "Adaptive Scale: %.0f%% (Mid/Far %.0f%% | 3D Trees %.0f%% | Cull +%.1f px)",
+				pct,
+				adaptiveOut_.staticMidDistScale * 100.0f,
+				adaptiveOut_.tree3DMaxDistScale * 100.0f,
+				adaptiveOut_.staticMinPixelAdd);
+		} else {
+			ImGui::TextColored(col, "Adaptive Scale: 100%% (Full configured quality)");
+		}
+	}
+
+	ImGui::Spacing();
 	ImGui::SeparatorText(T(TKEY("active_systems"), "Active LOD Systems"));
 
 	if (ImGui::BeginTable("##StreamLODQuickToggles", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -1169,19 +1346,39 @@ void StreamLOD::DrawGeneralTab()
 								  "Large Occluders (Recommended) occludes volumetric effects behind distant mountains, forts, terrain, and forests with minimal GPU cost."));
 		}
 
-		if (ImGui::SliderFloat(T(TKEY("max_distance"), "Max Render Distance"), &settings.MaxRenderDistance, 8192.0f, 524288.0f, "%.0f units")) {
+		if (ImGui::SliderFloat(T(TKEY("max_distance"), "Max Horizon Distance"), &settings.MaxRenderDistance, 8192.0f, 524288.0f, "%.0f units")) {
 			MarkPresetCustomIfDiverged();
 		}
-		ImGui::SliderFloat(T(TKEY("min_pixel_size"), "Min Projected Size"), &settings.MinPixelSize, 0.0f, 16.0f, "%.1f px");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("max_distance_tooltip"),
+								  "Farthest distance at which Dynamic LOD trees and objects are drawn (1 Skyrim cell = 4,096 units; 320,000 units spans the whole map)."));
+		}
+		ImGui::SliderFloat(T(TKEY("min_pixel_size"), "Small-Tree Cull Size"), &settings.MinPixelSize, 0.0f, 16.0f, "%.1f px");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("min_pixel_size_tooltip"),
+								  "Skips distant trees smaller than this many pixels on screen. Higher values save GPU time with minimal visual change."));
+		}
 
-		ImGui::Checkbox(T(TKEY("frustum_cull"), "Frustum Culling"), &settings.EnableFrustumCulling);
-		ImGui::Checkbox(T(TKEY("active_cell_cull"), "Active Cell Handoff Culling"), &settings.EnableActiveCellCulling);
-		ImGui::Checkbox(T(TKEY("hiz_cull"), "Hi-Z Occlusion Culling"), &settings.EnableHiZCulling);
+		ImGui::Checkbox(T(TKEY("frustum_cull"), "Skip Off-Screen LOD (Frustum Culling)"), &settings.EnableFrustumCulling);
+		ImGui::Checkbox(T(TKEY("active_cell_cull"), "Hide LOD Inside Loaded Cells"), &settings.EnableActiveCellCulling);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("active_cell_cull_tooltip"),
+								  "Automatically hands off from Dynamic LOD to Skyrim's full-detail geometry inside the active 5x5 loaded cells around the player."));
+		}
+		ImGui::Checkbox(T(TKEY("hiz_cull"), "Hide LOD Behind Mountains (Hi-Z Occlusion)"), &settings.EnableHiZCulling);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("hiz_cull_tooltip"),
+								  "Uses the GPU depth pyramid to skip drawing trees and buildings hidden behind mountains, ridges, or castles."));
+		}
 		ImGui::BeginDisabled(!settings.EnableHiZCulling);
-		ImGui::SliderFloat(T(TKEY("occlusion_bias"), "Hi-Z Occlusion Bias"), &settings.OcclusionBias, 0.0f, 0.02f, "%.4f");
+		ImGui::SliderFloat(T(TKEY("occlusion_bias"), "Occlusion Safety Margin"), &settings.OcclusionBias, 0.0f, 0.02f, "%.4f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("occlusion_bias_tooltip"),
+								  "Small depth tolerance for mountain occlusion culling. Raise slightly if objects near ridge lines ever flicker."));
+		}
 		ImGui::EndDisabled();
 
-		ImGui::Checkbox(T(TKEY("reflections"), "Render in Water Reflections"), &settings.EnableReflectionsPass);
+		ImGui::Checkbox(T(TKEY("reflections"), "Render Distant LOD in Water Reflections"), &settings.EnableReflectionsPass);
 		if (ImGui::Checkbox(T(TKEY("enable_bos"), "Honor Base Object Swapper (*_SWAP.ini)"), &settings.EnableBosSwaps)) {
 			worldspaceDirty_ = true;
 		}
@@ -1189,8 +1386,12 @@ void StreamLOD::DrawGeneralTab()
 			ImGui::Text("%s", T(TKEY("enable_bos_tooltip"),
 								  "Applies Base Object Swapper [References], [Forms], and [Transforms] rules directly to Dynamic LOD placements."));
 		}
-		if (ImGui::Checkbox(T(TKEY("enable_rules"), "Enable External JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
+		if (ImGui::Checkbox(T(TKEY("enable_rules"), "Enable Custom JSON Rules (StreamLOD/rules/*.json)"), &settings.EnableRulesEngine)) {
 			staticConfigDirty_ = true;
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("enable_rules_tooltip"),
+								  "Loads optional user or mod-author JSON overrides for force-including landmarks, adjusting glow, or spinning windmills."));
 		}
 		ImGui::TreePop();
 	}
@@ -1249,18 +1450,26 @@ void StreamLOD::DrawTreesTab()
 		}
 
 		ImGui::BeginDisabled(!settings.EnableTree3DMeshes);
-		ImGui::SliderFloat(T(TKEY("tree_3d_fade"), "3D / Impostor Cross-Fade Width"), &settings.Tree3DFadeWidth, 512.0f, 12288.0f, "%.0f units");
+		ImGui::SliderFloat(T(TKEY("tree_3d_fade"), "3D-to-Impostor Blend Width"), &settings.Tree3DFadeWidth, 512.0f, 12288.0f, "%.0f units");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("tree_3d_fade_tooltip"),
+								  "Distance span over which 3D trees smoothly cross-fade into distant tree impostors. Wider values hide the switch even better."));
+		}
 		float triPct = settings.Tree3DTriangleRatio * 100.0f;
-		if (ImGui::SliderFloat(T(TKEY("tree_3d_ratio"), "3D Tree Triangle Budget"), &triPct, 15.0f, 100.0f, "%.0f%%")) {
+		if (ImGui::SliderFloat(T(TKEY("tree_3d_ratio"), "3D Tree Detail Budget"), &triPct, 15.0f, 100.0f, "%.0f%%")) {
 			settings.Tree3DTriangleRatio = std::clamp(triPct / 100.0f, 0.15f, 1.0f);
 			MarkPresetCustomIfDiverged();
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("tree_3d_ratio_tooltip"),
+								  "Percentage of original tree mesh triangles kept for near-ring 3D LOD trees. Lower values reduce GPU vertex load."));
 		}
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			tree3DConfigDirty_ = true;
 		}
 		int max3DModels = static_cast<int>(settings.MaxTree3DModels);
 		const char* modelsFmt = (max3DModels == 0) ? "Unlimited (All Species)" : "%d";
-		if (ImGui::SliderInt(T(TKEY("tree_3d_max_models"), "Max Resident 3D Tree Models (0 = Unlimited)"), &max3DModels, 0, 512, modelsFmt)) {
+		if (ImGui::SliderInt(T(TKEY("tree_3d_max_models"), "Max Loaded 3D Tree Species (0 = Unlimited)"), &max3DModels, 0, 512, modelsFmt)) {
 			if (max3DModels > 0 && max3DModels < 16) {
 				max3DModels = (settings.MaxTree3DModels == 0u) ? 16 : 0;
 			}
@@ -1289,19 +1498,43 @@ void StreamLOD::DrawTreesTab()
 		}
 
 		int bakesPerFrame = static_cast<int>(settings.MaxBakesPerFrame);
-		if (ImGui::SliderInt(T(TKEY("bakes_per_frame"), "Max GPU Bakes / Frame"), &bakesPerFrame, 1, 8)) {
+		if (ImGui::SliderInt(T(TKEY("bakes_per_frame"), "Tree Bakes Per Frame"), &bakesPerFrame, 1, 8)) {
 			settings.MaxBakesPerFrame = static_cast<uint32_t>(bakesPerFrame);
 		}
-		ImGui::SliderFloat(T(TKEY("min_tree_span"), "Min Tree Extent"), &settings.MinTreeSpan, 0.0f, 500.0f, "%.0f units");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("bakes_per_frame_tooltip"),
+								  "How many new uncached tree species to bake on the GPU each frame during first-time warmup."));
+		}
+		ImGui::SliderFloat(T(TKEY("min_tree_span"), "Minimum Tree Size"), &settings.MinTreeSpan, 0.0f, 500.0f, "%.0f units");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("min_tree_span_tooltip"),
+								  "Skips tiny bushes, shrubs, and ferns smaller than this height so tree budgets focus on real trees."));
+		}
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			bakerConfigDirty_ = true;
 			tree3DConfigDirty_ = true;
 		}
-		ImGui::SliderFloat(T(TKEY("alpha_cutoff"), "Impostor Alpha Cutoff"), &settings.ImpostorAlphaCutoff, 0.1f, 0.85f, "%.2f");
-		ImGui::SliderFloat(T(TKEY("parallax_strength"), "Depth Parallax Strength"), &settings.ImpostorParallaxStrength, 0.0f, 1.5f, "%.2f");
-		ImGui::SliderFloat(T(TKEY("fade_in_sec"), "Slice Fade-In Duration"), &settings.ImpostorFadeInSeconds, 0.05f, 1.5f, "%.2f s");
+		ImGui::SliderFloat(T(TKEY("alpha_cutoff"), "Leaf Edge Sharpness (Alpha Cutoff)"), &settings.ImpostorAlphaCutoff, 0.1f, 0.85f, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("alpha_cutoff_tooltip"),
+								  "Controls how full vs thin distant tree canopies look. Lower values look fuller; higher values look crisper."));
+		}
+		ImGui::SliderFloat(T(TKEY("parallax_strength"), "3D Depth Illusion (Impostor Parallax)"), &settings.ImpostorParallaxStrength, 0.0f, 1.5f, "%.2f");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("parallax_strength_tooltip"),
+								  "Depth parallax across distant tree impostor angles so canopies look three-dimensional as the camera moves."));
+		}
+		ImGui::SliderFloat(T(TKEY("fade_in_sec"), "New Asset Fade-In Speed"), &settings.ImpostorFadeInSeconds, 0.05f, 1.5f, "%.2f s");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("fade_in_sec_tooltip"),
+								  "How smoothly newly streamed trees and objects fade in when loaded for the first time."));
+		}
 		const char* cellFadeFmt = (settings.ActiveCellFadeSeconds <= 0.005f) ? "Off (Instant Cut)" : "%.2f s";
-		ImGui::SliderFloat(T(TKEY("active_cell_fade"), "Active Cell Handoff Fade"), &settings.ActiveCellFadeSeconds, 0.0f, 1.0f, cellFadeFmt);
+		ImGui::SliderFloat(T(TKEY("active_cell_fade"), "Loaded-Cell Transition Smoothness"), &settings.ActiveCellFadeSeconds, 0.0f, 1.0f, cellFadeFmt);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("active_cell_fade_tooltip"),
+								  "Overlap-and-dissolve duration at the active 5x5 cell border so Dynamic LOD blends seamlessly with Skyrim's close-up geometry when walking toward or away from cells."));
+		}
 
 		ImGui::TreePop();
 	}
@@ -1371,34 +1604,42 @@ void StreamLOD::DrawTerrainTab()
 								  "Hides Skyrim's offline .btr distant terrain once the live heightmap atlas is ready."));
 		}
 
-		ImGui::Checkbox(T(TKEY("enable_terrain_rvt"), "Enable Virtual Texturing (RVT)"), &settings.EnableTerrainRvt);
+		ImGui::Checkbox(T(TKEY("enable_terrain_rvt"), "Stream High-Detail Terrain Tiles (Virtual Texturing)"), &settings.EnableTerrainRvt);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("enable_terrain_rvt_tooltip"),
+								  "Bakes crisp layered landscape textures with real normal maps and PBR materials around the player instead of relying only on the horizon atlas."));
+		}
 
 		ImGui::BeginDisabled(!settings.EnableNearTerrainRvt);
 		static constexpr const char* kNearRvtResLabels[] = { "Balanced (256x256)", "High (512x512)" };
 		int nearResIdx = (settings.TerrainNearRvtResolution >= 384u) ? 1 : 0;
-		if (ImGui::Combo(T(TKEY("terrain_near_rvt_res"), "Near RVT Page Resolution"), &nearResIdx, kNearRvtResLabels, 2)) {
+		if (ImGui::Combo(T(TKEY("terrain_near_rvt_res"), "Near Terrain Tile Resolution"), &nearResIdx, kNearRvtResLabels, 2)) {
 			settings.TerrainNearRvtResolution = (nearResIdx == 1) ? 512u : 256u;
 			terrainConfigDirty_ = true;
 			MarkPresetCustomIfDiverged();
 		}
 		ImGui::EndDisabled();
 
-		ImGui::SliderFloat(T(TKEY("terrain_micro_detail"), "Steep-Slope & Snow Micro-Detail"), &settings.TerrainMicroDetailStrength, 0.0f, 1.25f, "%.2f");
+		ImGui::SliderFloat(T(TKEY("terrain_micro_detail"), "Steep-Slope & Snow Surface Detail"), &settings.TerrainMicroDetailStrength, 0.0f, 1.25f, "%.2f");
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			terrainConfigDirty_ = true;
 		}
 
 		int rvtPages = static_cast<int>(settings.TerrainRvtPageCount);
-		if (ImGui::SliderInt(T(TKEY("terrain_rvt_pages"), "RVT Physical Page Pool"), &rvtPages, 64, 512)) {
+		if (ImGui::SliderInt(T(TKEY("terrain_rvt_pages"), "Terrain Tile Pool Size"), &rvtPages, 64, 512)) {
 			settings.TerrainRvtPageCount = static_cast<uint32_t>(rvtPages);
 			MarkPresetCustomIfDiverged();
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("terrain_rvt_pages_tooltip"),
+								  "Number of distant terrain texture tiles kept in VRAM at once. Higher values keep more surrounding valleys sharp at higher VRAM cost."));
 		}
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			terrainConfigDirty_ = true;
 		}
 
 		int rvtBakes = static_cast<int>(settings.TerrainRvtBakesPerFrame);
-		if (ImGui::SliderInt(T(TKEY("terrain_rvt_bakes"), "RVT Page Bakes / Frame"), &rvtBakes, 1, 16)) {
+		if (ImGui::SliderInt(T(TKEY("terrain_rvt_bakes"), "Terrain Tile Bakes / Frame"), &rvtBakes, 1, 16)) {
 			settings.TerrainRvtBakesPerFrame = static_cast<uint32_t>(rvtBakes);
 		}
 
@@ -1406,18 +1647,16 @@ void StreamLOD::DrawTerrainTab()
 			if (ImGui::Checkbox(T(TKEY("prefer_live_ts"), "Prefer Live Heightmap Over Disk .dds"), &settings.PreferLiveTerrainShadowsOverDisk)) {
 				terrainShadowsFedAtlasGen_ = 0u;
 			}
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("prefer_live_ts_tooltip"),
+									  "Forces Terrain Shadows to use Dynamic LOD's live heightmap even when an older offline heightmap .dds mod is installed."));
+			}
 		}
 
-		ImGui::Checkbox(T(TKEY("enable_distant_water"), "Render Distant Ocean Plane"), &settings.EnableDistantWater);
+		ImGui::Checkbox(T(TKEY("enable_distant_water"), "Render Fallback Ocean Plane"), &settings.EnableDistantWater);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("enable_distant_water_tooltip"),
-								  "Optional distant ocean plane below water height. Leave off while vanilla distant water is active."));
-		}
-
-		ImGui::Checkbox(T(TKEY("world_map_lod"), "Render Terrain in 3D World Map (Opt-In)"), &settings.EnableWorldMapLOD);
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("world_map_lod_tooltip"),
-								  "Replaces 3D World Map terrain with Dynamic LOD's terrain atlas. Off by default to preserve authored world map mods; useful for new-land mods without map LOD."));
+								  "Optional flat distant ocean plane for custom worldspaces that lack vanilla water LOD. Leave off normally."));
 		}
 
 		ImGui::TreePop();
@@ -1447,9 +1686,14 @@ void StreamLOD::DrawObjectsTab()
 	}
 
 	float staticTriPct = settings.StaticTriangleRatio * 100.0f;
-	if (ImGui::SliderFloat(T(TKEY("static_tri_ratio"), "Near Detail Triangle Budget"), &staticTriPct, 10.0f, 100.0f, "%.0f%%")) {
+	if (ImGui::SliderFloat(T(TKEY("static_tri_ratio"), "Near Object Detail"), &staticTriPct, 10.0f, 100.0f, "%.0f%%")) {
 		settings.StaticTriangleRatio = std::clamp(staticTriPct / 100.0f, 0.10f, 1.0f);
 		MarkPresetCustomIfDiverged();
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("static_tri_ratio_tooltip"),
+							  "Percentage of original mesh detail kept for close-to-mid distant buildings, rocks, and landmarks.\n"
+							  "75-90%% looks nearly identical to 100%% while cutting GPU load and disk cache size significantly."));
 	}
 	if (ImGui::IsItemDeactivatedAfterEdit()) {
 		staticConfigDirty_ = true;
@@ -1457,12 +1701,16 @@ void StreamLOD::DrawObjectsTab()
 
 	const char* farLodDistFmt = (settings.StaticFarLodDistance <= 0.0f) ? "Off (Full Near Detail)" : "%.0f units";
 	float farLodDist = settings.StaticFarLodDistance;
-	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Mid-Range LOD Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
+	if (ImGui::SliderFloat(T(TKEY("static_far_lod_dist"), "Mid-Range Switch Distance (0 = Off)"), &farLodDist, 0.0f, 160000.0f, farLodDistFmt)) {
 		if (farLodDist > 0.0f && farLodDist < 8192.0f) {
 			farLodDist = (settings.StaticFarLodDistance <= 0.0f) ? 8192.0f : 0.0f;
 		}
 		settings.StaticFarLodDistance = farLodDist;
 		MarkPresetCustomIfDiverged();
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("static_far_lod_dist_tooltip"),
+							  "Distance where objects smoothly cross-fade from Near Detail to lighter Mid-Range meshes (~28,000 units = 7 cells)."));
 	}
 
 	ImGui::Spacing();
@@ -1470,26 +1718,34 @@ void StreamLOD::DrawObjectsTab()
 		ImGui::Checkbox(T(TKEY("suppress_bto"), "Suppress Native Object LOD (.bto)"), &settings.SuppressVanillaObjectLOD);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("suppress_bto_tooltip"),
-								  "Hides Skyrim's offline .bto object LOD once Dynamic LOD static models are resident (preserves Skylighting occlusion)."));
+								  "Hides Skyrim's offline .bto object LOD once Dynamic LOD static models are loaded (preserves Skylighting occlusion)."));
 		}
 
 		int maxStaticModels = static_cast<int>(settings.MaxStaticModels);
 		const char* staticModelsFmt = (maxStaticModels == 0) ? "Unlimited (up to 4096)" : "%d";
-		if (ImGui::SliderInt(T(TKEY("static_max_models"), "Max Static Models (0 = Unlimited)"), &maxStaticModels, 0, 4096, staticModelsFmt)) {
+		if (ImGui::SliderInt(T(TKEY("static_max_models"), "Max Loaded Unique Models (0 = Unlimited)"), &maxStaticModels, 0, 4096, staticModelsFmt)) {
 			if (maxStaticModels > 0 && maxStaticModels < 32) {
 				maxStaticModels = (settings.MaxStaticModels == 0u) ? 32 : 0;
 			}
 			settings.MaxStaticModels = static_cast<uint32_t>(maxStaticModels);
 			MarkPresetCustomIfDiverged();
 		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_max_models_tooltip"),
+								  "Maximum unique architectural/rock meshes kept in VRAM around the player. Raising to Unlimited increases VRAM and draw-call load."));
+		}
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			staticConfigDirty_ = true;
 		}
 
 		float staticFarTriPct = settings.StaticFarLodRatio * 100.0f;
-		if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Mid-Range Triangle Budget"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
+		if (ImGui::SliderFloat(T(TKEY("static_far_tri_ratio"), "Mid-Range Object Detail"), &staticFarTriPct, 10.0f, 100.0f, "%.0f%%")) {
 			settings.StaticFarLodRatio = std::clamp(staticFarTriPct / 100.0f, 0.10f, 1.0f);
 			MarkPresetCustomIfDiverged();
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_far_tri_ratio_tooltip"),
+								  "Triangle detail used beyond Mid-Range Switch Distance (recommended 35-55%%; setting to 100%% disables Mid-Range simplification)."));
 		}
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			staticConfigDirty_ = true;
@@ -1497,16 +1753,20 @@ void StreamLOD::DrawObjectsTab()
 
 		const char* ultraFarDistFmt = (settings.StaticUltraFarLodDistance <= 0.0f) ? "Off" : "%.0f units";
 		float ultraFarDist = settings.StaticUltraFarLodDistance;
-		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_lod_dist"), "Far-Horizon LOD Distance (0 = Off)"), &ultraFarDist, 0.0f, 262144.0f, ultraFarDistFmt)) {
+		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_lod_dist"), "Far-Horizon Switch Distance (0 = Off)"), &ultraFarDist, 0.0f, 262144.0f, ultraFarDistFmt)) {
 			if (ultraFarDist > 0.0f && ultraFarDist < 16384.0f) {
 				ultraFarDist = (settings.StaticUltraFarLodDistance <= 0.0f) ? 16384.0f : 0.0f;
 			}
 			settings.StaticUltraFarLodDistance = ultraFarDist;
 			MarkPresetCustomIfDiverged();
 		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_ultrafar_lod_dist_tooltip"),
+								  "Distance where very far mountains, castles, and towers smoothly cross-fade into ultra-lightweight silhouettes."));
+		}
 
 		float staticUltraFarTriPct = settings.StaticUltraFarLodRatio * 100.0f;
-		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_tri_ratio"), "Far-Horizon Triangle Budget"), &staticUltraFarTriPct, 5.0f, 60.0f, "%.0f%%")) {
+		if (ImGui::SliderFloat(T(TKEY("static_ultrafar_tri_ratio"), "Far-Horizon Object Detail"), &staticUltraFarTriPct, 5.0f, 60.0f, "%.0f%%")) {
 			settings.StaticUltraFarLodRatio = std::clamp(staticUltraFarTriPct / 100.0f, 0.05f, 0.60f);
 			MarkPresetCustomIfDiverged();
 		}
@@ -1514,17 +1774,25 @@ void StreamLOD::DrawObjectsTab()
 			staticConfigDirty_ = true;
 		}
 
-		if (ImGui::SliderFloat(T(TKEY("static_min_px"), "Min Projected Size"), &settings.StaticMinPixelSize, 0.0f, 16.0f, "%.1f px")) {
+		if (ImGui::SliderFloat(T(TKEY("static_min_px"), "Small-Object Cull Size"), &settings.StaticMinPixelSize, 0.0f, 16.0f, "%.1f px")) {
 			MarkPresetCustomIfDiverged();
 		}
-		ImGui::SliderFloat(T(TKEY("static_occluder_min_rad"), "Depth Occluder Min Radius"), &settings.StaticOccluderMinRadius, 64.0f, 2048.0f, "%.0f units");
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_min_px_tooltip"),
+								  "Objects smaller than this many pixels smoothly fade out and skip rendering. One of the biggest FPS levers (2.5-5.0 px recommended)."));
+		}
+		ImGui::SliderFloat(T(TKEY("static_occluder_min_rad"), "Large Occluder Min Size"), &settings.StaticOccluderMinRadius, 64.0f, 2048.0f, "%.0f units");
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text("%s", T(TKEY("static_occluder_min_rad_tooltip"),
-								  "Minimum bounding radius for large static occluders written during the depth prepass (mountains, cliffs, and castles)."));
+								  "Minimum object radius written to the depth prepass (mountains, cliffs, castles) so mist/clouds stop behind them without paying for tiny clutter."));
 		}
 
 		if (ImGui::Checkbox(T(TKEY("static_prefer_authored"), "Prefer Authored _lod_0.nif Meshes"), &settings.PreferAuthoredStaticLod)) {
 			staticConfigDirty_ = true;
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("static_prefer_authored_tooltip"),
+								  "Uses pre-made vanilla/mod _lod_0.nif meshes when present instead of auto-simplifying full meshes. Leave off for higher detail and exact texture matching."));
 		}
 		ImGui::Checkbox(T(TKEY("static_reflections"), "Render Static Objects in Water Reflections"), &settings.RenderStaticsInReflections);
 
@@ -1540,6 +1808,10 @@ void StreamLOD::DrawWorldAndEffectsTab()
 	ImGui::SeparatorText(T(TKEY("distant_lights_vfx"), "Distant Lights & Effects"));
 
 	ImGui::Checkbox(T(TKEY("enable_distant_lights"), "Enable Distant Night Lights"), &settings.EnableDistantLights);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_distant_lights_tooltip"),
+							  "Renders distant torches, braziers, city windows, and campfires across valleys and mountain passes at night."));
+	}
 	ImGui::BeginDisabled(!settings.EnableDistantLights);
 	ImGui::SliderFloat(T(TKEY("distant_lights_int"), "Light Intensity"), &settings.DistantLightsIntensity, 0.0f, 3.0f, "%.2f");
 	ImGui::SliderFloat(T(TKEY("distant_lights_size"), "Light Glow Size"), &settings.DistantLightsSize, 0.4f, 2.5f, "%.2f");
@@ -1547,6 +1819,10 @@ void StreamLOD::DrawWorldAndEffectsTab()
 
 	ImGui::Spacing();
 	ImGui::Checkbox(T(TKEY("enable_distant_vfx"), "Enable Distant Effects (Waterfalls, Fire & Smoke)"), &settings.EnableDistantVfx);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_distant_vfx_tooltip"),
+							  "Renders animated waterfalls, river rapids, glowing fires, and rising chimney smoke in the distance."));
+	}
 	ImGui::BeginDisabled(!settings.EnableDistantVfx);
 	ImGui::SliderFloat(T(TKEY("distant_vfx_alpha"), "Effects Opacity"), &settings.DistantVfxAlpha, 0.0f, 1.5f, "%.2f");
 	ImGui::EndDisabled();
@@ -1570,6 +1846,10 @@ void StreamLOD::DrawWorldAndEffectsTab()
 
 	if (ImGui::Checkbox(T(TKEY("enable_seasons"), "Seasons of Skyrim Support"), &settings.EnableSeasonsOfSkyrim)) {
 		worldspaceDirty_ = true;
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("enable_seasons_tooltip"),
+							  "Automatically swaps seasonal trees, snowy ground, and props to match Seasons of Skyrim's active season."));
 	}
 	if (settings.EnableSeasonsOfSkyrim) {
 		const char* seasonItems[] = { "Auto (Skyrim Calendar)", "Spring", "Summer", "Autumn", "Winter" };
@@ -1696,11 +1976,29 @@ void StreamLOD::DrawCacheAndStatsTab()
 	ImGui::SeparatorText(T(TKEY("cache_manager"), "Disk Cache Manager"));
 
 	ImGui::TextDisabled("Location: %s", streamlod::PathToUtf8(streamlod::host::GetStreamLODCacheDir()).c_str());
+
+	int cacheMaxGb = static_cast<int>(std::min(settings.CacheMaxSizeGB, 32u));
+	const char* cacheMaxFmt = (cacheMaxGb == 0) ? "Unlimited" : "%d GB";
+	if (ImGui::SliderInt(T(TKEY("cache_max_gb"), "Auto Disk Cache Limit (0 = Unlimited)"), &cacheMaxGb, 0, 32, cacheMaxFmt)) {
+		settings.CacheMaxSizeGB = static_cast<uint32_t>(std::clamp(cacheMaxGb, 0, 32));
+	}
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("cache_max_gb_tooltip"),
+							  "Automatically removes oldest unused cache files on startup whenever the disk cache grows past this limit (never deletes your World Index or active load-order assets)."));
+	}
+
 	const bool scanning = cacheScanInProgress_.load(std::memory_order_acquire);
 	const bool cacheBusy = scanning || clearing;
 	ImGui::BeginDisabled(cacheBusy);
-	if (ImGui::Button(clearing ? "Clearing..." : (scanning ? "Scanning..." : "Refresh Cache Sizes"))) {
+	if (ImGui::Button(clearing ? "Working..." : (scanning ? "Scanning..." : "Refresh Cache Sizes"))) {
 		StartAsyncCacheInventoryScan();
+	}
+	if (settings.CacheMaxSizeGB > 0u) {
+		ImGui::SameLine();
+		if (ImGui::Button(T(TKEY("prune_cache_now"), "Prune Old Files Now"))) {
+			const uint64_t capBytes = static_cast<uint64_t>(settings.CacheMaxSizeGB) * 1024ull * 1024ull * 1024ull;
+			StartAsyncCachePrune(capBytes);
+		}
 	}
 	ImGui::EndDisabled();
 
@@ -1713,12 +2011,17 @@ void StreamLOD::DrawCacheAndStatsTab()
 		statusSnapshot = cacheActionStatus_;
 	}
 
+	const float cellPad = ImGui::GetStyle().CellPadding.x * 2.0f + 10.0f;
+	const float filesColW = std::max(ImGui::CalcTextSize("999999").x, ImGui::CalcTextSize("Files").x) + cellPad;
+	const float sizeColW = std::max(ImGui::CalcTextSize("999.9 GB").x, ImGui::CalcTextSize("Disk Size").x) + cellPad;
+	const float actionColW = std::max(ImGui::CalcTextSize("Confirm No").x + ImGui::GetStyle().FramePadding.x * 4.0f, ImGui::CalcTextSize("Clear All").x + ImGui::GetStyle().FramePadding.x * 2.0f) + cellPad;
+
 	if (ImGui::BeginTable("##StreamLODCacheTable", 4,
 			ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
 		ImGui::TableSetupColumn("Cache Bucket", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Files", ImGuiTableColumnFlags_WidthFixed, 65.0f);
-		ImGui::TableSetupColumn("Disk Size", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+		ImGui::TableSetupColumn("Files", ImGuiTableColumnFlags_WidthFixed, filesColW);
+		ImGui::TableSetupColumn("Disk Size", ImGuiTableColumnFlags_WidthFixed, sizeColW);
+		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, actionColW);
 		ImGui::TableHeadersRow();
 
 		auto drawBucketRow = [&](const char* label, const streamlod::DiskCacheStats& st, const char* btnLabel, std::string_view key, bool extraDisable = false) {
@@ -1841,11 +2144,15 @@ void StreamLOD::DrawCacheAndStatsTab()
 		ImGui::TextColored(col, "%.2f ms", ms);
 	};
 
+	const float subsysColW = ImGui::CalcTextSize("Total Dynamic LOD").x + cellPad;
+	const float drawsColW = std::max(ImGui::CalcTextSize("99999").x, ImGui::CalcTextSize("Draws").x) + cellPad;
+	const float gpuColW = std::max(ImGui::CalcTextSize("99.99 ms").x, ImGui::CalcTextSize("GPU Time").x) + cellPad;
+
 	if (ImGui::BeginTable("##StreamLODPerfTable", 4,
 			ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-		ImGui::TableSetupColumn(T(TKEY("diag_col_subsystem"), "Subsystem"), ImGuiTableColumnFlags_WidthFixed, 125.0f);
-		ImGui::TableSetupColumn(T(TKEY("diag_col_draws"), "Draws"), ImGuiTableColumnFlags_WidthFixed, 55.0f);
-		ImGui::TableSetupColumn(T(TKEY("diag_col_gpu"), "GPU Time"), ImGuiTableColumnFlags_WidthFixed, 75.0f);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_subsystem"), "Subsystem"), ImGuiTableColumnFlags_WidthFixed, subsysColW);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_draws"), "Draws"), ImGuiTableColumnFlags_WidthFixed, drawsColW);
+		ImGui::TableSetupColumn(T(TKEY("diag_col_gpu"), "GPU Time"), ImGuiTableColumnFlags_WidthFixed, gpuColW);
 		ImGui::TableSetupColumn(T(TKEY("diag_col_details"), "Resident / Visible"), ImGuiTableColumnFlags_WidthStretch);
 		ImGui::TableHeadersRow();
 
@@ -2143,8 +2450,14 @@ bool StreamLOD::IsProfilerPassActive(std::string_view passName) const noexcept
 
 float StreamLOD::GetLastFrameGpuTimeMs() const
 {
+	// NOTE: Do NOT gate on `globals::state->inWorld` here — `inWorld` is only true inside
+	// Deferred::Hooks::Main_RenderWorld, so it is false both during DepthPrepass (when
+	// UpdateAdaptiveLodForFrame samples GPU ms) and during Present (when PerformanceOverlay
+	// reads the Dynamic LOD row).
 	if (!loaded || !settings.Enabled || !globals::profiler || !globals::state ||
-		!globals::state->inWorld || Util::IsInterior() || globals::state->isMapMenuOpen) {
+		globals::state->isMainMenuOpen || globals::state->isLoadingMenuOpen ||
+		Util::IsInterior() || globals::state->isMapMenuOpen ||
+		activeWorldspaceId_ == streamlod::kInvalidFormId) {
 		return 0.0f;
 	}
 	float totalMs = 0.0f;
@@ -2197,6 +2510,13 @@ void StreamLOD::SetupResources()
 	(void)CreateVisibilityReadbackResources(device);
 	resourcesReady_ = meshOk && statesOk;
 	testSceneDirty_ = true;
+
+	// Run one-time background LRU cache pruning on startup if a disk limit is configured.
+	if (!startupCachePruneDone_ && settings.CacheMaxSizeGB > 0u) {
+		startupCachePruneDone_ = true;
+		const uint64_t capBytes = static_cast<uint64_t>(settings.CacheMaxSizeGB) * 1024ull * 1024ull * 1024ull;
+		StartAsyncCachePrune(capBytes);
+	}
 
 	logger::info("[StreamLOD] SetupResources complete (ready={})", resourcesReady_);
 }
@@ -2817,6 +3137,7 @@ void StreamLOD::ActivateWorldspace(
 	activeStaticBosStats_ = {};
 	staticLodSuppressionReady_ = false;
 	cellAttachTimes_.clear();
+	cellDetachTimes_.clear();
 	cellAttachInitialized_ = false;
 	prepassAttemptedFrame_ = UINT32_MAX;
 	prepassDepthFrame_ = UINT32_MAX;
@@ -3165,6 +3486,8 @@ void StreamLOD::BuildActiveCellFadeState(
 	const float fadeDuration = settings.ActiveCellFadeSeconds;
 	if (fadeDuration <= 0.005f) {
 		outCullGrid = liveGrid;
+		cellAttachTimes_.clear();
+		cellDetachTimes_.clear();
 		cellAttachInitialized_ = false;
 		return;
 	}
@@ -3174,44 +3497,101 @@ void StreamLOD::BuildActiveCellFadeState(
 		std::abs(liveGrid.originCellY - lastGridOriginY_) > 2;
 	if (bigJump) {
 		cellAttachTimes_.clear();
+		cellDetachTimes_.clear();
 	}
 
 	const auto packCellKey = [](int32_t cx, int32_t cy) -> int64_t {
 		return (static_cast<int64_t>(cx) << 32) | static_cast<int64_t>(static_cast<uint32_t>(cy));
 	};
+	const auto smoothStep01 = [](float t) noexcept -> float {
+		const float c = std::clamp(t, 0.0f, 1.0f);
+		return c * c * (3.0f - 2.0f * c);
+	};
 
-	// Prune cells that are no longer attached so walking away and returning fades smoothly again.
+	// Move cells that just detached from `liveGrid` into `cellDetachTimes_` so walking away
+	// fades Dynamic LOD smoothly back in (0 -> 1) instead of snapping in 1 frame.
 	for (auto it = cellAttachTimes_.begin(); it != cellAttachTimes_.end();) {
 		const int32_t cx = static_cast<int32_t>(it->first >> 32);
 		const int32_t cy = static_cast<int32_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFll));
 		if (!liveGrid.IsCellAttached(cx, cy)) {
+			if (!bigJump) {
+				cellDetachTimes_.try_emplace(it->first, nowTimer);
+			}
 			it = cellAttachTimes_.erase(it);
 		} else {
 			++it;
 		}
 	}
 
-	const uint32_t len = std::min<uint32_t>(liveGrid.gridLength, streamlod::ActiveCellGrid::kMaxGridLength);
-	for (uint32_t ly = 0u; ly < len; ++ly) {
-		for (uint32_t lx = 0u; lx < len; ++lx) {
+	// Pad the fade/cull grid by 1 cell on all sides (e.g. 5x5 -> 7x7 = 49 slots <= 64)
+	// so cells that just detached on the outer ring still have live CellFade slots!
+	const int32_t pad = (liveGrid.gridLength <= (streamlod::ActiveCellGrid::kMaxGridLength - 2u)) ? 1 : 0;
+	const uint32_t padLen = std::min<uint32_t>(
+		liveGrid.gridLength + static_cast<uint32_t>(pad * 2),
+		streamlod::ActiveCellGrid::kMaxGridLength);
+	outCullGrid.originCellX = liveGrid.originCellX - pad;
+	outCullGrid.originCellY = liveGrid.originCellY - pad;
+	outCullGrid.gridLength = padLen;
+	outCullGrid.attachedMask = 0u;
+	outCullGrid.valid = true;
+
+	// Attach overlap hold: keep Dynamic LOD solid briefly while Skyrim's native BSFadeNode finishes
+	// attaching and fading in the cell's 3D meshes, then smoothstep-dissolve 1 -> 0.
+	const float attachHold = std::min(fadeDuration * 0.35f, 0.18f);
+	const float attachDissolve = std::max(fadeDuration - attachHold, 0.06f);
+	const float detachDuration = std::max(fadeDuration * 0.70f, 0.06f);
+
+	const uint32_t liveLen = std::min<uint32_t>(liveGrid.gridLength, streamlod::ActiveCellGrid::kMaxGridLength);
+	for (uint32_t ly = 0u; ly < liveLen; ++ly) {
+		for (uint32_t lx = 0u; lx < liveLen; ++lx) {
 			const int32_t cx = liveGrid.originCellX + static_cast<int32_t>(lx);
 			const int32_t cy = liveGrid.originCellY + static_cast<int32_t>(ly);
 			if (!liveGrid.IsCellAttached(cx, cy)) {
 				continue;
 			}
 			const int64_t key = packCellKey(cx, cy);
+			cellDetachTimes_.erase(key);
 			auto [it, inserted] = cellAttachTimes_.emplace(key, bigJump ? (nowTimer - 10.0f) : nowTimer);
 			const float age = std::max(0.0f, nowTimer - it->second);
-			const uint32_t slot = ly * len + lx;
+			const uint32_t px = lx + static_cast<uint32_t>(pad);
+			const uint32_t py = ly + static_cast<uint32_t>(pad);
+			const uint32_t slot = py * padLen + px;
 			if (age >= fadeDuration) {
-				outCullGrid.SetLocalCellAttached(lx, ly, true);
+				outCullGrid.SetLocalCellAttached(px, py, true);
 				if (slot < 64u) {
 					outFadeCB.cellFade[slot] = 0.0f;
 				}
 			} else if (slot < 64u) {
-				outFadeCB.cellFade[slot] = std::clamp(1.0f - (age / fadeDuration), 0.0f, 1.0f);
+				if (age <= attachHold) {
+					outFadeCB.cellFade[slot] = 1.0f;
+				} else {
+					const float t = (age - attachHold) / attachDissolve;
+					outFadeCB.cellFade[slot] = 1.0f - smoothStep01(t);
+				}
 			}
 		}
+	}
+
+	// Smoothly ramp newly detached cells from 0 -> 1 inside the padded outer ring, then prune once complete.
+	for (auto it = cellDetachTimes_.begin(); it != cellDetachTimes_.end();) {
+		const float age = std::max(0.0f, nowTimer - it->second);
+		if (age >= detachDuration) {
+			it = cellDetachTimes_.erase(it);
+			continue;
+		}
+		const int32_t cx = static_cast<int32_t>(it->first >> 32);
+		const int32_t cy = static_cast<int32_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFll));
+		const int32_t px = cx - outCullGrid.originCellX;
+		const int32_t py = cy - outCullGrid.originCellY;
+		if (px >= 0 && py >= 0 &&
+			static_cast<uint32_t>(px) < padLen &&
+			static_cast<uint32_t>(py) < padLen) {
+			const uint32_t slot = static_cast<uint32_t>(py) * padLen + static_cast<uint32_t>(px);
+			if (slot < 64u) {
+				outFadeCB.cellFade[slot] = smoothStep01(age / detachDuration);
+			}
+		}
+		++it;
 	}
 
 	lastGridOriginX_ = liveGrid.originCellX;
@@ -4366,15 +4746,19 @@ void StreamLOD::RenderWorldPass(
 		? perFrameOverride
 		: (globals::game::perFrame.get() ? *globals::game::perFrame.get() : nullptr);
 
+	if (isPrimaryView) {
+		UpdateAdaptiveLodForFrame(currentFrame);
+	}
+
 	// Hoist TerrainDepth BEFORE Hi-Z pyramid construction during DepthPrepass (~0.06 ms) so BOTH
 	// StaticCull and TreeCull immediately gain free Hi-Z occlusion against distant mountain ridges
 	// (including in DepthPrepassMode 2/3 where DeferredColor reuses DepthPrepass's StaticCull!).
 	bool drewTerrainInPrepass = false;
 	if (isDepthPrepass && drawTerrain && activePerFrame != nullptr) {
 		RenderParamsCB terrainRcb{};
-		terrainRcb.activeGridOriginX = liveGrid.originCellX;
-		terrainRcb.activeGridOriginY = liveGrid.originCellY;
-		terrainRcb.activeGridLength = liveGrid.gridLength;
+		terrainRcb.activeGridOriginX = cullGrid.originCellX;
+		terrainRcb.activeGridOriginY = cullGrid.originCellY;
+		terrainRcb.activeGridLength = cullGrid.gridLength;
 		terrainRcb.flags = reverseZ ? kRenderFlagReverseZ : 0u;
 		terrainRcb.currentTimer = passTimer;
 		terrainRcb.ditherFrameCount = passDitherFrame;
@@ -4436,11 +4820,25 @@ void StreamLOD::RenderWorldPass(
 		}
 	}
 
-	const float staticMaxDist = (settings.StaticMaxDistance <= 0.0f)
-		? settings.MaxRenderDistance
-		: std::min(settings.StaticMaxDistance, settings.MaxRenderDistance);
+	const auto& adapt = isPrimaryView ? adaptiveOut_ : streamlod::AdaptiveLodOutput{};
+	const float effectiveTreeMaxDist = std::max(8192.0f, settings.MaxRenderDistance * adapt.treeMaxDistScale);
+	float staticMaxDist = (settings.StaticMaxDistance <= 0.0f)
+		? effectiveTreeMaxDist
+		: std::min(settings.StaticMaxDistance, effectiveTreeMaxDist);
+	if (adapt.staticMaxDistScale < 0.999f) {
+		const float baseStaticCap = (settings.StaticMaxDistance <= 0.0f)
+			? std::min(settings.MaxRenderDistance, 160000.0f)
+			: settings.StaticMaxDistance;
+		staticMaxDist = std::max(12288.0f, std::min(staticMaxDist, baseStaticCap * adapt.staticMaxDistScale));
+	}
+	const float effectiveStaticFarLodDist = (settings.StaticFarLodDistance > 0.0f)
+		? std::max(8192.0f, settings.StaticFarLodDistance * adapt.staticMidDistScale)
+		: ((adapt.staticMidDistScale < 0.999f) ? std::max(8192.0f, 36000.0f * adapt.staticMidDistScale) : 0.0f);
+	const float effectiveStaticUltraFarLodDist = (settings.StaticUltraFarLodDistance > 0.0f)
+		? std::max(16384.0f, settings.StaticUltraFarLodDistance * adapt.staticFarDistScale)
+		: ((adapt.staticFarDistScale < 0.999f) ? std::max(16384.0f, 80000.0f * adapt.staticFarDistScale) : 0.0f);
 	const float staticMinPixelSize = isPrimaryView
-		? settings.StaticMinPixelSize
+		? std::clamp(settings.StaticMinPixelSize + adapt.staticMinPixelAdd, 0.0f, 24.0f)
 		: std::max(3.0f, settings.StaticMinPixelSize);
 
 	// 1. Static Object GPU Culling (Milestone 3/4)
@@ -4457,8 +4855,8 @@ void StreamLOD::RenderWorldPass(
 			sc.cameraPos = { cam->world.translate.x, cam->world.translate.y, cam->world.translate.z };
 			sc.maxRenderDistance = staticMaxDist;
 			sc.minRenderDistance = 0.0f;
-			sc.farLodDistance = settings.StaticFarLodDistance;
-			sc.ultraFarLodDistance = settings.StaticUltraFarLodDistance;
+			sc.farLodDistance = effectiveStaticFarLodDist;
+			sc.ultraFarLodDistance = effectiveStaticUltraFarLodDist;
 			sc.forceFarLod = !isPrimaryView;
 			sc.projScale = projScale;
 			sc.minPixelSize = staticMinPixelSize;
@@ -4507,10 +4905,14 @@ void StreamLOD::RenderWorldPass(
 				mesh3DFadeWidth = (crossFadeInvWidth > 0.0f) ? (1.0f / crossFadeInvWidth) : 0.0f;
 			} else {
 				has3DResident = draw3DMeshes && tree3DManager_.GetResidentModelCount() > 0u;
-				const bool unlimited3DDist = (settings.Tree3DMaxDistance <= 0.0f);
-				mesh3DMaxDist = unlimited3DDist
-					? (settings.MaxRenderDistance + 1024.0f)
+				const bool adaptCaps3D = (adapt.tree3DMaxDistScale < 0.999f);
+				const bool unlimited3DDist = (settings.Tree3DMaxDistance <= 0.0f) && !adaptCaps3D;
+				const float base3DDist = (settings.Tree3DMaxDistance <= 0.0f)
+					? 48000.0f
 					: std::clamp(settings.Tree3DMaxDistance, 8192.0f, 80000.0f);
+				mesh3DMaxDist = unlimited3DDist
+					? (effectiveTreeMaxDist + 1024.0f)
+					: std::clamp(base3DDist * adapt.tree3DMaxDistScale, 8192.0f, 80000.0f);
 				mesh3DFadeWidth = unlimited3DDist
 					? 0.0f
 					: std::clamp(settings.Tree3DFadeWidth, 512.0f, mesh3DMaxDist * 0.5f);
@@ -4539,7 +4941,7 @@ void StreamLOD::RenderWorldPass(
 			cullInput.mesh3DFadeWidth = mesh3DFadeWidth;
 			cullInput.enableImpostors = drawImpostors;
 			cullInput.enableMesh3D = has3DResident;
-			cullInput.maxRenderDistance = settings.MaxRenderDistance;
+			cullInput.maxRenderDistance = effectiveTreeMaxDist;
 			cullInput.minRenderDistance = 0.0f;
 			cullInput.projScale = projScale;
 			cullInput.minPixelSize = isPrimaryView ? settings.MinPixelSize : std::max(2.0f, settings.MinPixelSize);
@@ -4614,9 +5016,10 @@ void StreamLOD::RenderWorldPass(
 		rcb.fogFarColor[2] = fog.farColor[2];
 		rcb.fogFarColor[3] = settings.DebugColorByCell ? 1.0f : 0.0f;
 		for (int i = 0; i < 4; ++i) rcb.fogParam[i] = fog.fogParam[i];
-		rcb.activeGridOriginX = liveGrid.originCellX;
-		rcb.activeGridOriginY = liveGrid.originCellY;
-		rcb.activeGridLength = liveGrid.gridLength;
+		const auto& rcbGrid = isPrimaryView ? cullGrid : liveGrid;
+		rcb.activeGridOriginX = rcbGrid.originCellX;
+		rcb.activeGridOriginY = rcbGrid.originCellY;
+		rcb.activeGridLength = rcbGrid.gridLength;
 		rcb.flags = (reverseZ ? kRenderFlagReverseZ : 0u) |
 		            ((passKind == TreePassKind::Reflections) ? kRenderFlagInReflection : 0u);
 		rcb.impostorTuning[0] = settings.ImpostorAlphaCutoff;
@@ -4738,8 +5141,8 @@ void StreamLOD::RenderWorldPass(
 				sr.maxRenderDistance = staticMaxDist;
 				sr.projScale = projScale;
 				sr.minPixelSize = staticMinPixelSize;
-				sr.farLodDistance = settings.StaticFarLodDistance;
-				sr.ultraFarLodDistance = settings.StaticUltraFarLodDistance;
+				sr.farLodDistance = effectiveStaticFarLodDist;
+				sr.ultraFarLodDistance = effectiveStaticUltraFarLodDist;
 				sr.forceFarLod = !isPrimaryView;
 				sr.depthOccluderOnly = isDepthPrepass && (depthPrepassMode == 2u);
 				sr.occluderMinRadius = settings.StaticOccluderMinRadius;
@@ -5825,6 +6228,11 @@ void StreamLOD::TickAutotest()
 			{ "distantGrassUsedCachedMode", gStats.usedCachedMode },
 			{ "distantGrassDraws", gStats.lastDrawCalls },
 			{ "distantGrassEmittedBlades", gStats.lastEmittedBlades },
+			{ "adaptiveQualityScale", std::round(adaptiveOut_.qualityScale * 1000.0) / 1000.0 },
+			{ "adaptiveStaticMidDistScale", std::round(adaptiveOut_.staticMidDistScale * 1000.0) / 1000.0 },
+			{ "adaptiveTree3DMaxDistScale", std::round(adaptiveOut_.tree3DMaxDistScale * 1000.0) / 1000.0 },
+			{ "adaptiveStaticMinPixelAdd", std::round(adaptiveOut_.staticMinPixelAdd * 100.0) / 100.0 },
+			{ "adaptiveCpuBoundGuarded", adaptiveOut_.cpuBoundGuarded },
 			{ "gpuMs", std::round(avgGpuMs * 1000.0) / 1000.0 },
 			{ "passGpuMs", passGpuMsJson },
 			{ "screenshotFile", "" },

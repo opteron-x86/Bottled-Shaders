@@ -61,6 +61,7 @@ constexpr std::uint32_t DirectionalSnow = 1u << 6;
 constexpr std::uint32_t ModelSpaceNormals = 1u << 7;
 constexpr std::uint32_t HasGlowMap = 1u << 8;
 constexpr std::uint32_t ExternalEmittance = 1u << 9;
+constexpr std::uint32_t HasVertexAlpha = 1u << 10;
 } // namespace StaticMeshMaterialFlags
 
 // Per-model GPU bucket descriptor uploaded to `StructuredBuffer<GpuStaticModelBucket>`.
@@ -114,8 +115,10 @@ struct alignas(16) GpuStaticCullParamsCB
 	std::uint32_t modelCount = 0u;
 	float farLodDistSq = 0.0f;      // Tier 1 (Mid LOD1) distance^2 (0 = disabled)
 	float ultraFarLodDistSq = 0.0f; // Tier 2 (Ultra-Far LOD2) distance^2 (0 = disabled)
+
+	float tierCrossFadeHalf[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x=midHalfBand, y=farHalfBand, z=midDist, w=farDist
 };
-static_assert(sizeof(GpuStaticCullParamsCB) == 192);
+static_assert(sizeof(GpuStaticCullParamsCB) == 208);
 STATIC_ASSERT_ALIGNAS_16(GpuStaticCullParamsCB);
 
 // Constant buffer bound per (submesh, tier) draw slot in `StaticObject3D.hlsl` (`cbuffer StaticDrawParams : register(b1)`).
@@ -133,7 +136,8 @@ struct alignas(16) StaticDrawParamsCB
 	float uvMinAndRange[4]{ 0.0f, 0.0f, 1.0f, 1.0f };        // xy = uvMin, zw = uvRange for unorm16x2 UV decode
 	std::uint32_t baseVertex = 0u;                           // Vertex base offset inside Mega-VB slab
 	std::uint32_t tierIndex = 0u;                            // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
-	std::uint32_t pad[2]{};
+	float boundRadius = 0.0f;                                // Local framing sphere radius (smooth pixel-size fade)
+	std::uint32_t tierAvailFlags = 0u;                       // bit 0 = hasMidLod, bit 1 = hasUltraFarLod
 	float animPivotAndSpeed[4]{ 0.0f, 0.0f, 0.0f, 0.0f };    // xyz = baked model-space pivot, w = angularSpeed (rad/s)
 	float animAxisAndPad[4]{ 0.0f, 0.0f, 1.0f, 0.0f };       // xyz = unit model-space spin axis, w = unused
 };
@@ -149,12 +153,14 @@ struct alignas(16) StaticDrawParamsSlot
 static_assert(sizeof(StaticDrawParamsSlot) == 256);
 STATIC_ASSERT_ALIGNAS_16(StaticDrawParamsSlot);
 
-// Per-frame weather directional snow tint/strength updated ONCE per Render() (`cbuffer StaticFrameParams : register(b3)`).
+// Per-frame weather directional snow tint/strength + tier cross-fade + smooth pixel/horizon fade (`register(b3)`).
 struct alignas(16) StaticFrameParamsCB
 {
 	float snowTintAndStr[4]{ 0.92f, 0.94f, 0.97f, 0.92f }; // rgb = directional snow tint, w = strength
+	float staticTierFade[4]{ 0.0f, 0.0f, 0.0f, 0.0f };     // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
+	float staticPixelAndDist[4]{ 0.0f, 0.0f, 0.0f, 0.0f }; // x = minPx, y = invPxFadeWidth, z = projScale, w = maxRenderDist
 };
-static_assert(sizeof(StaticFrameParamsCB) == 16);
+static_assert(sizeof(StaticFrameParamsCB) == 48);
 STATIC_ASSERT_ALIGNAS_16(StaticFrameParamsCB);
 
 struct StaticObjectConfig
@@ -307,6 +313,8 @@ struct ResidentStaticSubmesh
 	std::array<float, 3> animPivot{ 0.0f, 0.0f, 0.0f };
 	std::array<float, 3> animAxis{ 0.0f, 0.0f, 1.0f };
 	float animAngularSpeed = 0.0f;
+	float boundRadius = 0.0f;
+	std::uint32_t tierAvailFlags = 0u;
 };
 
 // Serialized DDC v5 blob (`StreamLOD/DDC/statics/<hh>/<hash>.s3d`) storing merged 24-byte packed

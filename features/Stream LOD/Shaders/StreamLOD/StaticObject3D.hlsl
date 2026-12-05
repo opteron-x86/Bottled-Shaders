@@ -72,7 +72,8 @@ cbuffer StaticDrawParams : register(b1)
 	float4 UvMinAndRange;        // xy = uvMin, zw = uvRange for unorm16x2 UV decode
 	uint BaseVertex;             // Vertex base offset inside Mega-VB slab
 	uint TierIndex;              // 0 = Near LOD0, 1 = Mid LOD1, 2 = Ultra-Far LOD2
-	uint2 DrawParamsPad;
+	float BoundRadius;           // Local framing sphere radius (for smooth pixel-size fade ramp)
+	uint TierAvailFlags;         // bit 0 = hasMidLod, bit 1 = hasUltraFarLod
 	float4 AnimPivotAndSpeed;    // xyz = baked model-space spin pivot, w = angularSpeedRadPerSec (0 = static)
 	float4 AnimAxisAndPad;       // xyz = unit model-space spin axis, w = unused
 };
@@ -83,11 +84,13 @@ cbuffer CellFadeParams : register(b2)
 	float4 CellFade[16];
 };
 
-// Byte-for-byte match with `streamlod::adapter::StaticFrameParamsCB` (16 bytes).
-// Updated once per Render() call for directional snow tint and strength.
+// Byte-for-byte match with `streamlod::adapter::StaticFrameParamsCB` (48 bytes).
+// Updated once per Render() call for directional snow, tier cross-fade, and smooth pixel/horizon fade.
 cbuffer StaticFrameParams : register(b3)
 {
-	float4 SnowTintAndStr; // rgb = directional snow sRGB albedo, w = directional snow strength (0..1)
+	float4 SnowTintAndStr;      // rgb = directional snow sRGB albedo, w = directional snow strength (0..1)
+	float4 StaticTierFade;      // x = midDist, y = midHalfBand, z = farDist, w = farHalfBand
+	float4 StaticPixelAndDist;  // x = minPixelSize, y = invPixelFadeWidth, z = projScale, w = maxRenderDist (0=unlimited)
 };
 
 static const uint kMatFlagAlphaTest         = 1u << 0;
@@ -100,6 +103,7 @@ static const uint kMatFlagDirectionalSnow   = 1u << 6;
 static const uint kMatFlagModelSpaceNorm    = 1u << 7;
 static const uint kMatFlagHasGlowMap        = 1u << 8;
 static const uint kMatFlagExternalEmittance = 1u << 9;
+static const uint kMatFlagHasVertexAlpha    = 1u << 10;
 
 // Optional per-instance directional snow bit in GpuStaticInstanceData::meta.y.
 static const uint kStaticInstFlagDirectionalSnow = 1u << 5;
@@ -127,7 +131,7 @@ struct VS_OUTPUT
 {
 	float4 Position : SV_POSITION0;
 	float2 TexCoord : TEXCOORD0;
-	float2 FadeParams : TEXCOORD1;
+	float3 FadeParams : TEXCOORD1; // x = combined fade [0..1], y = vtxAlpha, z = signed tier cross-fade dither
 };
 #else
 struct VS_OUTPUT
@@ -137,11 +141,11 @@ struct VS_OUTPUT
 	float4 PreviousWorldPosition : POSITION2; // Camera-relative position previous frame
 	float3 NormalWS : NORMAL0;
 	float2 TexCoord : TEXCOORD0;
-	float4 VertexColor : COLOR0;              // rgb = tinted vertex color, a = snow vertex mask
+	float4 VertexColor : COLOR0;              // rgb = tinted vertex color, a = snow vertex mask / vtxAlpha
 #	if !defined(DEFERRED)
 	float4 FogData : TEXCOORD1;               // rgb = raw fog color, a = raw fog factor (forward/reflections only)
 #	endif
-	float2 FadeParams : TEXCOORD2;            // x = streamFadeIn * cellFade [0..1], y = reserved
+	float2 FadeParams : TEXCOORD2;            // x = combined fade [0..1], y = signed tier cross-fade dither
 	nointerpolation uint InstanceFlags : TEXCOORD3;
 };
 #endif
@@ -151,6 +155,62 @@ struct VS_OUTPUT
 StructuredBuffer<PackedStaticVertex> MeshVertices : register(t0);
 StructuredBuffer<GpuStaticInstanceData> StaticInstances : register(t1);
 StructuredBuffer<uint> StaticVisibleIndices : register(t2);
+
+// Shared between DEPTH_ONLY VS and Color VS so Early-Z and Deferred Color produce bit-identical dither masks.
+void ComputeStaticDistanceAndTierFade(
+	float3 instOriginWorld,
+	float scale,
+	out float outDistFade,
+	out float outTierDither)
+{
+	const float3 instDv = instOriginWorld - StreamLODStereoMidpointPos();
+	const float dist = max(sqrt(dot(instDv, instDv)), 1.0f);
+
+	// 1. Smooth screen-space pixel-size ramp (fades objects cleanly over [minPx .. 1.65*minPx] instead of popping).
+	float distFade = 1.0f;
+	if (StaticPixelAndDist.x > 0.01f && StaticPixelAndDist.y > 0.0f && StaticPixelAndDist.z > 1.0f && BoundRadius > 0.0f) {
+		const float projPx = (BoundRadius * scale / dist) * StaticPixelAndDist.z;
+		const float pxT = saturate((projPx - StaticPixelAndDist.x) * StaticPixelAndDist.y);
+		distFade *= pxT * pxT * (3.0f - 2.0f * pxT);
+	}
+
+	// 2. Smooth horizon distance dissolve over the final 8% of MaxRenderDistance (when finite).
+	if (StaticPixelAndDist.w > 1.0f) {
+		const float horizonBand = max(StaticPixelAndDist.w * 0.08f, 1024.0f);
+		const float hT = saturate((StaticPixelAndDist.w - dist) / horizonBand);
+		distFade *= hT * hT * (3.0f - 2.0f * hT);
+	}
+	outDistFade = distFade;
+
+	// 3. Exact complementary Tier 0 <-> Tier 1 <-> Tier 2 cross-fade (+u outgoing, -(1-u) incoming, 0 outside).
+	float tierDither = 0.0f;
+	const bool hasMid = (TierAvailFlags & 1u) != 0u;
+	const bool hasFar = (TierAvailFlags & 2u) != 0u;
+	const float midDist = StaticTierFade.x;
+	const float midHalf = StaticTierFade.y;
+	const float farDist = StaticTierFade.z;
+	const float farHalf = StaticTierFade.w;
+
+	if (hasMid && midDist > 1.0f && midHalf > 1.0f && dist > (midDist - midHalf) && dist < (midDist + midHalf)) {
+		const float linU = saturate((dist - (midDist - midHalf)) / (2.0f * midHalf));
+		const float u = linU * linU * (3.0f - 2.0f * linU);
+		if (TierIndex == 0u) {
+			tierDither = u;
+		} else if (TierIndex == 1u) {
+			tierDither = -(1.0f - u);
+		}
+	} else if (hasFar && farDist > 1.0f && farHalf > 1.0f && dist > (farDist - farHalf) && dist < (farDist + farHalf)) {
+		const float linU = saturate((dist - (farDist - farHalf)) / (2.0f * farHalf));
+		const float u = linU * linU * (3.0f - 2.0f * linU);
+		const uint lowerTier = hasMid ? 1u : 0u;
+		if (TierIndex == lowerTier) {
+			tierDither = u;
+		} else if (TierIndex == 2u) {
+			tierDither = -(1.0f - u);
+		}
+	}
+	outTierDither = tierDither;
+}
 
 #	if defined(DEPTH_NULL_VS)
 
@@ -209,9 +269,15 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		ActiveGridOrigin,
 		ActiveGridLength,
 		CellFade);
+	float distFade = 1.0f;
+	float tierDither = 0.0f;
+	ComputeStaticDistanceAndTierFade(inst.posAndScale.xyz, scale, distFade, tierDither);
 	const float streamFadeIn =
-		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade;
-	vsout.FadeParams = float2(streamFadeIn, 0.0f);
+		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade * distFade;
+	const float vtxAlpha = ((MaterialFlags & kMatFlagHasVertexAlpha) != 0u)
+		? ((float)((v.packedColor >> 24u) & 0xFFu) * (1.0f / 255.0f))
+		: 1.0f;
+	vsout.FadeParams = float3(streamFadeIn, vtxAlpha, tierDither);
 	return vsout;
 }
 
@@ -312,9 +378,12 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 		ActiveGridOrigin,
 		ActiveGridLength,
 		CellFade);
+	float distFade = 1.0f;
+	float tierDither = 0.0f;
+	ComputeStaticDistanceAndTierFade(inst.posAndScale.xyz, scale, distFade, tierDither);
 	const float streamFadeIn =
-		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade;
-	vsout.FadeParams = float2(streamFadeIn, 0.0f);
+		saturate(max(0.0f, CurrentTimer - ReadyTime) / fadeDuration) * inst.colorAndFade.w * cellFade * distFade;
+	vsout.FadeParams = float2(streamFadeIn, tierDither);
 	vsout.InstanceFlags = inst.meta.y;
 
 #		if !defined(DEFERRED)
@@ -360,16 +429,25 @@ void main(VS_OUTPUT input)
 	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
 	[branch]
 	if (alphaTest) {
-		const float texAlpha = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2).a;
+		float texAlpha = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2).a;
+		if ((MaterialFlags & kMatFlagHasVertexAlpha) != 0u) {
+			texAlpha *= input.FadeParams.y;
+		}
 		if (texAlpha < AlphaTestThreshold) {
 			discard;
 		}
 	}
 
 	const float streamFadeIn = input.FadeParams.x;
-	if (streamFadeIn < 0.995f) {
+	const float tierDither = input.FadeParams.z;
+	if (streamFadeIn < 0.995f || abs(tierDither) > 0.001f) {
 		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
-		if (streamFadeIn < noise) {
+		if (tierDither > 0.001f && noise < tierDither) {
+			discard;
+		} else if (tierDither < -0.001f && noise >= (1.0f + tierDither)) {
+			discard;
+		}
+		if (streamFadeIn < 0.995f && streamFadeIn < noise) {
 			discard;
 		}
 	}
@@ -449,16 +527,28 @@ PS_OUTPUT main(VS_OUTPUT input, bool isFrontFace : SV_IsFrontFace)
 	const float4 tex = TexDiffuse.SampleGrad(AnisoWrapSampler, input.TexCoord, duv1, duv2);
 
 	const bool alphaTest = (MaterialFlags & kMatFlagAlphaTest) != 0u;
-	if (alphaTest && tex.a < AlphaTestThreshold) {
-		discard;
+	if (alphaTest) {
+		float alphaVal = tex.a;
+		if ((MaterialFlags & kMatFlagHasVertexAlpha) != 0u) {
+			alphaVal *= input.VertexColor.a;
+		}
+		if (alphaVal < AlphaTestThreshold) {
+			discard;
+		}
 	}
 
-	// Screen-door dither for stream fade-in and active-cell handoff fade-out.
+	// Screen-door dither for stream fade-in, active-cell handoff, pixel-size ramp, and complementary tier cross-fade.
 	// Bit-identical to DEPTH_ONLY pass for Early-Z parity.
 	const float streamFadeIn = input.FadeParams.x;
-	if (streamFadeIn < 0.995f) {
+	const float tierDither = input.FadeParams.y;
+	if (streamFadeIn < 0.995f || abs(tierDither) > 0.001f) {
 		const float noise = Random::InterleavedGradientNoise(input.Position.xy, DitherFrameCount);
-		if (streamFadeIn < noise) {
+		if (tierDither > 0.001f && noise < tierDither) {
+			discard;
+		} else if (tierDither < -0.001f && noise >= (1.0f + tierDither)) {
+			discard;
+		}
+		if (streamFadeIn < 0.995f && streamFadeIn < noise) {
 			discard;
 		}
 	}

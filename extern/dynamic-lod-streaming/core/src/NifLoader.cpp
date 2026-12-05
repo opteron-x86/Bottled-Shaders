@@ -19,8 +19,9 @@ constexpr std::uint32_t kNifBsVersionSse = 100u;
 constexpr std::uint32_t kNifBsVersionLe = 83u;
 
 // BSLightingShaderProperty / BSEffectShaderProperty flags (f1 = bits 0..31, f2 = bits 32..63)
-constexpr std::uint32_t kSf1GreyscaleToPaletteColor = 0x00000008u; // bit 3
-constexpr std::uint32_t kSf1GreyscaleToPaletteAlpha = 0x00000010u; // bit 4
+constexpr std::uint32_t kSf1LightingVertexAlpha = 0x00000008u;     // bit 3 on BSLightingShaderProperty (SLSF1_Vertex_Alpha)
+constexpr std::uint32_t kSf1GreyscaleToPaletteColor = 0x00000008u; // bit 3 on BSEffectShaderProperty
+constexpr std::uint32_t kSf1GreyscaleToPaletteAlpha = 0x00000010u; // bit 4 on BSEffectShaderProperty
 constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u;       // bit 12
 constexpr std::uint32_t kSf1OwnEmit = 0x00400000u;                 // bit 22
 constexpr std::uint32_t kSf1Decal = 0x04000000u;                   // bit 26
@@ -30,8 +31,10 @@ constexpr std::uint32_t kSf1ExternalEmittance = 0x20000000u;       // bit 29
 constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;       // bit 36 (32 + 4)
 constexpr std::uint32_t kSf2VertexColors = 0x00000020u;      // bit 37 (32 + 5)
 constexpr std::uint32_t kSf2GlowMap = 0x00000040u;           // bit 38 (32 + 6)
+constexpr std::uint32_t kSf2TruePbr = 0x00800000u;           // bit 55 (32 + 23, EShaderPropertyFlag::kMenuScreen)
 constexpr std::uint32_t kSf2TreeAnim = 0x20000000u;          // bit 61 (32 + 29)
 
+constexpr std::uint32_t kShaderTypeEnvMap = 1u;
 constexpr std::uint32_t kShaderTypeGlow = 2u;
 
 // NiAlphaProperty flags
@@ -960,6 +963,8 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
     mat.uvScale[1] = (std::isfinite(uvSy) && std::abs(uvSy) > 1e-6f) ? uvSy : 1.0f;
     mat.doubleSided = (f2 & kSf2DoubleSided) != 0u;
     mat.vertexColorsEnabled = (f2 & kSf2VertexColors) != 0u;
+    mat.vertexAlphaEnabled = (f1 & kSf1LightingVertexAlpha) != 0u;
+    mat.hasTruePbrFlag = (f2 & kSf2TruePbr) != 0u;
     mat.isTreeAnim = (f2 & kSf2TreeAnim) != 0u;
     mat.isModelSpaceNormals = (f1 & kSf1ModelSpaceNormals) != 0u;
     mat.hasGlowMap = (f2 & kSf2GlowMap) != 0u || (shaderType == kShaderTypeGlow);
@@ -1033,8 +1038,17 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
     mat.pbr.isFoliage = mat.alphaTestEnabled || mat.isTreeAnim;
     mat.pbr.alphaCutoff = mat.alphaTestEnabled ? mat.alphaTestThreshold : 0.5f;
 
+    // ParallaxGen / Complex Material meshes explicitly use EnvMap (shaderType=1) with an env/mask
+    // texture in slots 4/5 and kSf2TruePbr == 0. Never let unrelated PBRNifPatcher JSONs hijack
+    // those non-PBR Complex Material meshes into a different mod's PBR diffuse/shading path.
+    const bool isExplicitComplexMaterial =
+        !mat.hasTruePbrFlag &&
+        mat.shaderType == kShaderTypeEnvMap &&
+        !IsPbrTexturePath(mat.textureSlots[0]) &&
+        (!mat.textureSlots[4].empty() || !mat.textureSlots[5].empty());
+
     std::string explicitRmaos;
-    if (pbrCatalog)
+    if (pbrCatalog && !isExplicitComplexMaterial)
     {
         if (const TruePbrRule* rule = pbrCatalog->Match(mat.textureSlots[0]))
         {
@@ -1056,7 +1070,7 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
     }
 
     mat.pbr.rmaosPath = ResolveRmaosTexturePath(mat, explicitRmaos);
-    if (!mat.pbr.rmaosPath.empty())
+    if (mat.hasTruePbrFlag || !mat.pbr.rmaosPath.empty())
     {
         mat.pbr.isTruePbr = true;
     }
@@ -1360,15 +1374,22 @@ void ReadLeShape(
     if (!d.Read(hasColors)) return;
     if (hasColors != 0u)
     {
+        const auto sanitizeColor = [](float c) noexcept -> float {
+            return std::isfinite(c) ? std::clamp(c, 0.0f, 1.0f) : 1.0f;
+        };
         for (std::uint16_t i = 0u; i < numVerts; ++i)
         {
-            if (!d.Read(submesh.vertices[i].color.x) ||
-                !d.Read(submesh.vertices[i].color.y) ||
-                !d.Read(submesh.vertices[i].color.z) ||
-                !d.Read(submesh.vertices[i].color.w))
+            float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+            if (!d.Read(r) || !d.Read(g) || !d.Read(b) || !d.Read(a))
             {
                 return;
             }
+            submesh.vertices[i].color = {
+                sanitizeColor(r),
+                sanitizeColor(g),
+                sanitizeColor(b),
+                sanitizeColor(a)
+            };
         }
     }
 

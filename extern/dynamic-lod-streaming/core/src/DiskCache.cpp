@@ -1,7 +1,9 @@
 #include "streamlod/DiskCache.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -412,6 +414,24 @@ std::optional<std::vector<std::uint8_t>> DiskCache::Get(
     {
         return std::nullopt;
     }
+
+    // Close the file handle before lazily refreshing last_write_time (Windows requires closed
+    // handles for reliable timestamp updates). Throttled to 6 hours so warm cache hits stay
+    // metadata-free while active load-order entries remain protected from LRU pruning.
+    in.close();
+    {
+        std::error_code tsEc;
+        const auto mtime = std::filesystem::last_write_time(path, tsEc);
+        if (!tsEc)
+        {
+            const auto now = std::filesystem::file_time_type::clock::now();
+            if (now > mtime && (now - mtime) > std::chrono::hours(6))
+            {
+                std::filesystem::last_write_time(path, now, tsEc);
+            }
+        }
+    }
+
     return payload;
 }
 
@@ -591,6 +611,115 @@ std::uint64_t DiskCache::ClearOtherCategories(std::span<const std::string_view> 
     return removedCount;
 }
 
+DiskCachePruneResult DiskCache::PruneToMaxBytes(
+    std::uint64_t maxTotalBytes,
+    std::uint64_t targetTotalBytes) const
+{
+    DiskCachePruneResult result{};
+    if (maxTotalBytes == 0u)
+    {
+        return result;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(rootDir_, ec) || !std::filesystem::is_directory(rootDir_, ec))
+    {
+        return result;
+    }
+
+    struct EntryInfo
+    {
+        std::filesystem::path path;
+        std::uint64_t size = 0u;
+        std::filesystem::file_time_type mtime{};
+    };
+
+    std::vector<EntryInfo> entries;
+    std::vector<std::filesystem::path> dirs;
+    std::uint64_t totalBytes = 0u;
+
+    std::filesystem::recursive_directory_iterator it(
+        rootDir_, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec))
+    {
+        std::error_code entryEc;
+        if (it->is_directory(entryEc) && !entryEc)
+        {
+            dirs.push_back(it->path());
+            continue;
+        }
+        if (!it->is_regular_file(entryEc) || entryEc)
+        {
+            continue;
+        }
+        const auto& p = it->path();
+        if (p.extension() == ".tmp")
+        {
+            continue; // Never delete in-flight atomic Put temp files.
+        }
+        const std::uint64_t sz = it->file_size(entryEc);
+        if (entryEc)
+        {
+            continue;
+        }
+        const auto mt = it->last_write_time(entryEc);
+        if (entryEc)
+        {
+            continue;
+        }
+        totalBytes += sz;
+        entries.push_back(EntryInfo{ p, sz, mt });
+    }
+
+    result.remainingBytes = totalBytes;
+    if (totalBytes <= maxTotalBytes)
+    {
+        return result;
+    }
+
+    const std::uint64_t target = (targetTotalBytes > 0u && targetTotalBytes <= maxTotalBytes)
+        ? targetTotalBytes
+        : ((maxTotalBytes * 85u) / 100u);
+
+    std::sort(entries.begin(), entries.end(), [](const EntryInfo& a, const EntryInfo& b) {
+        if (a.mtime != b.mtime)
+        {
+            return a.mtime < b.mtime;
+        }
+        return a.path < b.path;
+    });
+
+    for (const EntryInfo& e : entries)
+    {
+        if (result.remainingBytes <= target)
+        {
+            break;
+        }
+        std::error_code rmEc;
+        if (std::filesystem::remove(e.path, rmEc) && !rmEc)
+        {
+            ++result.filesRemoved;
+            result.bytesFreed += e.size;
+            result.remainingBytes = (result.remainingBytes >= e.size) ? (result.remainingBytes - e.size) : 0u;
+        }
+    }
+
+    if (result.filesRemoved > 0u)
+    {
+        for (auto rit = dirs.rbegin(); rit != dirs.rend(); ++rit)
+        {
+            std::error_code rmEc;
+            if (std::filesystem::is_empty(*rit, rmEc) && !rmEc)
+            {
+                std::filesystem::remove(*rit, rmEc);
+            }
+        }
+    }
+
+    return result;
+}
+
 StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::path& cacheRoot)
 {
     StreamLodCacheInventory inv{};
@@ -635,6 +764,18 @@ StreamLodCacheInventory ComputeStreamLodCacheInventory(const std::filesystem::pa
     inv.total.entryCount = inv.worldIndex.entryCount + ddcTotal.entryCount;
     inv.total.totalBytes = inv.worldIndex.totalBytes + ddcTotal.totalBytes;
     return inv;
+}
+
+DiskCachePruneResult PruneStreamLodDdcToMaxBytes(
+    const std::filesystem::path& cacheRoot,
+    std::uint64_t maxDdcBytes)
+{
+    if (cacheRoot.empty() || maxDdcBytes == 0u)
+    {
+        return {};
+    }
+    const DiskCache ddc(cacheRoot / "DDC", 1u);
+    return ddc.PruneToMaxBytes(maxDdcBytes);
 }
 
 std::string FormatByteSize(std::uint64_t bytes)

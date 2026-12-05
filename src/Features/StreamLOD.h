@@ -26,6 +26,7 @@
 #include "StreamLOD/GpuTerrainManager.h"
 #include "StreamLOD/GpuTree3DManager.h"
 #include "StreamLOD/HostBridge.h"
+#include "streamlod/AdaptiveLodController.h"
 #include "streamlod/BosSwapCatalog.h"
 #include "streamlod/BsaArchive.h"
 #include "streamlod/DiskCache.h"
@@ -186,6 +187,16 @@ public:
 
 		// Render pass integration
 		bool EnableReflectionsPass = true;
+
+		// Adaptive LOD (opt-in zero-stutter per-frame quality governor)
+		bool EnableAdaptiveLOD = false;
+		uint32_t AdaptiveLodMode = 0u;      // 0 = Target FPS (with CPU-bound guard), 1 = Target GPU Budget (ms)
+		float AdaptiveTargetFps = 60.0f;    // Target total FPS in mode 0
+		float AdaptiveTargetGpuMs = 3.0f;   // Target Dynamic LOD GPU budget (ms) in mode 1
+		bool AdaptiveLodAggressive = false; // Allow trimming max horizon distances below 40% floor
+
+		// Disk cache management
+		uint32_t CacheMaxSizeGB = 8u;       // Automatic LRU DDC disk limit in GB (0 = Unlimited)
 	};
 
 	Settings settings{};
@@ -545,8 +556,9 @@ private:
 	bool staticConfigDirty_ = false;
 	bool staticLodSuppressionReady_ = false;
 
-	// Smooth 5x5 active-cell fade-out tracking
+	// Smooth padded active-cell attach-overlap & detach fade tracking
 	std::unordered_map<int64_t, float> cellAttachTimes_;
+	std::unordered_map<int64_t, float> cellDetachTimes_;
 	bool cellAttachInitialized_ = false;
 	int32_t lastGridOriginX_ = 0;
 	int32_t lastGridOriginY_ = 0;
@@ -620,7 +632,9 @@ private:
 	void MarkPresetCustomIfDiverged() noexcept;
 	void RefreshGpuVramInfo(bool force = false);
 	void StartAsyncCacheInventoryScan();
+	void StartAsyncCachePrune(uint64_t maxDdcBytes);
 	void ClearCacheBucket(std::string_view bucket);
+	void UpdateAdaptiveLodForFrame(uint32_t currentFrame);
 	void DrawGeneralTab();
 	void DrawTreesTab();
 	void DrawTerrainTab();
@@ -642,6 +656,14 @@ private:
 	std::jthread cacheClearThread_;
 	std::string cacheActionStatus_;
 	bool confirmClearAllCache_ = false;
+	bool startupCachePruneDone_ = false;
+
+	// Adaptive LOD runtime governor (per-frame snapshot shared between DepthPrepass & DeferredColor)
+	streamlod::AdaptiveLodController adaptiveLodController_{};
+	streamlod::AdaptiveLodOutput adaptiveOut_{};
+	uint32_t lastAdaptiveFrame_ = UINT32_MAX;
+	std::chrono::steady_clock::time_point lastAdaptiveTime_{};
+	bool hasLastAdaptiveTime_ = false;
 
 	// M5 animation previous-frame timer (exact zero-ghosting TAA/DLSS motion vectors)
 	// & primary-frame snapshot for RenderPostDeferred()

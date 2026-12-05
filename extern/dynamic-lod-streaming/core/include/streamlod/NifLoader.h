@@ -47,6 +47,8 @@ struct NifMaterial
     bool alphaBlendEnabled = false;
     bool doubleSided = false;
     bool vertexColorsEnabled = false;
+    bool vertexAlphaEnabled = false;
+    bool hasTruePbrFlag = false;
     bool isTreeAnim = false;
     bool isModelSpaceNormals = false;
     bool hasGlowMap = false;

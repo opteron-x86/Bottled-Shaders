@@ -27,6 +27,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Core Library (100% OS- and shader-fork-agnostic C++23; zero D3D11/SKSE/CS headers)
 # ---------------------------------------------------------------------------
 add_library(streamlod_core STATIC
+    core/src/AdaptiveLodController.cpp
     core/src/BosSwapCatalog.cpp
     core/src/BsaArchive.cpp
     core/src/Decompress.cpp
