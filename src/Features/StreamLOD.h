@@ -507,6 +507,8 @@ private:
 	std::unique_ptr<ConstantBuffer> tree3DDrawParamsCB_;
 	std::unique_ptr<ConstantBuffer> prepassPerFrameCB_;
 	std::unique_ptr<ConstantBuffer> postDeferredPerFrameCB_;
+	std::unique_ptr<ConstantBuffer> postDeferredRenderParamsCB_;
+	std::unique_ptr<ConstantBuffer> postDeferredCellFadeCB_;
 	winrt::com_ptr<ID3D11Buffer> quadIndexBuf_;
 
 	// Zero-stall async GPU visibility readback ring (2-frame maturity, D3D11_MAP_FLAG_DO_NOT_WAIT)
@@ -699,8 +701,6 @@ private:
 	float postDeferredTimer_ = 0.0f;
 	bool postDeferredReverseZ_ = false;
 	bool postDeferredPerFrameValid_ = false;
-	RenderParamsCB postDeferredRenderParams_{};
-	CellFadeCB postDeferredCellFade_{};
 	bool deferredFallbackLogged_ = false;
 	bool postDeferredFallbackLogged_ = false;
 

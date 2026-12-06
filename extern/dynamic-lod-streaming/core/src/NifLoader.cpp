@@ -1400,16 +1400,16 @@ void ReadLeShape(
         };
         for (std::uint16_t i = 0u; i < numVerts; ++i)
         {
-            float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-            if (!d.Read(r) || !d.Read(g) || !d.Read(b) || !d.Read(a))
+            float cr = 1.0f, cg = 1.0f, cb = 1.0f, ca = 1.0f;
+            if (!d.Read(cr) || !d.Read(cg) || !d.Read(cb) || !d.Read(ca))
             {
                 return;
             }
             submesh.vertices[i].color = {
-                sanitizeColor(r),
-                sanitizeColor(g),
-                sanitizeColor(b),
-                sanitizeColor(a)
+                sanitizeColor(cr),
+                sanitizeColor(cg),
+                sanitizeColor(cb),
+                sanitizeColor(ca)
             };
         }
     }
