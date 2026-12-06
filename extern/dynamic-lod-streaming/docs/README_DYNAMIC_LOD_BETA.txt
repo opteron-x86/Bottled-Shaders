@@ -25,9 +25,10 @@ IMPORTANT — Unofficial Overlay Package & Licensing Notice
     https://github.com/opteron-x86/dynamic-lod-streaming
 - Modified `CommunityShaders.dll` & host shader integration: GPL-3.0 with
   Modding & Linking Exceptions (see COPYING.txt and EXCEPTIONS.md).
-  Corresponding Source branches:
-    * CS v2.0.2 fork:      https://github.com/opteron-x86/skyrim-community-shaders (branch: v2.0.2-dynamic-lod)
-    * Bottled 2.0.7 fork:  https://github.com/opteron-x86/Bottled-Shaders (branch: feat/streamlod-m1a)
+  Corresponding Source branches (shared GitHub fork network):
+    * CS v2.0.2 branch:    https://github.com/opteron-x86/Bottled-Shaders/tree/v2.0.2-dynamic-lod
+                           (branched directly from official Community Shaders tag v2.0.2)
+    * Bottled 2.0.7:       https://github.com/opteron-x86/Bottled-Shaders/tree/feat/streamlod-m1a
 
 Requirements
 ------------
