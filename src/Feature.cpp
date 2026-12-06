@@ -34,6 +34,7 @@
 #include "Features/Skin.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
+#include "Features/StreamLOD.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainHelper.h"
@@ -288,7 +289,8 @@ const std::vector<Feature*>& Feature::GetFeatureList()
 		&globals::features::physicalSky,
 		&globals::features::skin,
 		&globals::features::postProcessing,
-		&globals::features::proceduralAurora
+		&globals::features::proceduralAurora,
+		&globals::features::streamLOD
 	};
 
 	return features;

@@ -6,7 +6,7 @@ struct LODBlending : Feature
 	virtual std::string GetDisplayName() override { return T("feature.lod_blending.name", "LOD Blending"); }
 	virtual inline std::string GetShortName() override { return "LODBlending"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "LOD_BLENDING"; }
-	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kLOD; }
 	/** @brief Returns a localized description and list of key features for the UI summary panel. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
@@ -29,7 +29,7 @@ struct LODBlending : Feature
 		float LODTerrainGamma = 1;
 		float LODObjectGamma = 1;
 		float LODObjectSnowGamma = 1;
-		float pad;
+		uint SuppressActiveCellLodBlend = 0;  // Runtime-populated in FeatureBuffer.cpp when StreamLOD Terrain LOD is active
 	};
 
 	Settings settings;

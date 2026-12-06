@@ -194,7 +194,7 @@ namespace SharedData
 		float LODTerrainGamma;
 		float LODObjectGamma;
 		float LODObjectSnowGamma;
-		float pad0;
+		uint SuppressActiveCellLodBlend;
 	};
 
 	struct HairSpecularSettings

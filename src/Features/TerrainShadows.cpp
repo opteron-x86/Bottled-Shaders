@@ -214,7 +214,11 @@ void TerrainShadows::DrawDebugSection()
 	}
 	const auto* i18n = I18n::GetSingleton();
 	ImGui::TextUnformatted(i18n->Format(TKEY("debug_current_worldspace"), { { "editor_id", curr_worldspace }, { "name", curr_worldspace_name } }, "Current worldspace: {editor_id} ({name})").c_str());
-	ImGui::TextUnformatted(i18n->Format(TKEY("debug_has_height_map"), { { "value", heightmaps.contains(curr_worldspace) ? T(TKEY("debug_yes"), "yes") : T(TKEY("debug_no"), "no") } }, "Has height map: {value}").c_str());
+	const bool hasHeightMap = heightmaps.contains(curr_worldspace) || (cachedHeightmap && cachedHeightmap->worldspace == curr_worldspace);
+	ImGui::TextUnformatted(i18n->Format(TKEY("debug_has_height_map"), { { "value", hasHeightMap ? T(TKEY("debug_yes"), "yes") : T(TKEY("debug_no"), "no") } }, "Has height map: {value}").c_str());
+	if (usingLiveHeightmap_ && cachedHeightmap && cachedHeightmap->worldspace == curr_worldspace) {
+		ImGui::TextDisabled("Source: Dynamic LOD live terrain atlas");
+	}
 
 	ImGui::Separator();
 
@@ -382,10 +386,10 @@ void TerrainShadows::LoadHeightmap()
 		return;
 
 	std::string worldspace_name = worldspace->GetFormEditorID();
-	if (!heightmaps.contains(worldspace_name))  // no height map for that, but we don't remove cache
+	if (cachedHeightmap && cachedHeightmap->worldspace == worldspace_name)  // already cached (disk or live Dynamic LOD feed)
 		return;
 
-	if (cachedHeightmap && cachedHeightmap->worldspace == worldspace_name)  // already cached
+	if (!heightmaps.contains(worldspace_name))  // no disk height map for that; keep any existing cache until live feed updates
 		return;
 
 	auto device = globals::d3d::device;
@@ -428,10 +432,92 @@ void TerrainShadows::LoadHeightmap()
 		texHeightMap->CreateSRV(srvDesc);
 
 		cachedHeightmap = &heightmaps[worldspace_name];
+		usingLiveHeightmap_ = false;
 	}
 
 	shadowUpdateIdx = 0;
 	needPrecompute = true;
+}
+
+bool TerrainShadows::SetLiveHeightmap(
+	const std::string& worldspaceEditorId,
+	ID3D11Texture2D* heightTexR16Unorm,
+	float minX,
+	float minY,
+	float maxX,
+	float maxY,
+	float minZ,
+	float maxZ,
+	bool preferOverDisk)
+{
+	if (!loaded || worldspaceEditorId.empty() || !heightTexR16Unorm)
+		return false;
+
+	if (!preferOverDisk && heightmaps.contains(worldspaceEditorId))
+		return false;
+
+	D3D11_TEXTURE2D_DESC desc{};
+	heightTexR16Unorm->GetDesc(&desc);
+	if (desc.Width == 0u || desc.Height == 0u)
+		return false;
+
+	// Texture2D takes ownership of one COM ref on its raw ID3D11Texture2D*.
+	heightTexR16Unorm->AddRef();
+	auto wrapped = std::make_unique<Texture2D>(heightTexR16Unorm, "TerrainShadows::StreamLodLiveHeightMap");
+	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+		.Format = desc.Format,
+		.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+		.Texture2D = {
+			.MostDetailedMip = 0,
+			.MipLevels = 1 }
+	};
+	wrapped->CreateSRV(srvDesc);
+
+	liveHeightmapMeta_ = {};
+	liveHeightmapMeta_.dir = L"<StreamLOD>";
+	liveHeightmapMeta_.filename = worldspaceEditorId + ".StreamLOD.LiveHeightMap";
+	liveHeightmapMeta_.worldspace = worldspaceEditorId;
+	// Match TerrainShadows convention: row 0 = North (maxY), row H-1 = South (minY).
+	liveHeightmapMeta_.pos0 = { minX, maxY, minZ };
+	liveHeightmapMeta_.pos1 = { maxX, minY, maxZ };
+	liveHeightmapMeta_.zRange = { minZ, std::max(maxZ, minZ + 1.0f) };
+
+	texHeightMap = std::move(wrapped);
+	cachedHeightmap = &liveHeightmapMeta_;
+	usingLiveHeightmap_ = true;
+	shadowUpdateIdx = 0;
+	needPrecompute = true;
+
+	logger::info(
+		"[Terrain Shadows] Bound live Dynamic LOD heightmap for '{}' ({}x{}, XY=[{:.0f}..{:.0f}, {:.0f}..{:.0f}], Z=[{:.0f}..{:.0f}])",
+		worldspaceEditorId,
+		desc.Width,
+		desc.Height,
+		minX,
+		maxX,
+		minY,
+		maxY,
+		minZ,
+		maxZ);
+	return true;
+}
+
+void TerrainShadows::ClearLiveHeightmap()
+{
+	if (!usingLiveHeightmap_)
+		return;
+	if (texShadowHeight && globals::d3d::context) {
+		ID3D11ShaderResourceView* nullSrv = nullptr;
+		globals::d3d::context->PSSetShaderResources(60, 1, &nullSrv);
+		globals::d3d::context->CSSetShaderResources(60, 1, &nullSrv);
+	}
+	texShadowHeight.reset();
+	texHeightMap.reset();
+	cachedHeightmap = nullptr;
+	liveHeightmapMeta_ = {};
+	usingLiveHeightmap_ = false;
+	shadowUpdateIdx = 0;
+	needPrecompute = false;
 }
 
 void TerrainShadows::Precompute()

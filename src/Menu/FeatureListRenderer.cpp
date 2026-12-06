@@ -496,6 +496,8 @@ std::string FeatureListRenderer::TranslateCategory(std::string_view category)
 		return T("feature.category.grass", "Grass");
 	if (category == FeatureCategories::kLandscapeAndTextures)
 		return T("feature.category.landscape_and_textures", "Landscape & Textures");
+	if (category == FeatureCategories::kLOD)
+		return T("feature.category.lod", "LOD");
 	if (category == FeatureCategories::kLighting)
 		return T("feature.category.lighting", "Lighting");
 	if (category == FeatureCategories::kMaterials)

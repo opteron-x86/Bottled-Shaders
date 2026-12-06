@@ -1713,43 +1713,53 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 #	if defined(LOD_LAND_BLEND)
-	float4 lodLandColor;
-	float4 sampledLodLandColor;
-
-#		if defined(TERRAIN_VARIATION)
-	float2 blendColorUV = input.TexCoord0.zw;
-	[branch] if (SharedData::terrainVariationSettings.enableLODTerrainTilingFix)
-		lodLandColor = StochasticSampleLOD(screenNoise, TexLandLodBlend1Sampler, SampLandLodBlend1Sampler, blendColorUV, sampledLodLandColor);
-	else
-	{
-		sampledLodLandColor = TexLandLodBlend1Sampler.SampleBias(SampLandLodBlend1Sampler, blendColorUV, SharedData::MipBias);
-		lodLandColor = ColorManagement::DiffuseToWorking(sampledLodLandColor);
-	}
+	float4 lodLandColor = 0;
+	float4 sampledLodLandColor = 0;
+	float lodLandFadeFactor = 1.0;
+	float lodLandBlendFactor = 0.0;
+#		if defined(LOD_BLENDING)
+	const bool allowLodLandBlend = (SharedData::lodBlendingSettings.SuppressActiveCellLodBlend == 0u);
 #		else
-	sampledLodLandColor = TexLandLodBlend1Sampler.Sample(SampLandLodBlend1Sampler, input.TexCoord0.zw);
-	lodLandColor = ColorManagement::DiffuseToWorking(sampledLodLandColor);
+	const bool allowLodLandBlend = true;
 #		endif
-	// Matches the LOD terrain shader, which applies Color::Albedo to its non-PBR base color.
-	lodLandColor.xyz = Color::LambertAlbedo(lodLandColor.xyz);
+
+	[branch] if (allowLodLandBlend)
+	{
+		lodLandBlendFactor = LODTexParams.z * input.LandBlendWeights2.w;
+#		if defined(TERRAIN_VARIATION)
+		float2 blendColorUV = input.TexCoord0.zw;
+		[branch] if (SharedData::terrainVariationSettings.enableLODTerrainTilingFix)
+			lodLandColor = StochasticSampleLOD(screenNoise, TexLandLodBlend1Sampler, SampLandLodBlend1Sampler, blendColorUV, sampledLodLandColor);
+		else
+		{
+			sampledLodLandColor = TexLandLodBlend1Sampler.SampleBias(SampLandLodBlend1Sampler, blendColorUV, SharedData::MipBias);
+			lodLandColor = ColorManagement::DiffuseToWorking(sampledLodLandColor);
+		}
+#		else
+		sampledLodLandColor = TexLandLodBlend1Sampler.Sample(SampLandLodBlend1Sampler, input.TexCoord0.zw);
+		lodLandColor = ColorManagement::DiffuseToWorking(sampledLodLandColor);
+#		endif
+		// Matches the LOD terrain shader, which applies Color::Albedo to its non-PBR base color.
+		lodLandColor.xyz = Color::LambertAlbedo(lodLandColor.xyz);
 
 #		if defined(LOD_BLENDING)
-	lodLandColor.xyz = pow(abs(lodLandColor.xyz), SharedData::lodBlendingSettings.LODTerrainGamma) * SharedData::lodBlendingSettings.LODTerrainBrightness;
+		lodLandColor.xyz = pow(abs(lodLandColor.xyz), SharedData::lodBlendingSettings.LODTerrainGamma) * SharedData::lodBlendingSettings.LODTerrainBrightness;
 #		endif  // LOD_BLENDING
 #		if defined(ENABLE_LL)
-	float lodBlendParameter = GetLodLandBlendParameter(sampledLodLandColor.xyz);
+		float lodBlendParameter = GetLodLandBlendParameter(sampledLodLandColor.xyz);
 #		else
-	float lodBlendParameter = GetLodLandBlendParameter(lodLandColor.xyz);
+		float lodBlendParameter = GetLodLandBlendParameter(lodLandColor.xyz);
 #		endif
-	float lodBlendMask = TexLandLodBlend2Sampler.Sample(SampLandLodBlend2Sampler, 3.0.xx * input.TexCoord0.zw).x;
-	float lodLandFadeFactor = GetLodLandBlendMultiplier(lodBlendParameter, lodBlendMask);
-	float lodLandBlendFactor = LODTexParams.z * input.LandBlendWeights2.w;
-	normal.xyz = lerp(normal.xyz, float3(0, 0, 1), lodLandBlendFactor);
+		float lodBlendMask = TexLandLodBlend2Sampler.Sample(SampLandLodBlend2Sampler, 3.0.xx * input.TexCoord0.zw).x;
+		lodLandFadeFactor = GetLodLandBlendMultiplier(lodBlendParameter, lodBlendMask);
+		normal.xyz = lerp(normal.xyz, float3(0, 0, 1), lodLandBlendFactor);
 
 #		if !defined(TRUE_PBR)
-	baseColor.w = 0;
-	baseColor = lerp(baseColor, lodLandColor * lodLandFadeFactor, lodLandBlendFactor);
-	glossiness = lerp(glossiness, 0, lodLandBlendFactor);
+		baseColor.w = 0;
+		baseColor = lerp(baseColor, lodLandColor * lodLandFadeFactor, lodLandBlendFactor);
+		glossiness = lerp(glossiness, 0, lodLandBlendFactor);
 #		endif
+	}
 #	endif  // LOD_LAND_BLEND
 
 #	if defined(DO_ALPHA_TEST) && !defined(SPARKLE) && !(defined(LANDSCAPE) && !defined(LOD_LAND_BLEND))

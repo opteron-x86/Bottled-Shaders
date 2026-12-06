@@ -46,7 +46,24 @@ public:
 		float2 zRange;
 	};
 	std::unordered_map<std::string, HeightMapMetadata> heightmaps;
-	HeightMapMetadata* cachedHeightmap;
+	HeightMapMetadata* cachedHeightmap = nullptr;
+	HeightMapMetadata liveHeightmapMeta_{};
+	bool usingLiveHeightmap_ = false;
+
+	/** @brief Injects a live runtime R16_UNORM (North-at-top) heightmap (e.g. from Dynamic LOD M2) for any worldspace lacking an offline DDS heightmap. */
+	bool SetLiveHeightmap(
+		const std::string& worldspaceEditorId,
+		ID3D11Texture2D* heightTexR16Unorm,
+		float minX,
+		float minY,
+		float maxX,
+		float maxY,
+		float minZ,
+		float maxZ,
+		bool preferOverDisk = false);
+
+	/** @brief Releases any previously injected live runtime heightmap. */
+	void ClearLiveHeightmap();
 
 	struct ShadowUpdateCB
 	{
