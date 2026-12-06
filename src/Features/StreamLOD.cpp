@@ -2553,6 +2553,12 @@ void StreamLOD::SetupResources()
 	postDeferredPerFrameCB_ = std::make_unique<ConstantBuffer>(
 		ConstantBufferDesc<streamlod::host::FallbackPerFrameCB>(),
 		"StreamLOD::PostDeferredPerFrameCB");
+	postDeferredRenderParamsCB_ = std::make_unique<ConstantBuffer>(
+		ConstantBufferDesc<RenderParamsCB>(),
+		"StreamLOD::PostDeferredRenderParamsCB");
+	postDeferredCellFadeCB_ = std::make_unique<ConstantBuffer>(
+		ConstantBufferDesc<CellFadeCB>(),
+		"StreamLOD::PostDeferredCellFadeCB");
 
 	treeCullPipeline_.SetupResources();
 	testCullPipeline_.SetupResources();
@@ -4647,7 +4653,7 @@ void StreamLOD::RenderPostDeferred()
 	auto* device = globals::d3d::device;
 	auto* ctx = globals::d3d::context;
 	auto* cam = RE::Main::WorldRootCamera();
-	if (!device || !ctx || !cam || !renderParamsCB_ || !cellFadeCB_) {
+	if (!device || !ctx || !cam || !postDeferredRenderParamsCB_ || !postDeferredCellFadeCB_) {
 		return;
 	}
 
@@ -4750,11 +4756,6 @@ void StreamLOD::RenderPostDeferred()
 		streamlod::host::ScopedD3D11StateGuard stateGuard(ctx);
 
 		if (streamlod::host::BindMainColorAndReadOnlyDepthTarget(ctx)) {
-			// Re-upload primary-view RenderParamsCB & CellFadeCB in case RenderReflections()
-			// overwrote them between RenderDeferred() and RenderPostDeferred().
-			renderParamsCB_->Update(postDeferredRenderParams_);
-			cellFadeCB_->Update(postDeferredCellFade_);
-
 			const auto [screenW, screenH] = globals::game::renderer->GetScreenSize();
 			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
 			D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
@@ -4764,8 +4765,8 @@ void StreamLOD::RenderPostDeferred()
 				(void)distantVfxManager_.Tick(device, ctx, postDeferredTimer_, 4u);
 				if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantVfx");
 				streamlod::adapter::DistantVfxRenderInput vi{};
-				vi.renderParamsCB = renderParamsCB_->CB();
-				vi.cellFadeCB = cellFadeCB_->CB();
+				vi.renderParamsCB = postDeferredRenderParamsCB_->CB();
+				vi.cellFadeCB = postDeferredCellFadeCB_->CB();
 				vi.perFrameCBOverride = postPerFrameOverride;
 				vi.activeCells = postDeferredCullGrid_;
 				vi.frustum = postDeferredFrustum_;
@@ -4788,8 +4789,8 @@ void StreamLOD::RenderPostDeferred()
 			if (wantLights) {
 				if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantLights");
 				streamlod::adapter::DistantLightRenderInput li{};
-				li.renderParamsCB = renderParamsCB_->CB();
-				li.cellFadeCB = cellFadeCB_->CB();
+				li.renderParamsCB = postDeferredRenderParamsCB_->CB();
+				li.cellFadeCB = postDeferredCellFadeCB_->CB();
 				li.perFrameCBOverride = postPerFrameOverride;
 				li.activeCells = postDeferredCullGrid_;
 				li.enableActiveCellCull = settings.EnableActiveCellCulling;
@@ -5412,8 +5413,12 @@ void StreamLOD::RenderWorldPass(
 			postDeferredFrustum_ = frustum;
 			postDeferredTimer_ = passTimer;
 			postDeferredReverseZ_ = reverseZ;
-			postDeferredRenderParams_ = rcb;
-			postDeferredCellFade_ = fadeCB;
+			if (postDeferredRenderParamsCB_) {
+				postDeferredRenderParamsCB_->Update(rcb);
+			}
+			if (postDeferredCellFadeCB_) {
+				postDeferredCellFadeCB_->Update(fadeCB);
+			}
 		}
 
 		bool targetsBound = anythingToDraw && (activePerFrame != nullptr);
