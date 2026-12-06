@@ -55,14 +55,20 @@ struct NifMaterial
     bool externalEmittance = false;
     bool ownEmit = false;
     bool isDecal = false;
+    bool isRefraction = false;      // SLSF1_Refraction (0x8000) or SLSF1_Fire_Refraction (0x10000) heat-shimmer planes
+    bool isBillboard = false;       // Shape descends from a NiBillboardNode (camera-facing sprite card)
 
-    // Milestone 5B: BSEffectShaderProperty + NiAlphaProperty blend & UV scroll metadata
+    // Milestone 5B: BSEffectShaderProperty + NiAlphaProperty blend, falloff & UV scroll metadata
     bool isEffectShader = false;
     bool isAdditiveBlend = false;
-    std::uint8_t srcBlendMode = 6u; // NiAlphaProperty::ALPHA_SRC_ALPHA
-    std::uint8_t dstBlendMode = 7u; // NiAlphaProperty::ALPHA_INV_SRC_ALPHA
-    std::string greyscaleTexPath;   // Optional greyscale-to-palette gradient (e.g. GradWhiteWater.dds)
+    bool isPureAdditiveBlend = false; // src=ONE (0) && dst=ONE (0)
+    bool hasEffectLighting = false;   // SLSF2_Effect_Lighting (0x80)
+    bool useFalloff = false;          // SLSF1_Falloff (0x20) Fresnel silhouette fade
+    std::uint8_t srcBlendMode = 6u;   // NiAlphaProperty::ALPHA_SRC_ALPHA
+    std::uint8_t dstBlendMode = 7u;   // NiAlphaProperty::ALPHA_INV_SRC_ALPHA
+    std::string greyscaleTexPath;     // Optional greyscale-to-palette gradient (e.g. GradWhiteWater.dds)
     std::array<float, 4> baseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    std::array<float, 4> falloffParams{ 1.0f, 0.0f, 1.0f, 1.0f }; // startAngle, stopAngle, startOpacity, stopOpacity
     float baseColorScale = 1.0f;
     float uvScrollSpeed[2]{ 0.0f, 0.0f }; // UV units / sec from BSEffectShaderPropertyFloatController
     float softFalloffDepth = 0.0f;

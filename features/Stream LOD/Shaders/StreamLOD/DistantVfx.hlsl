@@ -16,12 +16,13 @@
 #include "Common/SharedData.hlsli"
 #include "StreamLOD/Common.hlsli"
 
-// Byte-for-byte match with `streamlod::adapter::DistantVfxVertex` (24 bytes).
+// Byte-for-byte match with `streamlod::adapter::DistantVfxVertex` (28 bytes).
 struct DistantVfxVertex
 {
 	float3 position;
+	uint packedNormal; // Octahedral snorm16x2
 	float2 uv;
-	uint packedColor; // RGBA8_UNORM
+	uint packedColor;  // RGBA8_UNORM
 };
 
 // Byte-for-byte match with `streamlod::GpuStaticInstanceData` (64 bytes, 16-byte aligned).
@@ -49,7 +50,7 @@ cbuffer RenderParams : register(b0)
 	float2 TimingReserved;
 };
 
-// Byte-for-byte match with `streamlod::adapter::DistantVfxDrawCB` (80 bytes).
+// Byte-for-byte match with `streamlod::adapter::DistantVfxDrawCB` (96 bytes).
 cbuffer DistantVfxDrawParams : register(b1)
 {
 	uint FirstInstance;
@@ -60,7 +61,9 @@ cbuffer DistantVfxDrawParams : register(b1)
 	float4 BaseColor;            // rgba = BSEffectShaderProperty baseColor (sRGB)
 	float4 ScrollAndParams;      // xy = uvScrollSpeed (UV/s), z = baseColorScale, w = lightingInfluence [0..1]
 	float4 RangeAndFade;         // x = maxDistance, y = minDistance, z = readyTime, w = globalAlphaScale
-	uint4 CullFlags;             // x = bit0 activeGrid, bit1 checkVis, bit2 reverseZ
+	float4 FalloffData;          // x = startAngle, y = stopAngle, z = startOpacity, w = stopOpacity
+	uint3 CullFlags;             // x = bit0 activeGrid, bit1 checkVis, bit2 reverseZ
+	float AlphaTestThreshold;    // NiAlphaProperty alpha-test threshold [0..1]
 };
 
 // Byte-for-byte match with `StreamLOD::CellFadeCB` (256 bytes).
@@ -77,6 +80,8 @@ static const uint kVfxFlagGreyscaleAlpha   = 1u << 4;
 static const uint kVfxFlagHasGreyscaleTex  = 1u << 5;
 static const uint kVfxFlagAlphaTest        = 1u << 6;
 static const uint kVfxFlagWaterSurface     = 1u << 7;
+static const uint kVfxFlagUseFalloff       = 1u << 8;
+static const uint kVfxFlagPureAdditive     = 1u << 9;
 
 static const uint kVfxCullActiveGrid = 1u << 0;
 static const uint kVfxCullCheckVis   = 1u << 1;
@@ -85,6 +90,18 @@ float3 StreamLODVfxRotateQuat(float3 v, float4 q)
 {
 	const float3 t = 2.0f * cross(q.xyz, v);
 	return v + q.w * t + cross(q.xyz, t);
+}
+
+float3 DecodeVfxOctNormal(uint packed)
+{
+	const int sx = (int)(packed << 16u) >> 16;
+	const int sy = (int)packed >> 16;
+	const float2 f = clamp(float2((float)sx, (float)sy) * (1.0f / 32767.0f), -1.0f, 1.0f);
+	float3 n = float3(f.x, f.y, 1.0f - abs(f.x) - abs(f.y));
+	const float t = saturate(-n.z);
+	n.x += (n.x >= 0.0f) ? -t : t;
+	n.y += (n.y >= 0.0f) ? -t : t;
+	return normalize(n);
 }
 
 float4 DecodeVfxRgba8(uint packed)
@@ -103,7 +120,7 @@ struct VS_OUTPUT
 	float4 VertexColor : COLOR0;
 	float4 WorldAndFade : TEXCOORD1; // xyz = cam-relative pos, w = effective fade [0..1]
 	float4 FogData : TEXCOORD2;      // rgb = raw fog color, a = raw fog factor
-	float2 AbsWorldXY : TEXCOORD3;   // Exact per-pixel world XY for active-cell boundary clipping on large rapids
+	float3 AbsWorldAndFalloff : TEXCOORD3; // xy = exact world XY for active-cell clip, z = Fresnel falloff [0..1]
 };
 
 #ifdef VSHADER
@@ -180,12 +197,25 @@ VS_OUTPUT main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
 	vsout.Position = mul(StreamLODCameraViewProj(StreamLODGetEyeIndex(RenderFlags)), float4(camRelPos, 1.0f));
 	vsout.TexCoord = v.uv + ScrollAndParams.xy * CurrentTimer;
 
+	// Authentic Skyrim Effect.hlsl Fresnel silhouette falloff (softens flame/smoke cone edges).
+	float falloffAlpha = 1.0f;
+	if ((MaterialFlags & kVfxFlagUseFalloff) != 0u) {
+		const float3 localNormal = DecodeVfxOctNormal(v.packedNormal);
+		const float3 worldNormal = StreamLODSafeNormalize(StreamLODVfxRotateQuat(localNormal, inst.rotQuat), float3(0.0f, 0.0f, 1.0f));
+		const float3 toCamera = StreamLODSafeNormalize(-camRelPos, float3(0.0f, 0.0f, 1.0f));
+		const float wDotN = abs(dot(worldNormal, toCamera));
+		const float denom = FalloffData.y - FalloffData.x;
+		const float f = (abs(denom) > 1e-5f) ? saturate((wDotN - FalloffData.x) / denom) : 0.0f;
+		const float fSmooth = f * f * (3.0f - 2.0f * f);
+		falloffAlpha = lerp(FalloffData.z, FalloffData.w, fSmooth);
+	}
+
 	const float4 vc = ((MaterialFlags & kVfxFlagVertexColors) != 0u)
 		? DecodeVfxRgba8(v.packedColor)
 		: float4(1.0f, 1.0f, 1.0f, 1.0f);
 	vsout.VertexColor = float4(vc.rgb * inst.colorAndFade.rgb, vc.a);
 	vsout.WorldAndFade = float4(camRelPos, effFade);
-	vsout.AbsWorldXY = absWorldPos.xy;
+	vsout.AbsWorldAndFalloff = float3(absWorldPos.xy, saturate(falloffAlpha));
 
 	// Vanilla weather distance fog
 	float fogFactor = 0.0f;
@@ -230,25 +260,40 @@ float4 main(VS_OUTPUT input) : SV_TARGET0
 	const float baseColorScale = ScrollAndParams.z;
 	const float lightingInfluence = saturate(ScrollAndParams.w);
 	const bool isAdditive = (MaterialFlags & kVfxFlagAdditive) != 0u;
+	const bool isPureAdditive = (MaterialFlags & kVfxFlagPureAdditive) != 0u;
 	const bool hasGreyTex = (MaterialFlags & kVfxFlagHasGreyscaleTex) != 0u;
 	const bool greyToColor = hasGreyTex && ((MaterialFlags & kVfxFlagGreyscaleColor) != 0u);
 	const bool greyToAlpha = hasGreyTex && ((MaterialFlags & kVfxFlagGreyscaleAlpha) != 0u);
 
-	float alpha = srcTex.a * input.VertexColor.a * BaseColor.a;
+	// Exact Effect.hlsl:843-913 alpha & greyscale-palette lookup:
+	// when GreyscaleToAlpha is set, ignore srcTex.a before sampling TexGreyscale(srcTex.a, vtx*base*falloff).
+	const float falloffAlpha = saturate(input.AbsWorldAndFalloff.z);
+	const float baseAndVtxAlpha = input.VertexColor.a * BaseColor.a * falloffAlpha;
+	float alpha = greyToAlpha ? baseAndVtxAlpha : (srcTex.a * baseAndVtxAlpha);
 	if (greyToAlpha) {
-		alpha = TexGreyscale.Sample(LinearClampSampler, float2(srcTex.a, saturate(alpha))).a;
+		alpha = TexGreyscale.SampleLevel(LinearClampSampler, float2(srcTex.a, saturate(alpha)), 0.0f).a;
 	}
 	float3 palSrgb = float3(1.0f, 1.0f, 1.0f);
 	if (greyToColor) {
 		const float palV = saturate(BaseColor.r * input.VertexColor.r);
-		palSrgb = TexGreyscale.Sample(LinearClampSampler, float2(srcTex.g, palV)).rgb;
+		palSrgb = TexGreyscale.SampleLevel(LinearClampSampler, float2(srcTex.g, palV), 0.0f).rgb;
+	}
+
+	// Test material alpha against real NiAlphaProperty threshold BEFORE distance/cell fade
+	// so fading flames & rapids dissolve smoothly instead of popping!
+	if ((MaterialFlags & kVfxFlagAlphaTest) != 0u && alpha < AlphaTestThreshold) {
+		discard;
+	}
+	if (isPureAdditive) {
+		// ONE + ONE blend ignores texture alpha; modulate solely by vertex/base/falloff/distance fade.
+		alpha = baseAndVtxAlpha;
 	}
 
 	// Exact per-pixel active-cell cutout: prevents large river-rapids sheets (up to 2800u long)
 	// whose origin cell lies outside the active grid from overlapping live Skyrim river foam!
 	float pixelCellFade = 1.0f;
 	if ((CullFlags.x & kVfxCullActiveGrid) != 0u) {
-		const int2 pixCell = StreamLODWorldToCell(input.AbsWorldXY);
+		const int2 pixCell = StreamLODWorldToCell(input.AbsWorldAndFalloff.xy);
 		pixelCellFade = StreamLODLookupCellFade(pixCell, ActiveGridOrigin, ActiveGridLength, CellFade);
 		if (StreamLODIsCellAttached(pixCell, ActiveGridOrigin, ActiveGridLength, uint2(ActiveMaskLo, ActiveMaskHi)) &&
 			pixelCellFade <= 0.01f) {
@@ -259,9 +304,6 @@ float4 main(VS_OUTPUT input) : SV_TARGET0
 	alpha *= input.WorldAndFade.w * pixelCellFade;
 
 	if (alpha <= 0.004f) {
-		discard;
-	}
-	if ((MaterialFlags & kVfxFlagAlphaTest) != 0u && alpha < 0.25f) {
 		discard;
 	}
 

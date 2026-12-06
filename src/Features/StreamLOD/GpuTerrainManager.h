@@ -270,7 +270,8 @@ public:
 		const TerrainConfig& config = {},
 		bool allowParentCompositing = true,
 		std::shared_ptr<const SeasonSwapCatalog> seasonCatalog = nullptr,
-		Season activeSeason = Season::Default);
+		Season activeSeason = Season::Default,
+		std::string_view seasonWorldspaceEdid = {});
 
 	// Convenience overload when caller already has a built/loaded WorldTerrainAtlas.
 	bool BeginWorldspaceFromAtlas(

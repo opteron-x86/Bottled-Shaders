@@ -967,6 +967,7 @@ bool GpuImpostorBaker::ExecuteSingleGpuBake(
 	for (std::size_t i = 0; i < job.model.submeshes.size(); ++i) {
 		const NifSubmesh& sm = job.model.submeshes[i];
 		if (sm.vertices.empty() || sm.indices.empty()) continue;
+		if (sm.material.isRefraction || sm.material.isEffectShader || sm.material.isBillboard) continue;
 
 		PreparedSubmeshGpu gs{};
 		gs.material = sm.material;

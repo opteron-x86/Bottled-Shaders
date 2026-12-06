@@ -406,7 +406,8 @@ public:
 		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr,
 		const WorldspaceSection* worldspaceOverride = nullptr,
 		const SeasonSwapCatalog* seasonCatalog = nullptr,
-		Season activeSeason = Season::Default);
+		Season activeSeason = Season::Default,
+		std::string_view seasonWorldspaceEdid = {});
 
 	// Alternative overload accepting pre-built GpuStaticInstanceData directly (no internal EnableParent polling).
 	bool BeginWorldspaceInstances(

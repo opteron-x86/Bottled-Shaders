@@ -860,7 +860,8 @@ bool GpuTerrainManager::BeginWorldspace(
 	const TerrainConfig& config,
 	bool allowParentCompositing,
 	std::shared_ptr<const SeasonSwapCatalog> seasonCatalog,
-	Season activeSeason)
+	Season activeSeason,
+	std::string_view seasonWorldspaceEdid)
 {
 	if (!device || !worldIndex || worldspaceId == kInvalidFormId) {
 		return false;
@@ -908,7 +909,15 @@ bool GpuTerrainManager::BeginWorldspace(
 	buildOpts.samplesPerCell = config_.atlasSamplesPerCell;
 
 	const std::filesystem::path ddcRoot = config_.ddcRoot;
-	const std::string wsEdid = ws->editorId;
+	std::string wsEdid = !seasonWorldspaceEdid.empty() ? std::string(seasonWorldspaceEdid) : ws->editorId;
+	if (seasonWorldspaceEdid.empty() && willCompositeParent) {
+		Vec3 parentOff{};
+		if (const WorldspaceSection* parentWs = worldIndex->ResolveParentWorldspace(worldspaceId, parentOff)) {
+			if (!parentWs->editorId.empty()) {
+				wsEdid = parentWs->editorId;
+			}
+		}
+	}
 	atlasBuilding_.store(true, std::memory_order_release);
 
 	// Launch texture streamer worker & async WorldTerrainAtlas DDC/build worker.

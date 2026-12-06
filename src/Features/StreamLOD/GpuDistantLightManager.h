@@ -50,6 +50,7 @@ struct DistantLightRenderInput
 	ActiveCellGrid activeCells{};
 	bool enableActiveCellCull = true;
 	bool reverseZ = false;
+	bool forceManualReverseDS = false; // Bind depthTestRevZ_ directly when host ReverseZ auto-flip is inactive on current shadowState camera
 	float maxDistance = 180000.0f;
 	float minDistance = 3072.0f;
 	float nightFactor = 1.0f;

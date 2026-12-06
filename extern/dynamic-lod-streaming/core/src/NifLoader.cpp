@@ -22,7 +22,10 @@ constexpr std::uint32_t kNifBsVersionLe = 83u;
 constexpr std::uint32_t kSf1LightingVertexAlpha = 0x00000008u;     // bit 3 on BSLightingShaderProperty (SLSF1_Vertex_Alpha)
 constexpr std::uint32_t kSf1GreyscaleToPaletteColor = 0x00000008u; // bit 3 on BSEffectShaderProperty
 constexpr std::uint32_t kSf1GreyscaleToPaletteAlpha = 0x00000010u; // bit 4 on BSEffectShaderProperty
+constexpr std::uint32_t kSf1Falloff = 0x00000020u;                 // bit 5 on BSEffectShaderProperty (SLSF1_Falloff)
 constexpr std::uint32_t kSf1ModelSpaceNormals = 0x00001000u;       // bit 12
+constexpr std::uint32_t kSf1Refraction = 0x00008000u;              // bit 15 (SLSF1_Refraction)
+constexpr std::uint32_t kSf1FireRefraction = 0x00010000u;          // bit 16 (SLSF1_Fire_Refraction)
 constexpr std::uint32_t kSf1OwnEmit = 0x00400000u;                 // bit 22
 constexpr std::uint32_t kSf1Decal = 0x04000000u;                   // bit 26
 constexpr std::uint32_t kSf1DynamicDecal = 0x08000000u;            // bit 27
@@ -31,16 +34,17 @@ constexpr std::uint32_t kSf1ExternalEmittance = 0x20000000u;       // bit 29
 constexpr std::uint32_t kSf2DoubleSided = 0x00000010u;       // bit 36 (32 + 4)
 constexpr std::uint32_t kSf2VertexColors = 0x00000020u;      // bit 37 (32 + 5)
 constexpr std::uint32_t kSf2GlowMap = 0x00000040u;           // bit 38 (32 + 6)
+constexpr std::uint32_t kSf2EffectLighting = 0x00000080u;    // bit 39 (32 + 7, SLSF2_Effect_Lighting)
 constexpr std::uint32_t kSf2TruePbr = 0x00800000u;           // bit 55 (32 + 23, EShaderPropertyFlag::kMenuScreen)
 constexpr std::uint32_t kSf2TreeAnim = 0x20000000u;          // bit 61 (32 + 29)
 
 constexpr std::uint32_t kShaderTypeEnvMap = 1u;
 constexpr std::uint32_t kShaderTypeGlow = 2u;
 
-// NiAlphaProperty flags
+// NiAlphaProperty flags (Gamebryo AlphaFunction: 0=ONE, 1=ZERO, 6=SRC_ALPHA, 7=INV_SRC_ALPHA)
 constexpr std::uint16_t kAlphaBlendMask = 0x0001u;
 constexpr std::uint16_t kAlphaTestMask = 0x0200u;
-constexpr std::uint8_t kAlphaBlendOne = 1u;
+constexpr std::uint8_t kAlphaBlendOne = 0u;
 
 [[nodiscard]] std::string LowerAsciiNif(std::string_view s)
 {
@@ -285,6 +289,7 @@ struct AvObjectHeader
     std::string name;
     std::int32_t controllerRef = -1;
     std::uint32_t flags = 0u;
+    bool zeroScale = false;
     AffineTransform local{};
 };
 
@@ -310,6 +315,7 @@ struct AvObjectHeader
     if (!r.Read(scale) || !r.Read(collisionObj)) return false;
     (void)collisionObj;
 
+    out.zeroScale = (!std::isfinite(scale) || std::abs(scale) <= 1e-6f);
     out.name = nif.GetString(nameIdx);
     out.local = AffineTransform::FromNif(rot, scale, trans);
     return true;
@@ -775,6 +781,7 @@ void ReadAlphaProperty(const ParsedNifArchive& nif, std::int32_t alphaRef, NifMa
         mat.srcBlendMode = static_cast<std::uint8_t>((aFlags >> 1u) & 0xFu);
         mat.dstBlendMode = static_cast<std::uint8_t>((aFlags >> 5u) & 0xFu);
         mat.isAdditiveBlend = mat.alphaBlendEnabled && (mat.dstBlendMode == kAlphaBlendOne);
+        mat.isPureAdditiveBlend = mat.isAdditiveBlend && (mat.srcBlendMode == kAlphaBlendOne);
     }
 }
 
@@ -867,8 +874,11 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
     mat.uvScale[1] = (std::isfinite(uvSy) && std::abs(uvSy) > 1e-6f) ? uvSy : 1.0f;
     mat.doubleSided = (f2 & kSf2DoubleSided) != 0u;
     mat.vertexColorsEnabled = (f2 & kSf2VertexColors) != 0u;
+    mat.hasEffectLighting = (f2 & kSf2EffectLighting) != 0u;
     mat.greyscaleToPaletteColor = (f1 & kSf1GreyscaleToPaletteColor) != 0u;
     mat.greyscaleToPaletteAlpha = (f1 & kSf1GreyscaleToPaletteAlpha) != 0u;
+    mat.useFalloff = (f1 & kSf1Falloff) != 0u;
+    mat.isRefraction = (f1 & (kSf1Refraction | kSf1FireRefraction)) != 0u;
 
     std::uint8_t texClamp = 3u, lightInf = 0u, envMinLod = 0u, unkByte = 0u;
     float falloffStartAngle = 0.0f, falloffStopAngle = 0.0f, falloffStartOp = 1.0f, falloffStopOp = 1.0f;
@@ -883,10 +893,10 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
         (void)texClamp;
         (void)envMinLod;
         (void)unkByte;
-        (void)falloffStartAngle;
-        (void)falloffStopAngle;
-        (void)falloffStartOp;
-        (void)falloffStopOp;
+        mat.falloffParams[0] = std::isfinite(falloffStartAngle) ? falloffStartAngle : 1.0f;
+        mat.falloffParams[1] = std::isfinite(falloffStopAngle) ? falloffStopAngle : 0.0f;
+        mat.falloffParams[2] = std::isfinite(falloffStartOp) ? std::clamp(falloffStartOp, 0.0f, 1.0f) : 1.0f;
+        mat.falloffParams[3] = std::isfinite(falloffStopOp) ? std::clamp(falloffStopOp, 0.0f, 1.0f) : 1.0f;
         mat.lightingInfluence = static_cast<float>(lightInf) / 255.0f;
         for (int c = 0; c < 4; ++c)
         {
@@ -910,6 +920,12 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
 
     ExtractEffectUvScroll(nif, controller, mat);
     ReadAlphaProperty(nif, alphaRef, mat);
+    // Additive flames/glows (e.g. giantcampfire01burning.nif Flames) frequently carry lightInf=255
+    // in the NIF while SLSF2_Effect_Lighting is OFF; keep unlit additive fire glowing at night!
+    if (mat.isAdditiveBlend && !mat.hasEffectLighting)
+    {
+        mat.lightingInfluence = 0.0f;
+    }
     mat.pbr.twoSided = mat.doubleSided;
     return mat;
 }
@@ -971,6 +987,7 @@ void ExtractEffectUvScroll(const ParsedNifArchive& nif, std::int32_t controllerR
     mat.externalEmittance = (f1 & kSf1ExternalEmittance) != 0u;
     mat.ownEmit = (f1 & kSf1OwnEmit) != 0u;
     mat.isDecal = (f1 & (kSf1Decal | kSf1DynamicDecal)) != 0u;
+    mat.isRefraction = (f1 & (kSf1Refraction | kSf1FireRefraction)) != 0u;
 
     // Trailing BSLightingShaderProperty fields (BS v83 & v100, immediately after texSetRef):
     //   emissiveColor (float3, 12B), emissiveMultiple (float, 4B),
@@ -1125,12 +1142,13 @@ void ReadSseShape(
     std::size_t blockIdx,
     const AffineTransform& parentTransform,
     const SpinAnimationInfo& activeSpin,
+    bool insideBillboard,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes)
 {
     NifCursor r = nif.CursorFor(blockIdx);
     AvObjectHeader av{};
-    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || IsSkippedHelperShapeName(av.name))
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || av.zeroScale || IsSkippedHelperShapeName(av.name))
     {
         return;
     }
@@ -1188,6 +1206,7 @@ void ReadSseShape(
     NifSubmesh submesh{};
     submesh.name = av.name;
     submesh.material = *matOpt;
+    submesh.material.isBillboard = insideBillboard;
     submesh.vertices.resize(numVerts);
     submesh.indices.resize(static_cast<std::size_t>(numTris) * 3u);
 
@@ -1280,12 +1299,13 @@ void ReadLeShape(
     std::size_t blockIdx,
     const AffineTransform& parentTransform,
     const SpinAnimationInfo& activeSpin,
+    bool insideBillboard,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes)
 {
     NifCursor r = nif.CursorFor(blockIdx);
     AvObjectHeader av{};
-    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || IsSkippedHelperShapeName(av.name))
+    if (!ReadAvObject(nif, r, av) || (av.flags & 1u) != 0u || av.zeroScale || IsSkippedHelperShapeName(av.name))
     {
         return;
     }
@@ -1335,6 +1355,7 @@ void ReadLeShape(
     NifSubmesh submesh{};
     submesh.name = av.name;
     submesh.material = *matOpt;
+    submesh.material.isBillboard = insideBillboard;
     submesh.vertices.resize(numVerts);
 
     for (std::uint16_t i = 0u; i < numVerts; ++i)
@@ -1476,28 +1497,117 @@ void ReadLeShape(
     }
 }
 
+// Gamebryo's NiStream::LinkObject links blocks in ascending block-index order and calls
+// NiNode::AttachChild(child). Because NiAVObject has only a single `parent` pointer, any block
+// accidentally referenced by two parents (e.g. NifSkope-edited giantcampfire01burning.nif where
+// Wood:2 sits under both an offset NiNode 'Wood' and a later BSOrderedNode 'OrderedRenderingNode')
+// is detached from the earlier parent and owned exclusively by the LAST parent in block-index order.
+[[nodiscard]] std::vector<std::int32_t> ResolveGamebryoCanonicalParents(const ParsedNifArchive& nif)
+{
+    const std::size_t n = nif.blocks.size();
+    std::vector<std::int32_t> canonicalParent(n, -1);
+    std::vector<std::uint8_t> reachable(n, 0u);
+    std::vector<std::int32_t> stack;
+    stack.reserve(std::min<std::size_t>(n, 64u));
+
+    for (const std::int32_t root : nif.roots)
+    {
+        if (root >= 0 && static_cast<std::size_t>(root) < n && !reachable[static_cast<std::size_t>(root)])
+        {
+            reachable[static_cast<std::size_t>(root)] = 1u;
+            stack.push_back(root);
+        }
+    }
+
+    auto readNodeChildren = [&](std::size_t bi, std::vector<std::int32_t>& outChildren) -> bool {
+        outChildren.clear();
+        if (!IsNodeBlockType(nif.blocks[bi].type))
+        {
+            return false;
+        }
+        NifCursor r = nif.CursorFor(bi);
+        AvObjectHeader av{};
+        std::uint32_t childCount = 0u;
+        if (!ReadAvObject(nif, r, av) || !r.Read(childCount) || childCount > 4096u)
+        {
+            return false;
+        }
+        outChildren.resize(childCount);
+        for (std::uint32_t i = 0u; i < childCount; ++i)
+        {
+            if (!r.Read(outChildren[i]))
+            {
+                outChildren.clear();
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::int32_t> children;
+    while (!stack.empty())
+    {
+        const std::size_t cur = static_cast<std::size_t>(stack.back());
+        stack.pop_back();
+        if (!readNodeChildren(cur, children))
+        {
+            continue;
+        }
+        for (const std::int32_t child : children)
+        {
+            if (child >= 0 && static_cast<std::size_t>(child) < n && !reachable[static_cast<std::size_t>(child)])
+            {
+                reachable[static_cast<std::size_t>(child)] = 1u;
+                stack.push_back(child);
+            }
+        }
+    }
+
+    for (std::size_t bi = 0u; bi < n; ++bi)
+    {
+        if (!reachable[bi] || !readNodeChildren(bi, children))
+        {
+            continue;
+        }
+        for (const std::int32_t child : children)
+        {
+            if (child >= 0 && static_cast<std::size_t>(child) < n && static_cast<std::size_t>(child) != bi)
+            {
+                canonicalParent[static_cast<std::size_t>(child)] = static_cast<std::int32_t>(bi);
+            }
+        }
+    }
+
+    return canonicalParent;
+}
+
 void WalkNifGraph(
     const ParsedNifArchive& nif,
     std::int32_t blockIdx,
     const AffineTransform& parentTransform,
     const SpinAnimationInfo& inheritedSpin,
+    bool insideBillboard,
+    const std::vector<std::int32_t>& canonicalParent,
     const std::unordered_map<std::string, ParentSpaceSpin>& seqSpins,
     const TruePbrCatalog* pbrCatalog,
     std::vector<NifSubmesh>& outSubmeshes,
+    std::vector<std::uint8_t>& visitedBlocks,
     std::unordered_set<std::int32_t>& activePath,
     std::uint32_t& totalVisits,
     int depth)
 {
     if (blockIdx < 0 || static_cast<std::size_t>(blockIdx) >= nif.blocks.size()) return;
-    if (depth > 128 || ++totalVisits > 32768u || !activePath.insert(blockIdx).second) return;
+    const std::size_t uIdx = static_cast<std::size_t>(blockIdx);
+    if (depth > 128 || ++totalVisits > 32768u || visitedBlocks[uIdx] != 0u || !activePath.insert(blockIdx).second) return;
+    visitedBlocks[uIdx] = 1u;
 
-    const std::string_view type = nif.blocks[static_cast<std::size_t>(blockIdx)].type;
+    const std::string_view type = nif.blocks[uIdx].type;
     if (IsNodeBlockType(type))
     {
-        NifCursor r = nif.CursorFor(static_cast<std::size_t>(blockIdx));
+        NifCursor r = nif.CursorFor(uIdx);
         AvObjectHeader av{};
         std::uint32_t childCount = 0u;
-        if (ReadAvObject(nif, r, av) && (av.flags & 1u) == 0u && !IsSkippedHelperShapeName(av.name) &&
+        if (ReadAvObject(nif, r, av) && (av.flags & 1u) == 0u && !av.zeroScale && !IsSkippedHelperShapeName(av.name) &&
             r.Read(childCount) && childCount <= 4096u)
         {
             std::vector<std::int32_t> children(childCount);
@@ -1530,6 +1640,7 @@ void WalkNifGraph(
             if (ok)
             {
                 const AffineTransform world = AffineTransform::Compose(parentTransform, av.local);
+                const bool childBillboard = insideBillboard || (type == "NiBillboardNode");
 
                 // Resolve spin animation on this NiNode (direct NiTransformController or NiControllerSequence target).
                 SpinAnimationInfo nodeSpin = inheritedSpin;
@@ -1552,28 +1663,43 @@ void WalkNifGraph(
                     }
                 }
 
+                auto canVisitChild = [&](std::int32_t child) noexcept -> bool {
+                    if (child < 0 || static_cast<std::size_t>(child) >= canonicalParent.size())
+                    {
+                        return false;
+                    }
+                    return canonicalParent[static_cast<std::size_t>(child)] == blockIdx;
+                };
+
                 if (isSwitchNode)
                 {
                     const std::size_t beforeCount = outSubmeshes.size();
                     if (switchActiveIdx >= 0 && static_cast<std::uint32_t>(switchActiveIdx) < childCount)
                     {
-                        WalkNifGraph(
-                            nif,
-                            children[static_cast<std::size_t>(switchActiveIdx)],
-                            world,
-                            nodeSpin,
-                            seqSpins,
-                            pbrCatalog,
-                            outSubmeshes,
-                            activePath,
-                            totalVisits,
-                            depth + 1);
+                        const std::int32_t activeChild = children[static_cast<std::size_t>(switchActiveIdx)];
+                        if (canVisitChild(activeChild))
+                        {
+                            WalkNifGraph(
+                                nif,
+                                activeChild,
+                                world,
+                                nodeSpin,
+                                childBillboard,
+                                canonicalParent,
+                                seqSpins,
+                                pbrCatalog,
+                                outSubmeshes,
+                                visitedBlocks,
+                                activePath,
+                                totalVisits,
+                                depth + 1);
+                        }
                     }
                     if (outSubmeshes.size() == beforeCount)
                     {
                         for (std::uint32_t i = 0u; i < childCount; ++i)
                         {
-                            if (static_cast<std::int32_t>(i) == switchActiveIdx)
+                            if (static_cast<std::int32_t>(i) == switchActiveIdx || !canVisitChild(children[i]))
                             {
                                 continue;
                             }
@@ -1582,9 +1708,12 @@ void WalkNifGraph(
                                 children[i],
                                 world,
                                 nodeSpin,
+                                childBillboard,
+                                canonicalParent,
                                 seqSpins,
                                 pbrCatalog,
                                 outSubmeshes,
+                                visitedBlocks,
                                 activePath,
                                 totalVisits,
                                 depth + 1);
@@ -1599,7 +1728,11 @@ void WalkNifGraph(
                 {
                     for (const std::int32_t child : children)
                     {
-                        WalkNifGraph(nif, child, world, nodeSpin, seqSpins, pbrCatalog, outSubmeshes, activePath, totalVisits, depth + 1);
+                        if (!canVisitChild(child))
+                        {
+                            continue;
+                        }
+                        WalkNifGraph(nif, child, world, nodeSpin, childBillboard, canonicalParent, seqSpins, pbrCatalog, outSubmeshes, visitedBlocks, activePath, totalVisits, depth + 1);
                     }
                 }
             }
@@ -1607,11 +1740,11 @@ void WalkNifGraph(
     }
     else if (IsSseShapeBlockType(type))
     {
-        ReadSseShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, inheritedSpin, pbrCatalog, outSubmeshes);
+        ReadSseShape(nif, uIdx, parentTransform, inheritedSpin, insideBillboard, pbrCatalog, outSubmeshes);
     }
     else if (IsLeShapeBlockType(type))
     {
-        ReadLeShape(nif, static_cast<std::size_t>(blockIdx), parentTransform, inheritedSpin, pbrCatalog, outSubmeshes);
+        ReadLeShape(nif, uIdx, parentTransform, inheritedSpin, insideBillboard, pbrCatalog, outSubmeshes);
     }
 
     activePath.erase(blockIdx);
@@ -1781,21 +1914,52 @@ std::optional<NifModel> NifLoader::LoadFromMemory(
     model.sourcePath = NormalizeVfsPath(sourcePath);
     model.bsVersion = bsVersion;
 
+    const auto canonicalParent = ResolveGamebryoCanonicalParents(nif);
     const auto seqSpins = CollectControllerManagerSpins(nif);
     const SpinAnimationInfo noSpin{};
+    std::vector<std::uint8_t> visitedBlocks(nif.blocks.size(), 0u);
     std::unordered_set<std::int32_t> activePath;
     std::uint32_t totalVisits = 0u;
     for (const std::int32_t root : nif.roots)
     {
-        WalkNifGraph(nif, root, AffineTransform{}, noSpin, seqSpins, pbrCatalog, model.submeshes, activePath, totalVisits, 0);
+        if (root >= 0 && static_cast<std::size_t>(root) < canonicalParent.size() &&
+            canonicalParent[static_cast<std::size_t>(root)] != -1)
+        {
+            continue;
+        }
+        WalkNifGraph(
+            nif,
+            root,
+            AffineTransform{},
+            noSpin,
+            false,
+            canonicalParent,
+            seqSpins,
+            pbrCatalog,
+            model.submeshes,
+            visitedBlocks,
+            activePath,
+            totalVisits,
+            0);
     }
 
     for (const NifSubmesh& sm : model.submeshes)
     {
-        if (sm.bounds.IsValid())
+        if (sm.bounds.IsValid() && !sm.material.isRefraction && !sm.material.isBillboard)
         {
             model.bounds.Expand(sm.bounds.min);
             model.bounds.Expand(sm.bounds.max);
+        }
+    }
+    if (!model.bounds.IsValid())
+    {
+        for (const NifSubmesh& sm : model.submeshes)
+        {
+            if (sm.bounds.IsValid() && !sm.material.isRefraction)
+            {
+                model.bounds.Expand(sm.bounds.min);
+                model.bounds.Expand(sm.bounds.max);
+            }
         }
     }
 

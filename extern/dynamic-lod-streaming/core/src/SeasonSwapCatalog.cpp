@@ -309,6 +309,64 @@ struct ParsedToken
     return out;
 }
 
+[[nodiscard]] bool IsValidWorldspaceFilterList(std::string_view csv) noexcept
+{
+    bool anyItem = false;
+    for (std::string_view item : SplitChar(csv, ','))
+    {
+        item = TrimAscii(item);
+        if (item.empty())
+        {
+            continue;
+        }
+        if (item.front() == '-')
+        {
+            item.remove_prefix(1u);
+            item = TrimAscii(item);
+        }
+        if (item.empty())
+        {
+            return false;
+        }
+        anyItem = true;
+        if (item == "*")
+        {
+            continue;
+        }
+        const std::string lower = ToLowerAscii(item);
+        if (lower == "none" || lower == "null")
+        {
+            return false;
+        }
+        if (lower.starts_with("0x"))
+        {
+            std::uint32_t dummy = 0u;
+            if (ParseHexU32(lower, dummy))
+            {
+                return false;
+            }
+        }
+        bool allDigits = true;
+        for (const char ch : item)
+        {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (!std::isalnum(uch) && ch != '_')
+            {
+                return false;
+            }
+            if (!std::isdigit(uch))
+            {
+                allDigits = false;
+            }
+        }
+        if (allDigits)
+        {
+            return false;
+        }
+    }
+    return anyItem;
+}
+
 void AppendWorldspaceFilterList(
     std::string_view csv,
     std::vector<std::string>& outInclude,
@@ -933,7 +991,7 @@ void SeasonSwapCatalog::ParseIni(
                 rule.season = *inlineSeason;
                 rule.wildcardSeason = false;
             }
-            else if (!ParseSwapCategoryKeyword(extraLower).has_value())
+            else if (!ParseSwapCategoryKeyword(extraLower).has_value() && IsValidWorldspaceFilterList(extra))
             {
                 AppendWorldspaceFilterList(extra, rule.includeWorldspacesLower, rule.excludeWorldspacesLower);
             }

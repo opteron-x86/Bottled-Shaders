@@ -1,9 +1,6 @@
 name: "StreamLOD M1a Build & Shader Validation"
 
 on:
-    push:
-        branches:
-            - "feat/streamlod-*"
     workflow_dispatch:
 
 jobs:

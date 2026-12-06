@@ -849,6 +849,9 @@ void GpuTree3DManager::ProcessPrepareJob(PrepareJob&& job)
 			if (sm.vertices.empty() || sm.indices.size() < 3u) {
 				continue;
 			}
+			if (sm.material.isRefraction || sm.material.isEffectShader || sm.material.isBillboard) {
+				continue;
+			}
 
 			// Foliage submeshes get a slightly higher triangle target (+10%) so crowns stay lush.
 			MeshSimplifyOptions opts{};

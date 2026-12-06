@@ -391,7 +391,7 @@ bool GpuDistantLightManager::Render(ID3D11DeviceContext* ctx, const DistantLight
 	};
 
 	const float blendFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-	const bool manualReverseDS = input.reverseZ && !host::HostAutoFlipsDepthStencilState();
+	const bool manualReverseDS = input.forceManualReverseDS || (input.reverseZ && !host::HostAutoFlipsDepthStencilState());
 	ctx->IASetInputLayout(nullptr);
 	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ctx->RSSetState(rsCullNone_.get());

@@ -16,26 +16,29 @@
 #include <vector>
 
 #include "HostBridge.h"
+#include "streamlod/BosSwapCatalog.h"
 #include "streamlod/BsaArchive.h"
 #include "streamlod/NifLoader.h"
 #include "streamlod/RuleCatalog.h"
+#include "streamlod/SeasonSwapCatalog.h"
 #include "streamlod/StaticObjectTypes.h"
 #include "streamlod/Types.h"
 #include "streamlod/WorldIndex.h"
 
 namespace streamlod::adapter
 {
-// Byte-for-byte match with `DistantVfxVertex` in `DistantVfx.hlsl` (24 bytes).
+// Byte-for-byte match with `DistantVfxVertex` in `DistantVfx.hlsl` (28 bytes).
 struct DistantVfxVertex
 {
 	float posX = 0.0f;
 	float posY = 0.0f;
 	float posZ = 0.0f;
+	std::uint32_t packedNormal = 0u; // Octahedral snorm16x2 (for BSEffectShaderProperty Fresnel falloff)
 	float uvX = 0.0f;
 	float uvY = 0.0f;
 	std::uint32_t packedColor = 0xFFFFFFFFu;
 };
-static_assert(sizeof(DistantVfxVertex) == 24);
+static_assert(sizeof(DistantVfxVertex) == 28);
 
 namespace DistantVfxMaterialFlags
 {
@@ -48,9 +51,11 @@ constexpr std::uint32_t GreyscaleAlpha = 1u << 4;
 constexpr std::uint32_t HasGreyscaleTex = 1u << 5;
 constexpr std::uint32_t AlphaTest = 1u << 6;
 constexpr std::uint32_t WaterSurface = 1u << 7; // Flat horizontal river rapids/foam sheets (Z-lift + active-cell pixel cut)
+constexpr std::uint32_t UseFalloff = 1u << 8;   // SLSF1_Falloff Fresnel silhouette edge fade
+constexpr std::uint32_t PureAdditive = 1u << 9; // NiAlphaProperty src=ONE (0), dst=ONE (0)
 } // namespace DistantVfxMaterialFlags
 
-// Byte-for-byte match with `cbuffer DistantVfxDrawParams : register(b1)` in `DistantVfx.hlsl` (80 bytes).
+// Byte-for-byte match with `cbuffer DistantVfxDrawParams : register(b1)` in `DistantVfx.hlsl` (96 bytes).
 struct alignas(16) DistantVfxDrawCB
 {
 	std::uint32_t firstInstance = 0u;
@@ -61,9 +66,11 @@ struct alignas(16) DistantVfxDrawCB
 	float baseColor[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 	float scrollAndParams[4]{ 0.0f, 0.0f, 1.0f, 0.5f }; // xy=uvScroll, z=baseColorScale, w=lightingInfluence
 	float rangeAndFade[4]{ 160000.0f, 2048.0f, 0.0f, 1.0f };
-	std::uint32_t cullFlags[4]{ 0u, 0u, 0u, 0u };
+	float falloffData[4]{ 1.0f, 0.0f, 1.0f, 1.0f };     // x=startAngle, y=stopAngle, z=startOp, w=stopOp
+	std::uint32_t cullFlags[3]{ 0u, 0u, 0u };
+	float alphaTestThreshold = 0.5f;
 };
-static_assert(sizeof(DistantVfxDrawCB) == 80);
+static_assert(sizeof(DistantVfxDrawCB) == 96);
 STATIC_ASSERT_ALIGNAS_16(DistantVfxDrawCB);
 
 struct DistantVfxRenderInput
@@ -76,6 +83,7 @@ struct DistantVfxRenderInput
 	bool enableFrustumCull = true;
 	bool enableActiveCellCull = true;
 	bool reverseZ = false;
+	bool forceManualReverseDS = false; // Bind depthTestRevZ_ directly when host ReverseZ auto-flip is inactive on current shadowState camera
 	float maxDistance = 160000.0f;
 	float minDistance = 2048.0f;
 	float globalAlphaScale = 1.0f;
@@ -108,7 +116,11 @@ public:
 		const WorldIndex& worldIndex,
 		WorldspaceId worldspaceId,
 		std::shared_ptr<const RuleCatalog> ruleCatalog = nullptr,
-		const WorldspaceSection* worldspaceOverride = nullptr);
+		const WorldspaceSection* worldspaceOverride = nullptr,
+		const BosWorldspaceEvaluator* bosEval = nullptr,
+		const SeasonSwapCatalog* seasonCatalog = nullptr,
+		Season activeSeason = Season::Default,
+		std::string_view seasonWorldspaceEdid = {});
 
 	// Drains budgeted ready VFX mesh uploads and polls live EnableParent/disabled bits.
 	bool Tick(ID3D11Device* device, ID3D11DeviceContext* ctx, float currentTimer, std::uint32_t maxUploads = 4u);
@@ -146,10 +158,12 @@ private:
 		std::vector<std::uint8_t> sourceDds;
 		std::vector<std::uint8_t> greyscaleDds;
 		std::array<float, 4> baseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+		std::array<float, 4> falloffData{ 1.0f, 0.0f, 1.0f, 1.0f };
 		float uvScrollU = 0.0f;
 		float uvScrollV = 0.0f;
 		float baseColorScale = 1.0f;
 		float lightingInfluence = 0.5f;
+		float alphaTestThreshold = 0.5f;
 		std::uint32_t materialFlags = DistantVfxMaterialFlags::None;
 	};
 
@@ -158,6 +172,7 @@ private:
 		std::uint64_t generation = 0u;
 		std::uint32_t groupIndex = 0u;
 		std::string modelPath;
+		bool isHybridStatic = false;
 		std::optional<float> uvScrollUOverride;
 		std::optional<float> uvScrollVOverride;
 	};
@@ -182,10 +197,12 @@ private:
 		winrt::com_ptr<ID3D11ShaderResourceView> sourceSRV;
 		winrt::com_ptr<ID3D11ShaderResourceView> greyscaleSRV;
 		std::array<float, 4> baseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
+		std::array<float, 4> falloffData{ 1.0f, 0.0f, 1.0f, 1.0f };
 		float uvScrollU = 0.0f;
 		float uvScrollV = 0.0f;
 		float baseColorScale = 1.0f;
 		float lightingInfluence = 0.5f;
+		float alphaTestThreshold = 0.5f;
 		std::uint32_t materialFlags = DistantVfxMaterialFlags::None;
 	};
 
@@ -194,6 +211,7 @@ private:
 		std::string modelPath;
 		std::uint32_t firstInstance = 0u;
 		std::uint32_t instanceCount = 0u;
+		bool isHybridStatic = false;
 		Aabb worldBox{};
 		std::optional<float> uvScrollUOverride;
 		std::optional<float> uvScrollVOverride;

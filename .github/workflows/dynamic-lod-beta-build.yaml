@@ -1,0 +1,212 @@
+name: "Dynamic LOD Beta Build & FXC Validation (Bottled Shaders 2.0.7)"
+
+on:
+    push:
+        branches:
+            - "feat/streamlod-*"
+    workflow_dispatch:
+        inputs:
+            release_tag:
+                description: "Dynamic LOD release tag for artifact filename"
+                required: false
+                default: "v1.0.0-beta.1"
+            cmake_preset:
+                description: "CMake preset (ALL = shipping LTCG + full PDB, PR = faster no-LTCG)"
+                required: false
+                default: "ALL"
+
+jobs:
+    build-dynamic-lod-bottled:
+        name: Build Bottled Shaders 2.0.7 + Dynamic LOD (MSVC + FXC)
+        runs-on: windows-2025
+        permissions:
+            contents: read
+        env:
+            RELEASE_TAG: ${{ inputs.release_tag || 'v1.0.0-beta.1' }}
+            CMAKE_PRESET: ${{ inputs.cmake_preset || 'ALL' }}
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v6
+              with:
+                  submodules: recursive
+                  persist-credentials: false
+
+            - name: Setup Build Environment
+              id: setup
+              uses: ./.github/actions/setup-build-environment
+              with:
+                  cache-key-suffix: "dynamic-lod-bottled-207-${{ env.CMAKE_PRESET }}"
+                  cmake-preset: ${{ env.CMAKE_PRESET }}
+                  build-dir: "build/${{ env.CMAKE_PRESET }}"
+
+            - name: Configure & Build CommunityShaders Target
+              uses: lukka/run-cmake@v10
+              with:
+                  configurePreset: ${{ env.CMAKE_PRESET }}
+                  buildPreset: ${{ env.CMAKE_PRESET }}
+                  buildPresetAdditionalArgs: "['--target', 'CommunityShaders']"
+
+            - name: Validate ALL Dynamic LOD HLSL Shaders with FXC (/WX)
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $fxc = (Get-Command fxc.exe -ErrorAction SilentlyContinue)?.Source
+                  if (-not $fxc) {
+                      $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+                      $ver = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                      $fxc = Join-Path $ver.FullName 'x64\fxc.exe'
+                  }
+                  if (-not (Test-Path $fxc)) { throw "fxc.exe not found" }
+                  Write-Host "Using fxc: $fxc"
+
+                  $buildDir = "build\$env:CMAKE_PRESET"
+                  $shaderRoot = Join-Path (Get-Location) "$buildDir\staged_shaders"
+                  Remove-Item -Recurse -Force $shaderRoot -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path $shaderRoot | Out-Null
+                  Copy-Item -Recurse -Force "package\Shaders\*" $shaderRoot
+                  Get-ChildItem -Path "features\*\Shaders" -Directory | ForEach-Object {
+                      Copy-Item -Recurse -Force "$($_.FullName)\*" $shaderRoot
+                  }
+
+                  $outDir = "$buildDir\fxc_check"
+                  New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+                  function Test-Shader([string]$relPath, [string]$profile, [string[]]$defines) {
+                      $src = Join-Path $shaderRoot $relPath
+                      $tag = ($relPath -replace '[\\/\.]', '_') + "_" + $profile + "_" + (($defines -join '_') -replace '=', '')
+                      $out = Join-Path $outDir "$tag.cso"
+                      $args = @("/T", $profile, "/E", "main", "/Ges", "/O3", "/WX", "/I", $shaderRoot, "/Fo", $out)
+                      foreach ($d in $defines) { $args += @("/D", $d) }
+                      $args += $src
+                      Write-Host "FXC: $relPath [$profile] ($($defines -join ', '))"
+                      & $fxc @args
+                      if ($LASTEXITCODE -ne 0) {
+                          throw "FXC failed on $relPath ($profile, $($defines -join ' '))"
+                      }
+                  }
+
+                  $fullHost = @(
+                      "WINPC", "DX11", "PSHADER",
+                      "STREAMLOD_HOST_CS_COLOR_MANAGEMENT=1",
+                      "STREAMLOD_HOST_HAS_PRE_EXPOSURE=1",
+                      "ENABLE_LL", "EFFECTS11=1", "TRUE_PBR=1",
+                      "TERRAIN_SHADOWS=1", "CLOUD_SHADOWS=1",
+                      "DYNAMIC_CUBEMAPS=1", "IBL=1", "EXP_HEIGHT_FOG=1",
+                      "LOD_BLENDING=1", "WETNESS_EFFECTS=1", "SNOW_COVER=1"
+                  )
+                  $minimalHost = @(
+                      "WINPC", "DX11", "PSHADER",
+                      "STREAMLOD_HOST_CS_COLOR_MANAGEMENT=1",
+                      "STREAMLOD_HOST_HAS_PRE_EXPOSURE=1"
+                  )
+                  $revZ = @("STREAMLOD_REVERSE_Z=1", "REVERSE_Z")
+
+                  # Compute shaders (Standard-Z + Reverse-Z)
+                  Test-Shader "StreamLOD\CullInstances.cs.hlsl" "cs_5_0" @("WINPC", "DX11", "COMPUTESHADER")
+                  Test-Shader "StreamLOD\CullInstances.cs.hlsl" "cs_5_0" (@("WINPC", "DX11", "COMPUTESHADER") + $revZ)
+                  Test-Shader "StreamLOD\CullStatics.cs.hlsl" "cs_5_0" @("WINPC", "DX11", "COMPUTESHADER")
+                  Test-Shader "StreamLOD\CullStatics.cs.hlsl" "cs_5_0" (@("WINPC", "DX11", "COMPUTESHADER") + $revZ)
+                  Test-Shader "StreamLOD\FinalizeMesh3DArgs.cs.hlsl" "cs_5_0" @("WINPC", "DX11", "COMPUTESHADER")
+                  Test-Shader "StreamLOD\GenerateDistantGrass.cs.hlsl" "cs_5_0" @("WINPC", "DX11", "COMPUTESHADER")
+                  Test-Shader "StreamLOD\GenerateDistantGrass.cs.hlsl" "cs_5_0" @("WINPC", "DX11", "COMPUTESHADER", "CULL_CACHED_BLADES=1")
+
+                  # Offscreen bakers
+                  Test-Shader "StreamLOD\BakeImpostor.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\BakeImpostor.hlsl" "ps_5_0" @("WINPC", "DX11", "PSHADER")
+                  Test-Shader "StreamLOD\TerrainRvtBake.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\TerrainRvtBake.hlsl" "ps_5_0" @("WINPC", "DX11", "PSHADER")
+                  Test-Shader "StreamLOD\BakeGrassCard.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\BakeGrassCard.hlsl" "ps_5_0" @("WINPC", "DX11", "PSHADER")
+                  Test-Shader "StreamLOD\BakeGrassCard.hlsl" "cs_5_0" @("WINPC", "DX11", "CSHADER")
+
+                  # Trees (impostors + 3D)
+                  Test-Shader "StreamLOD\TreeImpostor.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\TreeImpostor.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+                  Test-Shader "StreamLOD\TreeImpostor.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\TreeImpostor.hlsl" "ps_5_0" ($minimalHost + @("DEFERRED=1"))
+                  Test-Shader "StreamLOD\TreeImpostor.hlsl" "ps_5_0" (@("WINPC", "DX11", "PSHADER", "DEPTH_ONLY=1") + $revZ)
+
+                  Test-Shader "StreamLOD\Tree3D.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\Tree3D.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+                  Test-Shader "StreamLOD\Tree3D.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\Tree3D.hlsl" "ps_5_0" ($minimalHost + @("DEFERRED=1"))
+                  Test-Shader "StreamLOD\Tree3D.hlsl" "ps_5_0" (@("WINPC", "DX11", "PSHADER", "DEPTH_ONLY=1") + $revZ)
+
+                  # Terrain & Statics
+                  Test-Shader "StreamLOD\TerrainClipmap.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\TerrainClipmap.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+                  Test-Shader "StreamLOD\TerrainClipmap.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\TerrainClipmap.hlsl" "ps_5_0" ($minimalHost + @("DEFERRED=1"))
+                  Test-Shader "StreamLOD\TerrainClipmap.hlsl" "ps_5_0" (@("WINPC", "DX11", "PSHADER", "DEPTH_ONLY=1") + $revZ)
+
+                  Test-Shader "StreamLOD\StaticObject3D.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\StaticObject3D.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+                  Test-Shader "StreamLOD\StaticObject3D.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\StaticObject3D.hlsl" "ps_5_0" ($minimalHost + @("DEFERRED=1"))
+                  Test-Shader "StreamLOD\StaticObject3D.hlsl" "ps_5_0" (@("WINPC", "DX11", "PSHADER", "DEPTH_ONLY=1") + $revZ)
+
+                  # Distant Lights, VFX, Grass, Test Scene
+                  Test-Shader "StreamLOD\DistantLights.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\DistantLights.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\DistantLights.hlsl" "ps_5_0" $minimalHost
+
+                  Test-Shader "StreamLOD\DistantVfx.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\DistantVfx.hlsl" "ps_5_0" ($fullHost + $revZ)
+                  Test-Shader "StreamLOD\DistantVfx.hlsl" "ps_5_0" $minimalHost
+
+                  Test-Shader "StreamLOD\DistantGrass.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\DistantGrass.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+                  Test-Shader "StreamLOD\DistantGrass.hlsl" "ps_5_0" ($minimalHost + @("DEFERRED=1"))
+
+                  Test-Shader "StreamLOD\StreamLODTest.hlsl" "vs_5_0" @("WINPC", "DX11", "VSHADER")
+                  Test-Shader "StreamLOD\StreamLODTest.hlsl" "ps_5_0" ($fullHost + @("DEFERRED=1") + $revZ)
+
+                  Write-Host "ALL Dynamic LOD HLSL permutations compiled cleanly with FXC /WX on Bottled Shaders!"
+
+            - name: Stage TRADEMARKS.md & GPL-Compliant Beta Overlay Package
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = "Stop"
+                  $buildDir = "build\$env:CMAKE_PRESET"
+                  $pkgName = "DynamicLOD-$env:RELEASE_TAG-BottledShaders-2.0.7"
+                  $stage = "dist\$pkgName"
+                  Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory -Force -Path "$stage\SKSE\Plugins", "$stage\Shaders\Features", "$stage\Shaders\StreamLOD", "$stage\Shaders\Common" | Out-Null
+
+                  $dll = Get-ChildItem -Path $buildDir -Filter "CommunityShaders.dll" -Recurse | Select-Object -First 1
+                  if (-not $dll) { throw "CommunityShaders.dll not found under $buildDir" }
+                  Write-Host "Found DLL: $($dll.FullName) ($($dll.Length) bytes)"
+                  Copy-Item $dll.FullName "$stage\SKSE\Plugins\CommunityShaders.dll"
+
+                  $pdb = Get-ChildItem -Path $buildDir -Filter "CommunityShaders.pdb" -Recurse | Select-Object -First 1
+                  if ($pdb) {
+                      Write-Host "Found PDB: $($pdb.FullName) ($($pdb.Length) bytes)"
+                      Copy-Item $pdb.FullName "$stage\SKSE\Plugins\CommunityShaders.pdb"
+                  }
+
+                  # Dynamic LOD shaders + active-cell terrain blend shader hook
+                  Copy-Item "features\Stream LOD\Shaders\Features\StreamLOD.ini" "$stage\Shaders\Features\StreamLOD.ini"
+                  Copy-Item "features\Stream LOD\Shaders\StreamLOD\*" "$stage\Shaders\StreamLOD\" -Recurse
+                  Copy-Item "package\Shaders\Lighting.hlsl" "$stage\Shaders\Lighting.hlsl"
+                  Copy-Item "package\Shaders\Common\SharedData.hlsli" "$stage\Shaders\Common\SharedData.hlsli"
+
+                  # Docs & full MIT + GPL-3.0 + Exceptions notices (zero CS/Bottled logo artwork redistributed)
+                  Copy-Item "extern\dynamic-lod-streaming\LICENSE" "$stage\LICENSE"
+                  Copy-Item "COPYING.txt" "$stage\COPYING.txt"
+                  Copy-Item "EXCEPTIONS.md" "$stage\EXCEPTIONS.md"
+                  foreach ($doc in @("README_DYNAMIC_LOD_BETA.txt", "USER_TUNING_GUIDE.md")) {
+                      $docPath = "extern\dynamic-lod-streaming\docs\$doc"
+                      if (Test-Path $docPath) { Copy-Item $docPath "$stage\$doc" }
+                  }
+
+                  $zipPath = "dist\$pkgName.zip"
+                  Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+                  Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+                  Write-Host "Packaged overlay zip: $zipPath ($((Get-Item $zipPath).Length) bytes)"
+
+            - name: Upload Dynamic LOD Bottled Shaders 2.0.7 Beta Overlay
+              uses: actions/upload-artifact@v7
+              with:
+                  name: DynamicLOD-${{ env.RELEASE_TAG }}-BottledShaders-2.0.7
+                  path: dist/DynamicLOD-${{ env.RELEASE_TAG }}-BottledShaders-2.0.7.zip
+                  retention-days: 30

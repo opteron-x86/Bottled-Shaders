@@ -16,7 +16,7 @@ namespace streamlod::adapter
 {
 namespace
 {
-constexpr std::uint32_t kStaticDdcFormatVersion = 8u;
+constexpr std::uint32_t kStaticDdcFormatVersion = 10u;
 constexpr std::uint32_t kCullGroupSize = 64u;
 constexpr std::uint32_t kFinalizeGroupSize = 64u;
 constexpr std::uint32_t kMaxSubmeshesPerStaticModel = 128u;
@@ -1707,7 +1707,8 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	std::shared_ptr<const RuleCatalog> ruleCatalog,
 	const WorldspaceSection* worldspaceOverride,
 	const SeasonSwapCatalog* seasonCatalog,
-	Season activeSeason)
+	Season activeSeason,
+	std::string_view seasonWorldspaceEdid)
 {
 	StopWorkers();
 	instanceCount_ = 0u;
@@ -1742,12 +1743,14 @@ bool GpuStaticObjectManager::BeginWorldspace(
 	}
 
 	// Optional M6 Seasons of Skyrim static form/EDID swap lookup table + Winter dynamic snow.
+	const std::string_view effectiveSeasonWs =
+		!seasonWorldspaceEdid.empty() ? seasonWorldspaceEdid : std::string_view(ws->editorId);
 	const bool applySeasons = seasonCatalog && activeSeason != Season::Default && seasonCatalog->RuleCount() > 0u;
 	const bool applyWinterDynamicSnow =
 		activeSeason == Season::Winter &&
 		seasonCatalog &&
 		seasonCatalog->HasSnowOverSkyrimPlugin() &&
-		seasonCatalog->Config().IsWorldspaceEnabledForSeason(Season::Winter, ws->editorId);
+		seasonCatalog->Config().IsWorldspaceEnabledForSeason(Season::Winter, effectiveSeasonWs);
 	std::uint32_t seasonSwappedStatics = 0u;
 	std::uint32_t seasonRemovedStatics = 0u;
 	std::uint32_t winterDynamicSnowStatics = 0u;
@@ -1809,7 +1812,7 @@ bool GpuStaticObjectManager::BeginWorldspace(
 		bool seasonalSwapped = false;
 		if (applySeasons && pl.modelIndex < worldIndex.models.size()) {
 			const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
-			if (const auto sw = seasonCatalog->ResolveFormSwap(activeSeason, bm.baseFormId, bm.editorId, ws->editorId)) {
+			if (const auto sw = seasonCatalog->ResolveFormSwap(activeSeason, bm.baseFormId, bm.editorId, effectiveSeasonWs)) {
 				if (sw->remove) {
 					++seasonRemovedStatics;
 					continue;
@@ -3366,7 +3369,9 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			(sm.material.externalEmittance ? 4u : 0u) |
 			(sm.material.alphaBlendEnabled ? 8u : 0u) |
 			(sm.material.alphaTestEnabled ? 16u : 0u) |
-			(sm.material.isDecal ? 32u : 0u));
+			(sm.material.isDecal ? 32u : 0u) |
+			(sm.material.isRefraction ? 64u : 0u) |
+			(sm.material.isBillboard ? 128u : 0u));
 		if (sm.material.pbr.isTruePbr) {
 			isTruePbr = true;
 		}
@@ -3409,14 +3414,35 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			}
 
 			// Never feed BSEffectShaderProperty shapes (waterwheel spray emitters, fire/smoke/waterfalls),
-			// translucent alpha-blended submeshes, or coplanar decals that rely on soft/vertex-alpha
-			// blending (e.g. Whiterun `Moss0x` / `wrmossalpha01.dds` grime & moss sheets draped over
-			// stone walls, which mip-inflate into solid green blankets at LOD distance).
-			// Structural alpha-tested trims/caps (`vertexAlphaEnabled == false`) are preserved.
-			if (sm.material.isEffectShader) {
+			// refraction/heat-shimmer distortion planes (`SLSF1_Refraction` / `SLSF1_Fire_Refraction` such
+			// as `Heat:0` / `Warp` on campfires), `NiBillboardNode` sprite cards, additive blends,
+			// translucent alpha-blended submeshes, or coplanar soft/vertex-alpha decals.
+			// Exception: solid glow-mapped burning logs/embers (`Wood:2`, `L2_Wood`, `EmbersBase`) author
+			// `NiAlphaProperty(4333)` (`blend=True, test=False, thresh>=128`) only for charred ends —
+			// promote them to alpha-tested opaque geometry so they render with depth, normals, and glow!
+			if (sm.material.isEffectShader || sm.material.isRefraction || sm.material.isBillboard) {
 				continue;
 			}
-			if (sm.material.alphaBlendEnabled && !sm.material.alphaTestEnabled) {
+			if (sm.material.isAdditiveBlend) {
+				continue;
+			}
+			const std::string& slot2 = sm.material.textureSlots[2];
+			const bool hasTruePbrGlowTex =
+				sm.material.ownEmit &&
+				!slot2.empty() &&
+				EndsWithIgnoreCaseAscii(slot2, "_g.dds");
+			const bool hasValidGlowTex =
+				(sm.material.hasGlowMap || hasTruePbrGlowTex) &&
+				!slot2.empty() &&
+				!EndsWithIgnoreCaseAscii(slot2, "_rmaos.dds");
+			const bool keepSolidGlowingLogs =
+				sm.material.alphaBlendEnabled &&
+				!sm.material.alphaTestEnabled &&
+				!sm.material.isDecal &&
+				hasValidGlowTex &&
+				sm.material.alpha >= 0.99f &&
+				sm.material.alphaTestThreshold >= 0.25f;
+			if (sm.material.alphaBlendEnabled && !sm.material.alphaTestEnabled && !keepSolidGlowingLogs) {
 				continue;
 			}
 			if (sm.material.isDecal && (!sm.material.alphaTestEnabled || sm.material.vertexAlphaEnabled)) {
@@ -3428,6 +3454,7 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			if (sm.material.externalEmittance && sm.material.alpha < 0.99f) {
 				continue;
 			}
+			const bool effectiveAlphaTest = sm.material.alphaTestEnabled || keepSolidGlowingLogs;
 
 			const std::size_t inputTris = sm.indices.size() / 3u;
 			float effectiveRatio = isPreAuthoredLod ? 1.0f : config_.targetTriangleRatio;
@@ -3448,7 +3475,7 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 				opts.targetIndexRatio = effectiveRatio;
 				opts.maxGeometricError = (inputTris > config_.maxSubmeshTriangles) ? 0.12f : 0.06f;
 				opts.lockBorders = true;
-				opts.preserveFoliageSilhouette = sm.material.alphaTestEnabled;
+				opts.preserveFoliageSilhouette = effectiveAlphaTest;
 
 				SimplifiedSubmesh simp = MeshSimplifier::Simplify(sm.vertices, sm.indices, opts);
 				if (simp.vertices.empty() || simp.indices.size() < 3u) {
@@ -3487,16 +3514,11 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			std::string glowPath;
 			const std::array<float, 3> colorScale = sm.material.pbr.colorScale;
 			const float specularLevel = sm.material.pbr.specularLevel;
-			const float alphaTestThreshold = sm.material.alphaTestEnabled ? sm.material.alphaTestThreshold : 0.5f;
+			const float alphaTestThreshold = effectiveAlphaTest ? sm.material.alphaTestThreshold : 0.5f;
 			const float roughnessScale = sm.material.pbr.roughnessScale;
 			const float roughnessOffset = sm.material.pbr.roughnessOffset;
 
-			// Real opaque GlowMap / OwnEmit support (guarding against PBR _rmaos.dds in slot 2).
-			const std::string& slot2 = sm.material.textureSlots[2];
-			const bool hasValidGlowTex =
-				sm.material.hasGlowMap &&
-				!slot2.empty() &&
-				!EndsWithIgnoreCaseAscii(slot2, "_rmaos.dds");
+			// Real opaque GlowMap / OwnEmit support (including TruePBR `_g.dds` slot 2 while guarding against `_rmaos.dds`).
 			if (hasValidGlowTex) {
 				glowPath = slot2;
 			}
@@ -3560,7 +3582,7 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 			}
 
 			std::uint32_t mFlags = StaticMeshMaterialFlags::None;
-			if (sm.material.alphaTestEnabled) mFlags |= StaticMeshMaterialFlags::AlphaTest;
+			if (effectiveAlphaTest) mFlags |= StaticMeshMaterialFlags::AlphaTest;
 			if (sm.material.vertexColorsEnabled) mFlags |= StaticMeshMaterialFlags::VertexColors;
 			if (sm.material.doubleSided) mFlags |= StaticMeshMaterialFlags::DoubleSided;
 			if (sm.material.pbr.isTruePbr) mFlags |= StaticMeshMaterialFlags::TruePbr;
@@ -3670,6 +3692,31 @@ void GpuStaticObjectManager::ProcessPrepareJob(PrepareJob&& job)
 		if (blob.submeshes.empty()) {
 			PushFailedJob(job.generation, job.variantId);
 			return;
+		}
+
+		// Recompute tight framing sphere from the surviving opaque/alpha-tested submeshes only
+		// (excludes stripped heat-refraction billboards & BSEffectShader flame/smoke cones).
+		{
+			Aabb survivingBounds{};
+			for (const auto& verts : unpackedVerts) {
+				for (const NifVertex& v : verts) {
+					survivingBounds.Expand(v.position);
+				}
+			}
+			if (survivingBounds.IsValid()) {
+				const Vec3 center = survivingBounds.Center();
+				float maxDistSq = 0.0f;
+				for (const auto& verts : unpackedVerts) {
+					for (const NifVertex& v : verts) {
+						const Vec3 d = v.position - center;
+						maxDistSq = std::max(maxDistSq, d.x * d.x + d.y * d.y + d.z * d.z);
+					}
+				}
+				const float radius = maxDistSq > 1e-4f
+					? (std::sqrt(maxDistSq) * 1.02f)
+					: ComputeFramingSphere(survivingBounds).radius;
+				blob.framingSphere = { center, std::max(radius, 1.0f) };
+			}
 		}
 
 		// Generate shared-vertex border-locked Mid LOD1 & Ultra-Far LOD2 index buffers (zero extra vertex VRAM!)

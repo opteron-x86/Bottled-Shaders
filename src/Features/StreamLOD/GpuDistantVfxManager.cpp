@@ -69,6 +69,38 @@ constexpr std::uint32_t kVfxCullReverseZ = 1u << 2;
 	return { 0.0f, 0.0f, 0.0f, 1.0f };
 }
 
+[[nodiscard]] std::uint32_t EncodeVfxOctNormalSnorm16x2(const Vec3& rawN) noexcept
+{
+	float nx = std::isfinite(rawN.x) ? rawN.x : 0.0f;
+	float ny = std::isfinite(rawN.y) ? rawN.y : 0.0f;
+	float nz = std::isfinite(rawN.z) ? rawN.z : 1.0f;
+	const float lenSq = nx * nx + ny * ny + nz * nz;
+	if (lenSq > 1e-12f) {
+		const float invLen = 1.0f / std::sqrt(lenSq);
+		nx *= invLen;
+		ny *= invLen;
+		nz *= invLen;
+	} else {
+		nx = 0.0f;
+		ny = 0.0f;
+		nz = 1.0f;
+	}
+	const float invL1 = 1.0f / std::max(std::abs(nx) + std::abs(ny) + std::abs(nz), 1e-12f);
+	float ox = nx * invL1;
+	float oy = ny * invL1;
+	if (nz < 0.0f) {
+		const float fx = (1.0f - std::abs(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+		const float fy = (1.0f - std::abs(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+		ox = fx;
+		oy = fy;
+	}
+	const std::int32_t ix = std::clamp(static_cast<std::int32_t>(std::lround(std::clamp(ox, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
+	const std::int32_t iy = std::clamp(static_cast<std::int32_t>(std::lround(std::clamp(oy, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
+	const auto ux = static_cast<std::uint16_t>(static_cast<std::int16_t>(ix));
+	const auto uy = static_cast<std::uint16_t>(static_cast<std::int16_t>(iy));
+	return static_cast<std::uint32_t>(ux) | (static_cast<std::uint32_t>(uy) << 16u);
+}
+
 [[nodiscard]] std::uint32_t PackVfxRgba8(const Vec4& c) noexcept
 {
 	const auto q = [](float v) noexcept -> std::uint32_t {
@@ -302,7 +334,11 @@ bool GpuDistantVfxManager::BeginWorldspace(
 	const WorldIndex& worldIndex,
 	WorldspaceId worldspaceId,
 	std::shared_ptr<const RuleCatalog> ruleCatalog,
-	const WorldspaceSection* worldspaceOverride)
+	const WorldspaceSection* worldspaceOverride,
+	const BosWorldspaceEvaluator* bosEval,
+	const SeasonSwapCatalog* seasonCatalog,
+	Season activeSeason,
+	std::string_view seasonWorldspaceEdid)
 {
 	StopWorker();
 	residentSubmeshes_.clear();
@@ -334,6 +370,27 @@ bool GpuDistantVfxManager::BeginWorldspace(
 
 	vfs_ = std::move(vfs);
 
+	const std::string_view effectiveSeasonWs = !seasonWorldspaceEdid.empty()
+		? seasonWorldspaceEdid
+		: std::string_view(ws->editorId);
+	const bool applySeasons = seasonCatalog && activeSeason != Season::Default && seasonCatalog->RuleCount() > 0u;
+	std::unordered_map<FormId, std::uint32_t> modelByFormId;
+	std::unordered_map<std::string, std::uint32_t> modelByEdid;
+	if (applySeasons) {
+		modelByFormId.reserve(worldIndex.models.size());
+		modelByEdid.reserve(worldIndex.models.size());
+		for (std::uint32_t mi = 0u; mi < static_cast<std::uint32_t>(worldIndex.models.size()); ++mi) {
+			const auto& bm = worldIndex.models[mi];
+			modelByFormId.emplace(bm.baseFormId, mi);
+			if (!bm.editorId.empty()) {
+				std::string lo = bm.editorId;
+				std::transform(lo.begin(), lo.end(), lo.begin(),
+					[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+				modelByEdid.emplace(std::move(lo), mi);
+			}
+		}
+	}
+
 	// Group active VFX placements by unique modelPath so each VFX model owns a contiguous instance range.
 	struct PendingPlacement
 	{
@@ -342,6 +399,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 	};
 	std::unordered_map<std::string, std::vector<PendingPlacement>> byPath;
 	std::unordered_map<std::string, ResolvedRule> ruleByPath;
+	std::unordered_map<std::string, bool> hybridPathFlag;
 
 	auto isHybridFireVfxPath = [](std::string_view modelPath) {
 		std::string lo(modelPath.size(), '\0');
@@ -362,9 +420,37 @@ bool GpuDistantVfxManager::BeginWorldspace(
 		       lo.find("giantflame") != std::string::npos;
 	};
 
-	auto considerPlacement = [&](const WorldPlacement& pl) {
+	auto considerPlacement = [&](const WorldPlacement& rawPl, bool fromStaticPool) {
+		WorldPlacement pl = rawPl;
 		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) return;
 		if (IsParkedOutOfWorldPlacement(*ws, pl.position)) return;
+		if (bosEval && !bosEval->Empty() && pl.modelIndex < worldIndex.models.size()) {
+			const FormId origBaseId = worldIndex.models[pl.modelIndex].baseFormId;
+			if (bosEval->Apply(pl, origBaseId, nullptr) == BosPlacementOutcome::Removed) {
+				return;
+			}
+		}
+		if (applySeasons && pl.modelIndex < worldIndex.models.size()) {
+			const IndexedBaseModel& bm0 = worldIndex.models[pl.modelIndex];
+			if (const auto sw = seasonCatalog->ResolveFormSwap(activeSeason, bm0.baseFormId, bm0.editorId, effectiveSeasonWs)) {
+				if (sw->remove) {
+					return;
+				}
+				if (sw->targetFormId != kInvalidFormId) {
+					if (auto it = modelByFormId.find(sw->targetFormId); it != modelByFormId.end()) {
+						pl.modelIndex = it->second;
+					}
+				} else if (!sw->targetEditorId.empty()) {
+					std::string lo = sw->targetEditorId;
+					std::transform(lo.begin(), lo.end(), lo.begin(),
+						[](unsigned char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c); });
+					if (auto it = modelByEdid.find(lo); it != modelByEdid.end()) {
+						pl.modelIndex = it->second;
+					}
+				}
+			}
+		}
+		if ((pl.flags & static_cast<std::uint16_t>(PlacementFlags::Deleted)) != 0u) return;
 		const bool initDisabled = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::InitiallyDisabled)) != 0u;
 		const bool isPersistent = (pl.flags & static_cast<std::uint16_t>(PlacementFlags::Persistent)) != 0u;
 		if (initDisabled && pl.enableParentFormId == kInvalidFormId && !isPersistent) return;
@@ -372,6 +458,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 
 		const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
 		if (bm.modelPath.empty()) return;
+		if (fromStaticPool && !isHybridFireVfxPath(bm.modelPath)) return;
 
 		ResolvedRule r{};
 		if (ruleCatalog && !ruleCatalog->Empty()) {
@@ -390,36 +477,45 @@ bool GpuDistantVfxManager::BeginWorldspace(
 			rad = std::max(48.0f, Length(bm.localBounds.Extents()));
 		}
 		byPath[bm.modelPath].push_back({ pl, rad });
+		auto [hIt, hInserted] = hybridPathFlag.emplace(bm.modelPath, fromStaticPool);
+		if (!hInserted && !fromStaticPool) {
+			hIt->second = false;
+		}
 		if (r.matchedRuleCount > 0u) {
 			ruleByPath[bm.modelPath] = r;
 		}
 	};
 
 	for (const WorldPlacement& pl : ws->vfxPlacements) {
-		considerPlacement(pl);
+		considerPlacement(pl, false);
 	}
 
-	// Also pick up hybrid burning campfire/bonfire/lighthouse NIFs from `staticPlacements` so their
-	// opaque wood logs & stones render in StaticObject3D while their BSEffectShader flames render here!
+	// Also pick up hybrid burning campfire/bonfire/lighthouse NIFs from `staticPlacements` (post BOS/Seasons)
+	// so their opaque wood logs & stones render in StaticObject3D while their BSEffectShader flames render here!
 	for (const WorldPlacement& pl : ws->staticPlacements) {
-		if (pl.modelIndex >= worldIndex.models.size()) continue;
-		const IndexedBaseModel& bm = worldIndex.models[pl.modelIndex];
-		if (bm.modelPath.empty() || !isHybridFireVfxPath(bm.modelPath)) continue;
-		considerPlacement(pl);
+		considerPlacement(pl, true);
 	}
 
 	if (byPath.empty()) {
 		return false;
 	}
 
+	std::size_t totalPending = 0u;
+	for (const auto& [path, list] : byPath) {
+		(void)path;
+		totalPending += list.size();
+	}
 	std::vector<GpuStaticInstanceData> gpuInstances;
-	gpuInstances.reserve(ws->vfxPlacements.size());
+	gpuInstances.reserve(totalPending);
 
 	for (const auto& [path, list] : byPath) {
 		VfxModelGroup grp{};
 		grp.modelPath = path;
 		grp.firstInstance = static_cast<std::uint32_t>(gpuInstances.size());
 		grp.instanceCount = static_cast<std::uint32_t>(list.size());
+		if (const auto hIt = hybridPathFlag.find(path); hIt != hybridPathFlag.end()) {
+			grp.isHybridStatic = hIt->second;
+		}
 		if (const auto rIt = ruleByPath.find(path); rIt != ruleByPath.end()) {
 			grp.uvScrollUOverride = rIt->second.uvScrollU;
 			grp.uvScrollVOverride = rIt->second.uvScrollV;
@@ -531,6 +627,7 @@ bool GpuDistantVfxManager::BeginWorldspace(
 				pj.generation = gen;
 				pj.groupIndex = g;
 				pj.modelPath = modelGroups_[g].modelPath;
+				pj.isHybridStatic = modelGroups_[g].isHybridStatic;
 				pj.uvScrollUOverride = modelGroups_[g].uvScrollUOverride;
 				pj.uvScrollVOverride = modelGroups_[g].uvScrollVOverride;
 				prepareQueue_.push_back(std::move(pj));
@@ -597,7 +694,14 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 
 		for (const NifSubmesh& sm : modelOpt->submeshes) {
 			if (sm.vertices.empty() || sm.indices.size() < 3u) continue;
-			if (!sm.material.isEffectShader && !sm.material.alphaBlendEnabled) continue;
+			if (sm.material.isRefraction || sm.material.isBillboard) continue;
+			if (job.isHybridStatic) {
+				// Hybrid campfire/lighthouse statics render opaque & glowing logs in StaticObject3D;
+				// DistantVfx renders ONLY their animated BSEffectShader flames/smoke cones.
+				if (!sm.material.isEffectShader) continue;
+			} else {
+				if (!sm.material.isEffectShader && (!sm.material.alphaBlendEnabled || sm.material.hasGlowMap)) continue;
+			}
 
 			VfxPreparedSubmesh out{};
 			out.vertices.resize(sm.vertices.size());
@@ -606,6 +710,7 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 				out.vertices[i].posX = v.position.x;
 				out.vertices[i].posY = v.position.y;
 				out.vertices[i].posZ = v.position.z;
+				out.vertices[i].packedNormal = EncodeVfxOctNormalSnorm16x2(v.normal);
 				out.vertices[i].uvX = v.uv.x;
 				out.vertices[i].uvY = v.uv.y;
 				out.vertices[i].packedColor = PackVfxRgba8(v.color);
@@ -622,8 +727,10 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 			}
 
 			out.baseColor = sm.material.baseColor;
+			out.falloffData = sm.material.falloffParams;
 			out.baseColorScale = sm.material.baseColorScale;
 			out.lightingInfluence = sm.material.isEffectShader ? sm.material.lightingInfluence : 0.7f;
+			out.alphaTestThreshold = sm.material.alphaTestEnabled ? sm.material.alphaTestThreshold : 0.5f;
 			out.uvScrollU = job.uvScrollUOverride.value_or(sm.material.uvScrollSpeed[0]);
 			out.uvScrollV = job.uvScrollVOverride.value_or(sm.material.uvScrollSpeed[1]);
 
@@ -631,11 +738,13 @@ void GpuDistantVfxManager::WorkerLoop(std::stop_token st)
 			if (sm.material.vertexColorsEnabled) flags |= DistantVfxMaterialFlags::VertexColors;
 			if (sm.material.doubleSided) flags |= DistantVfxMaterialFlags::DoubleSided;
 			if (sm.material.isAdditiveBlend) flags |= DistantVfxMaterialFlags::Additive;
+			if (sm.material.isPureAdditiveBlend) flags |= DistantVfxMaterialFlags::PureAdditive;
 			if (sm.material.greyscaleToPaletteColor) flags |= DistantVfxMaterialFlags::GreyscaleColor;
 			if (sm.material.greyscaleToPaletteAlpha) flags |= DistantVfxMaterialFlags::GreyscaleAlpha;
 			if (!out.greyscaleDds.empty()) flags |= DistantVfxMaterialFlags::HasGreyscaleTex;
 			if (sm.material.alphaTestEnabled) flags |= DistantVfxMaterialFlags::AlphaTest;
 			if (isFlatWaterSurface) flags |= DistantVfxMaterialFlags::WaterSurface;
+			if (sm.material.useFalloff) flags |= DistantVfxMaterialFlags::UseFalloff;
 			out.materialFlags = flags;
 
 			ready.submeshes.push_back(std::move(out));
@@ -743,10 +852,12 @@ bool GpuDistantVfxManager::Tick(
 				rs.readyTime = currentTimer;
 				rs.worldBox = grp.worldBox;
 				rs.baseColor = sm.baseColor;
+				rs.falloffData = sm.falloffData;
 				rs.uvScrollU = sm.uvScrollU;
 				rs.uvScrollV = sm.uvScrollV;
 				rs.baseColorScale = sm.baseColorScale;
 				rs.lightingInfluence = sm.lightingInfluence;
+				rs.alphaTestThreshold = sm.alphaTestThreshold;
 				rs.materialFlags = sm.materialFlags;
 
 				{
@@ -882,7 +993,7 @@ bool GpuDistantVfxManager::Render(ID3D11DeviceContext* ctx, const DistantVfxRend
 	ID3D11Buffer* hostPSCBs[3]{ permutationCB, sharedDataCB, featureDataCB };
 	ID3D11SamplerState* psSamps[2]{ linearWrapSampler_.get(), linearClampSampler_.get() };
 
-	const bool manualReverseDS = input.reverseZ && !host::HostAutoFlipsDepthStencilState();
+	const bool manualReverseDS = input.forceManualReverseDS || (input.reverseZ && !host::HostAutoFlipsDepthStencilState());
 	ctx->IASetInputLayout(nullptr);
 	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ctx->OMSetDepthStencilState(manualReverseDS ? depthTestRevZ_.get() : depthTestStdZ_.get(), 0u);
@@ -954,7 +1065,12 @@ bool GpuDistantVfxManager::Render(ID3D11DeviceContext* ctx, const DistantVfxRend
 			cb.rangeAndFade[1] = std::max(input.minDistance, 512.0f);
 			cb.rangeAndFade[2] = sub.readyTime;
 			cb.rangeAndFade[3] = std::clamp(input.globalAlphaScale, 0.0f, 2.0f);
+			cb.falloffData[0] = sub.falloffData[0];
+			cb.falloffData[1] = sub.falloffData[1];
+			cb.falloffData[2] = sub.falloffData[2];
+			cb.falloffData[3] = sub.falloffData[3];
 			cb.cullFlags[0] = cullMask;
+			cb.alphaTestThreshold = sub.alphaTestThreshold;
 			drawParamsCB_->Update(cb);
 
 			ID3D11ShaderResourceView* vSrv = sub.vertexBuf->srv.get();

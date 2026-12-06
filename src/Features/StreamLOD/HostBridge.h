@@ -43,19 +43,66 @@
 #include "Utils/FileSystem.h"
 #include "Utils/Game.h"
 
-#include "Features/CloudShadows.h"
-#include "Features/DynamicCubemaps.h"
-#include "Features/Effects11.h"
-#include "Features/ExponentialHeightFog.h"
-#include "Features/IBL.h"
-#include "Features/LinearLighting.h"
-#include "Features/TerrainShadows.h"
-#include "TruePBR.h"
-
 #include "streamlod/BosSwapCatalog.h"
 #include "streamlod/PathUtf8.h"
 #include "streamlod/PluginScanner.h"
 #include "streamlod/Types.h"
+
+#if __has_include("Features/CloudShadows.h")
+#	define STREAMLOD_HOST_HAS_CLOUD_SHADOWS 1
+#	include "Features/CloudShadows.h"
+#else
+#	define STREAMLOD_HOST_HAS_CLOUD_SHADOWS 0
+#endif
+
+#if __has_include("Features/DynamicCubemaps.h")
+#	define STREAMLOD_HOST_HAS_DYNAMIC_CUBEMAPS 1
+#	include "Features/DynamicCubemaps.h"
+#else
+#	define STREAMLOD_HOST_HAS_DYNAMIC_CUBEMAPS 0
+#endif
+
+#if __has_include("Features/Effects11.h")
+#	define STREAMLOD_HOST_HAS_EFFECTS11 1
+#	include "Features/Effects11.h"
+#else
+#	define STREAMLOD_HOST_HAS_EFFECTS11 0
+#endif
+
+#if __has_include("Features/ExponentialHeightFog.h")
+#	define STREAMLOD_HOST_HAS_EXP_HEIGHT_FOG 1
+#	include "Features/ExponentialHeightFog.h"
+#else
+#	define STREAMLOD_HOST_HAS_EXP_HEIGHT_FOG 0
+#endif
+
+#if __has_include("Features/IBL.h")
+#	define STREAMLOD_HOST_HAS_IBL 1
+#	include "Features/IBL.h"
+#else
+#	define STREAMLOD_HOST_HAS_IBL 0
+#endif
+
+#if __has_include("Features/LinearLighting.h")
+#	define STREAMLOD_HOST_HAS_LINEAR_LIGHTING 1
+#	include "Features/LinearLighting.h"
+#else
+#	define STREAMLOD_HOST_HAS_LINEAR_LIGHTING 0
+#endif
+
+#if __has_include("Features/TerrainShadows.h")
+#	define STREAMLOD_HOST_HAS_TERRAIN_SHADOWS 1
+#	include "Features/TerrainShadows.h"
+#else
+#	define STREAMLOD_HOST_HAS_TERRAIN_SHADOWS 0
+#endif
+
+#if __has_include("TruePBR.h")
+#	define STREAMLOD_HOST_HAS_TRUE_PBR 1
+#	include "TruePBR.h"
+#else
+#	define STREAMLOD_HOST_HAS_TRUE_PBR 0
+#endif
 
 #if __has_include("Features/ReverseZ.h")
 #	define STREAMLOD_HOST_HAS_REVERSE_Z_FEATURE 1
@@ -260,9 +307,13 @@ struct PerFrameValidation
 	bool valid = false;
 	bool hasCachedFrameBuffer = false;
 	bool eyeMatch = false;
+	bool orientMatch = false;
+	bool fovMatch = false;
 	bool perspective = false;
 	bool reversed = false;
 	float eyeDist = -1.0f;
+	float fwdDot = 0.0f;
+	float upDot = 0.0f;
 	std::int32_t shadowDepthStencil = -1;
 };
 
@@ -289,8 +340,93 @@ struct alignas(16) FallbackPerFrameCB
 static_assert(sizeof(FallbackPerFrameCB) == 720);
 STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
 
+// Returns true when the current host state is showing a full-screen menu (Main, Loading, Stats)
+// where exterior world LOD / post-deferred overlays should never render.
+[[nodiscard]] inline bool IsFullScreenOrLoadingMenuOpen() noexcept
+{
+	const auto* state = globals::state;
+	if (!state) {
+		return false;
+	}
+	if constexpr (requires { state->IsFullScreenMenuOpen(); }) {
+		if (state->IsFullScreenMenuOpen()) {
+			return true;
+		}
+	}
+	if constexpr (requires { state->isMainMenuOpen; }) {
+		if (state->isMainMenuOpen) {
+			return true;
+		}
+	}
+	if constexpr (requires { state->isLoadingMenuOpen; }) {
+		if (state->isLoadingMenuOpen) {
+			return true;
+		}
+	}
+	if constexpr (requires { state->isStatsMenuOpen; }) {
+		if (state->isStatsMenuOpen) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Copies the host's last-uploaded 720-byte `b12` PerFrame constant buffer snapshot into `outCB`.
+[[nodiscard]] inline bool SnapshotCachedFrameBuffer(FallbackPerFrameCB& outCB) noexcept
+{
+	if constexpr (requires { globals::game::frameBufferCached.data; }) {
+		if constexpr (sizeof(globals::game::frameBufferCached.data) == sizeof(FallbackPerFrameCB)) {
+			std::memcpy(&outCB, &globals::game::frameBufferCached.data, sizeof(FallbackPerFrameCB));
+			return true;
+		}
+	}
+	return false;
+}
+
+// Returns true iff `shadowState->cameraData.projMat` currently holds a Reverse-Z perspective
+// projection, mirroring `ReverseZ::PublishedProjectionIsReversed()` (`ReverseZ::g_projectionReversed`).
+[[nodiscard]] inline bool IsShadowStateProjectionReversed() noexcept
+{
+	auto* shadowState = globals::game::shadowState;
+	if (!shadowState) {
+		return false;
+	}
+	const auto& p = shadowState->GetRuntimeData().cameraData.getEye().projMat;
+	if (!std::isfinite(p.m[2][2]) || !std::isfinite(p.m[3][3]) || std::abs(p.m[3][3]) > 1e-4f) {
+		return false;
+	}
+	const float rowDev = std::abs(std::abs(p.m[2][3]) - 1.0f);
+	const float colDev = std::abs(std::abs(p.m[3][2]) - 1.0f);
+	const bool isRow2 = std::isfinite(p.m[2][3]) && rowDev < 1e-3f;
+	const bool isCol2 = std::isfinite(p.m[3][2]) && colDev < 1e-3f;
+	if (!isRow2 && !isCol2) {
+		return false;
+	}
+	const bool useRow2 = isRow2 && (!isCol2 || rowDev <= colDev);
+	const float persp = useRow2 ? p.m[2][3] : p.m[3][2];
+	return (p.m[2][2] * persp) < 0.0f;
+}
+
+namespace detail
+{
+[[nodiscard]] inline float SafeUnitDot(
+	float ax, float ay, float az,
+	float bx, float by, float bz) noexcept
+{
+	const float la2 = ax * ax + ay * ay + az * az;
+	const float lb2 = bx * bx + by * by + bz * bz;
+	if (!std::isfinite(la2) || !std::isfinite(lb2) || la2 < 1e-8f || lb2 < 1e-8f) {
+		return 0.0f;
+	}
+	const float d = (ax * bx + ay * by + az * bz) / std::sqrt(la2 * lb2);
+	return std::isfinite(d) ? d : 0.0f;
+}
+} // namespace detail
+
 // Validates that `*globals::game::perFrame` (`b12`, mirrored by `globals::game::frameBufferCached`)
-// currently holds a perspective world camera matching `cam` and the expected Reverse-Z polarity.
+// currently holds a perspective world camera matching `cam` (eye, orientation, FOV) and the
+// expected Reverse-Z polarity. Rejects shadow/skylighting ortho cameras, water reflection cubemap
+// faces, sky/first-person cameras, and stale rotated frames.
 [[nodiscard]] inline PerFrameValidation ValidatePerFrameCamera(
 	const RE::NiCamera& cam,
 	bool expectReverseZ) noexcept
@@ -304,6 +440,7 @@ STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
 		out.hasCachedFrameBuffer = true;
 		const auto& fb = globals::game::frameBufferCached;
 		const auto& pos = fb.GetCameraPosAdjust();
+		const auto& view = fb.GetCameraView();
 		const auto& proj = fb.GetCameraProj();
 
 		const float dx = pos.x - cam.world.translate.x;
@@ -313,6 +450,17 @@ STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
 		out.eyeDist = std::isfinite(distSq) ? std::sqrt(distSq) : 1e30f;
 		out.eyeMatch = std::isfinite(out.eyeDist) && out.eyeDist < 64.0f;
 
+		// HLSL row_major CameraView rows 1 and 2 are world-space Up and Forward axes
+		// (matching FidelityFX/Streamline `CameraViewInverse.Transpose()` and `mul(CameraView, posWS)`).
+		const auto& rot = cam.world.rotate;
+		out.fwdDot = detail::SafeUnitDot(
+			view.m[2][0], view.m[2][1], view.m[2][2],
+			rot.entry[0][0], rot.entry[1][0], rot.entry[2][0]);
+		out.upDot = detail::SafeUnitDot(
+			view.m[1][0], view.m[1][1], view.m[1][2],
+			rot.entry[0][1], rot.entry[1][1], rot.entry[2][1]);
+		out.orientMatch = (out.fwdDot > 0.99f) && (out.upDot > 0.99f);
+
 		out.perspective =
 			std::isfinite(proj.m[2][2]) &&
 			std::isfinite(proj.m[3][2]) &&
@@ -320,14 +468,33 @@ STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
 			std::abs(proj.m[3][3]) < 1e-4f &&
 			std::abs(std::abs(proj.m[3][2]) - 1.0f) < 1e-3f;
 		out.reversed = out.perspective && (proj.m[2][2] * proj.m[3][2] < 0.0f);
-		out.valid = out.eyeMatch && out.perspective && (!expectReverseZ || out.reversed);
+
+		// Verify projection X/Y scale matches `cam.viewFrustum` (rejects 1st-person near=5/different-FOV
+		// camera and 90x90 cubemap faces that happen to share eye position).
+		const auto& vf = cam.GetRuntimeData2().viewFrustum;
+		const float frustW = vf.fRight - vf.fLeft;
+		const float frustH = vf.fTop - vf.fBottom;
+		if (!vf.bOrtho && std::isfinite(frustW) && std::isfinite(frustH) && frustW > 1e-4f && frustH > 1e-4f) {
+			const float expP00 = 2.0f / frustW;
+			const float expP11 = 2.0f / frustH;
+			const float gotP00 = std::abs(proj.m[0][0]);
+			const float gotP11 = std::abs(proj.m[1][1]);
+			out.fovMatch =
+				std::isfinite(gotP00) && std::isfinite(gotP11) &&
+				(std::abs(gotP00 - expP00) <= std::max(0.06f, 0.06f * expP00)) &&
+				(std::abs(gotP11 - expP11) <= std::max(0.06f, 0.06f * expP11));
+		} else {
+			out.fovMatch = out.perspective;
+		}
+
+		out.valid = out.eyeMatch && out.orientMatch && out.fovMatch && out.perspective && (!expectReverseZ || out.reversed);
 	}
 
 	return out;
 }
 
 // Checks whether `shadowState->cameraData` & `posAdjust` currently hold `cam` with the expected
-// Reverse-Z polarity (which also reflects whether ReverseZ's `g_projectionReversed` is aligned).
+// orientation and Reverse-Z polarity (which also reflects whether ReverseZ's `g_projectionReversed` is aligned).
 [[nodiscard]] inline bool IsShadowStateCameraReady(
 	const RE::NiCamera& cam,
 	bool expectReverseZ) noexcept
@@ -361,7 +528,20 @@ STATIC_ASSERT_ALIGNAS_16(FallbackPerFrameCB);
 	const bool useRow2 = isRow2 && (!isCol2 || rowDev <= colDev);
 	const float persp = useRow2 ? p.m[2][3] : p.m[3][2];
 	const bool reversed = (p.m[2][2] * persp) < 0.0f;
-	return !expectReverseZ || reversed;
+	if (expectReverseZ && !reversed) {
+		return false;
+	}
+
+	// Row-vector `viewMat` has Forward/Up in columns 2/1; column-vector has them in rows 2/1.
+	const auto& v = vd.viewMat;
+	const auto& rot = cam.world.rotate;
+	const float fwdDot = useRow2
+		? detail::SafeUnitDot(v.m[0][2], v.m[1][2], v.m[2][2], rot.entry[0][0], rot.entry[1][0], rot.entry[2][0])
+		: detail::SafeUnitDot(v.m[2][0], v.m[2][1], v.m[2][2], rot.entry[0][0], rot.entry[1][0], rot.entry[2][0]);
+	const float upDot = useRow2
+		? detail::SafeUnitDot(v.m[0][1], v.m[1][1], v.m[2][1], rot.entry[0][1], rot.entry[1][1], rot.entry[2][1])
+		: detail::SafeUnitDot(v.m[1][0], v.m[1][1], v.m[1][2], rot.entry[0][1], rot.entry[1][1], rot.entry[2][1]);
+	return (fwdDot > 0.99f) && (upDot > 0.99f);
 }
 
 // Publishes `cam` via `graphicsState->SetCameraData(cam, 1)` (ensuring ReverseZ's
@@ -969,31 +1149,47 @@ inline void AppendHostShaderDefines(
 		// Upstream CS treats ENABLE_LL as a compile-time define; Bottled-Shaders defines
 		// `#define ENABLE_LL SharedData::linearLightingSettings.enableLinearLighting`
 		// inside Common/Color.hlsli, so defining it via /D there would clash.
+#if STREAMLOD_HOST_HAS_LINEAR_LIGHTING
 		if (IsHostLinearLightingActive(globals::features::linearLighting)) {
 			defines.push_back({ "ENABLE_LL", "" });
 		}
+#endif
 	}
+#if STREAMLOD_HOST_HAS_EFFECTS11
 	if (globals::features::effects11.loaded) {
 		defines.push_back({ "EFFECTS11", "1" });
 	}
+#endif
+#if STREAMLOD_HOST_HAS_TRUE_PBR
 	if (globals::features::truePBR.loaded) {
 		defines.push_back({ "TRUE_PBR", "1" });
 	}
+#endif
+#if STREAMLOD_HOST_HAS_TERRAIN_SHADOWS
 	if (globals::features::terrainShadows.loaded) {
 		defines.push_back({ "TERRAIN_SHADOWS", "1" });
 	}
+#endif
+#if STREAMLOD_HOST_HAS_CLOUD_SHADOWS
 	if (globals::features::cloudShadows.loaded) {
 		defines.push_back({ "CLOUD_SHADOWS", "1" });
 	}
+#endif
+#if STREAMLOD_HOST_HAS_DYNAMIC_CUBEMAPS
 	if (globals::features::dynamicCubemaps.loaded) {
 		defines.push_back({ "DYNAMIC_CUBEMAPS", "1" });
+#	if STREAMLOD_HOST_HAS_IBL
 		if (globals::features::ibl.loaded) {
 			defines.push_back({ "IBL", "1" });
 		}
+#	endif
 	}
+#endif
+#if STREAMLOD_HOST_HAS_EXP_HEIGHT_FOG
 	if (globals::features::exponentialHeightFog.loaded) {
 		defines.push_back({ "EXP_HEIGHT_FOG", "1" });
 	}
+#endif
 #if STREAMLOD_HOST_HAS_LOD_BLENDING
 	if (globals::features::lodBlending.loaded) {
 		defines.push_back({ "LOD_BLENDING", "1" });
@@ -1395,8 +1591,9 @@ inline bool BindMainDepthOnlyTarget(ID3D11DeviceContext* ctx)
 	return true;
 }
 
-// Binds Skyrim's main HDR color target (`kMAIN`) paired with read-only `kMAIN` depth for
-// post-deferred transparent/additive overlays (`StreamLOD::DistantVfx` & `StreamLOD::DistantLights`).
+// Binds Skyrim's main HDR color target (matching `Deferred::forwardRenderTargets[0]` / `kMAIN`)
+// paired with read-only `kMAIN` depth for post-deferred transparent/additive overlays
+// (`StreamLOD::DistantVfx` & `StreamLOD::DistantLights`).
 inline bool BindMainColorAndReadOnlyDepthTarget(ID3D11DeviceContext* ctx)
 {
 	auto* renderer = globals::game::renderer;
@@ -1404,7 +1601,16 @@ inline bool BindMainColorAndReadOnlyDepthTarget(ID3D11DeviceContext* ctx)
 		return false;
 	}
 	auto& rts = renderer->GetRuntimeData().renderTargets;
-	ID3D11RenderTargetView* mainRTV = rts[RE::RENDER_TARGETS::kMAIN].RTV;
+	RE::RENDER_TARGET colorTarget = RE::RENDER_TARGETS::kMAIN;
+	if constexpr (requires { globals::deferred->forwardRenderTargets; }) {
+		if (globals::deferred) {
+			const auto fwd0 = globals::deferred->forwardRenderTargets[0];
+			if (fwd0 != RE::RENDER_TARGET::kNONE && static_cast<std::size_t>(fwd0) < static_cast<std::size_t>(RE::RENDER_TARGETS::kTOTAL)) {
+				colorTarget = fwd0;
+			}
+		}
+	}
+	ID3D11RenderTargetView* mainRTV = rts[colorTarget].RTV ? rts[colorTarget].RTV : rts[RE::RENDER_TARGETS::kMAIN].RTV;
 	auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 	ID3D11DepthStencilView* mainDSV = mainDepth.readOnlyViews[0] ? mainDepth.readOnlyViews[0] : mainDepth.views[0];
 	if (!mainRTV || !mainDSV) {
@@ -1742,29 +1948,32 @@ private:
 	float maxZ,
 	bool preferOverDisk = false)
 {
+#if STREAMLOD_HOST_HAS_TERRAIN_SHADOWS
 	auto& ts = globals::features::terrainShadows;
 	if constexpr (requires { ts.SetLiveHeightmap(worldspaceEditorId, heightTexR16Unorm, minX, minY, maxX, maxY, minZ, maxZ, preferOverDisk); }) {
 		return ts.SetLiveHeightmap(worldspaceEditorId, heightTexR16Unorm, minX, minY, maxX, maxY, minZ, maxZ, preferOverDisk);
-	} else {
-		(void)worldspaceEditorId;
-		(void)heightTexR16Unorm;
-		(void)minX;
-		(void)minY;
-		(void)maxX;
-		(void)maxY;
-		(void)minZ;
-		(void)maxZ;
-		(void)preferOverDisk;
-		return false;
 	}
+#endif
+	(void)worldspaceEditorId;
+	(void)heightTexR16Unorm;
+	(void)minX;
+	(void)minY;
+	(void)maxX;
+	(void)maxY;
+	(void)minZ;
+	(void)maxZ;
+	(void)preferOverDisk;
+	return false;
 }
 
 inline void ClearTerrainShadowsLiveHeightmap()
 {
+#if STREAMLOD_HOST_HAS_TERRAIN_SHADOWS
 	auto& ts = globals::features::terrainShadows;
 	if constexpr (requires { ts.ClearLiveHeightmap(); }) {
 		ts.ClearLiveHeightmap();
 	}
+#endif
 }
 
 // Returns current Skyrim in-game calendar month [0..11] (Morning Star = 0 .. Evening Star = 11),

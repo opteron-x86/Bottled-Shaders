@@ -1866,8 +1866,17 @@ void StreamLOD::DrawWorldAndEffectsTab()
 			bundleSnap = worldData_;
 		}
 		if (bundleSnap) {
+			static constexpr const char* kMonthNames[12] = {
+				"Morning Star", "Sun's Dawn", "First Seed", "Rain's Hand",
+				"Second Seed", "Mid Year", "Sun's Height", "Last Seed",
+				"Hearthfire", "Frostfall", "Sun's Dusk", "Evening Star"
+			};
+			const int curMonth = streamlod::host::QuerySkyrimCalendarMonth();
+			const streamlod::Season autoSeason = cachedSeasonConfig_.ResolveAutoSeason(curMonth);
+			const char* monthLabel = (curMonth >= 0 && curMonth < 12) ? kMonthNames[curMonth] : "Unknown";
+
 			if (bundleSnap->seasonRulesLoaded > 0u) {
-				ImGui::TextDisabled("Active: %s | %u swaps from %u file(s) (%zu terrain, %zu objects, %zu trees)%s",
+				ImGui::TextDisabled("Active LOD: %s | %u swaps from %u file(s) (%zu terrain, %zu objects, %zu trees)%s",
 					std::string(streamlod::SeasonDisplayName(activeSeason_)).c_str(),
 					bundleSnap->seasonRulesLoaded,
 					bundleSnap->seasonRuleFiles,
@@ -1879,7 +1888,13 @@ void StreamLOD::DrawWorldAndEffectsTab()
 				ImGui::TextDisabled("No seasonal swap INIs found in Data\\Seasons\\ (launch once with Seasons of Skyrim SKSE to generate MainFormSwap_WIN.ini).");
 			}
 			if (settings.SeasonOverride != 0u) {
-				ImGui::TextWrapped("Manual selection overrides Dynamic LOD only. Active cells follow Seasons of Skyrim (change in-game month + enter/exit an interior, or set Season Type in po3_SeasonsOfSkyrim.ini).");
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
+				ImGui::TextWrapped(
+					"Manual override affects Dynamic LOD only. Active cells follow Skyrim's live season (%s, month: %s). "
+					"Switch Season Selection to Auto to match active cells, or change the in-game month / po3_SeasonsOfSkyrim.ini Season Type and re-enter the exterior.",
+					std::string(streamlod::SeasonDisplayName(autoSeason)).c_str(),
+					monthLabel);
+				ImGui::PopStyleColor();
 			} else if (bundleSnap->seasonConfigFound) {
 				const char* modeDesc = "Calendar";
 				switch (bundleSnap->seasonConfigType) {
@@ -1890,7 +1905,11 @@ void StreamLOD::DrawWorldAndEffectsTab()
 					case 4: modeDesc = "Permanent Autumn"; break;
 					default: modeDesc = "Calendar"; break;
 				}
-				ImGui::TextDisabled("po3_SeasonsOfSkyrim.ini: Season Type = %d (%s)", bundleSnap->seasonConfigType, modeDesc);
+				ImGui::TextDisabled("Skyrim Calendar: %s -> %s | po3_SeasonsOfSkyrim.ini: Season Type = %d (%s)",
+					monthLabel,
+					std::string(streamlod::SeasonDisplayName(autoSeason)).c_str(),
+					bundleSnap->seasonConfigType,
+					modeDesc);
 			}
 		}
 	}
@@ -2531,6 +2550,9 @@ void StreamLOD::SetupResources()
 	prepassPerFrameCB_ = std::make_unique<ConstantBuffer>(
 		ConstantBufferDesc<streamlod::host::FallbackPerFrameCB>(),
 		"StreamLOD::PrepassPerFrameCB");
+	postDeferredPerFrameCB_ = std::make_unique<ConstantBuffer>(
+		ConstantBufferDesc<streamlod::host::FallbackPerFrameCB>(),
+		"StreamLOD::PostDeferredPerFrameCB");
 
 	treeCullPipeline_.SetupResources();
 	testCullPipeline_.SetupResources();
@@ -2565,6 +2587,8 @@ void StreamLOD::Reset()
 	prepassCullValid_ = false;
 	prepassStaticCullValid_ = false;
 	prepassHasStatics_ = false;
+	postDeferredValidFrame_ = UINT32_MAX;
+	postDeferredPerFrameValid_ = false;
 
 	const bool prepassEnabled = (GetEffectiveDepthPrepassMode() > 0u);
 	if (prepassEnabled && !prepassToggleWasEnabled_) {
@@ -3014,10 +3038,12 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 	}
 
 	const streamlod::Season desiredSeason = ComputeDesiredSeason();
-	if (currentWs == activeWorldspaceId_ &&
-		desiredSeason != activeSeason_ &&
-		settings.EnableSeasonsOfSkyrim) {
-		if (bundleSnap && bundleSnap->seasonCatalog && bundleSnap->seasonCatalog->RuleCount() > 0u) {
+	if (currentWs == activeWorldspaceId_ && desiredSeason != activeSeason_) {
+		const bool hasSeasonEffect =
+			bundleSnap && bundleSnap->seasonCatalog &&
+			(bundleSnap->seasonCatalog->RuleCount() > 0u ||
+				bundleSnap->seasonCatalog->HasSnowOverSkyrimPlugin());
+		if (hasSeasonEffect) {
 			worldspaceDirty_ = true;
 		} else {
 			activeSeason_ = desiredSeason;
@@ -3107,7 +3133,8 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 				BuildTerrainConfig(),
 				settings.EnableChildWorldspaceParentLOD,
 				settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog : nullptr,
-				activeSeason_);
+				activeSeason_,
+				activeLandWorldspaceEdid_);
 		}
 		if (staticConfigDirty_) {
 			staticConfigDirty_ = false;
@@ -3128,7 +3155,7 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 				}
 				bosEval = bundle->bosCatalog->BuildWorldspaceEvaluator(
 					activeWorldspaceId_,
-					activeWorldspaceName_,
+					activeLandWorldspaceEdid_,
 					resolvedBosEditorIds_,
 					bundle->index.models);
 			}
@@ -3144,7 +3171,8 @@ void StreamLOD::PollWorldDataAndActivateWorldspace(ID3D11Device* device, ID3D11D
 				settings.EnableRulesEngine ? bundle->ruleCatalog : nullptr,
 				wsPtr,
 				settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog.get() : nullptr,
-				activeSeason_);
+				activeSeason_,
+				activeLandWorldspaceEdid_);
 		}
 		return;
 	}
@@ -3435,7 +3463,8 @@ void StreamLOD::ActivateWorldspace(
 			BuildTerrainConfig(),
 			settings.EnableChildWorldspaceParentLOD,
 			settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog : nullptr,
-			activeSeason_);
+			activeSeason_,
+			activeLandWorldspaceEdid_);
 	}
 
 	// 3. Milestone 3/5A/6 — Async GPU-Instanced Static Object LOD streaming (+ animated windmills/waterwheels, doors, rules, parent compositing & Seasons)
@@ -3453,7 +3482,8 @@ void StreamLOD::ActivateWorldspace(
 		activeRules,
 		ws,
 		settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog.get() : nullptr,
-		activeSeason_);
+		activeSeason_,
+		activeLandWorldspaceEdid_);
 
 	// Collect M7 building/structure XY footprints from genuine architecture/fort/bridge/wall statics
 	// so GPU procedural grass never pokes through buildings without carving dead zones around boulders!
@@ -3500,7 +3530,17 @@ void StreamLOD::ActivateWorldspace(
 	(void)distantLightManager_.BeginWorldspace(device, bundle->index, worldspaceId, ws);
 
 	// 5. Milestone 5B — Distant VFX Streaming (Waterfalls, Rapids, Campfires, Smoke Plumes, parent-composited)
-	(void)distantVfxManager_.BeginWorldspace(device, bundle->vfs, bundle->index, worldspaceId, activeRules, ws);
+	(void)distantVfxManager_.BeginWorldspace(
+		device,
+		bundle->vfs,
+		bundle->index,
+		worldspaceId,
+		activeRules,
+		ws,
+		bosEval.Empty() ? nullptr : &bosEval,
+		settings.EnableSeasonsOfSkyrim ? bundle->seasonCatalog.get() : nullptr,
+		activeSeason_,
+		activeLandWorldspaceEdid_);
 
 	logger::info(
 		"[StreamLOD] Activated worldspace '{}' (0x{:08X}, parentComp={}, landWs='{}', season={}): "
@@ -4270,14 +4310,15 @@ void StreamLOD::RenderDepthPrepass(bool a1, bool a2)
 	const bool inReflection = streamlod::host::IsInReflectionPass();
 	const bool isInterior = Util::IsInterior();
 	const bool isMapMenu = globals::state && globals::state->isMapMenuOpen;
+	const bool isFullScreenMenu = streamlod::host::IsFullScreenOrLoadingMenuOpen();
 	const bool tbInMainDepth = streamlod::host::IsTerrainBlendingInMainDepthPass();
 
-	if (!shaderCacheEnabled || !globals::state || inReflection || isInterior || isMapMenu || !tbInMainDepth) {
+	if (!shaderCacheEnabled || !globals::state || inReflection || isInterior || isMapMenu || isFullScreenMenu || !tbInMainDepth) {
 		if (!prepassGuardSkipLogged_ && activeWorldspaceId_ != streamlod::kInvalidFormId) {
 			prepassGuardSkipLogged_ = true;
 			logger::info(
 				"[StreamLOD] DepthPrepass guard skip: a1={}, a2={}, shaderCache={}, inRefl={}, activeRefl={}, "
-				"tbRenderDepth={}, interior={}, mapMenu={}, frame={}, attemptedFrame={}",
+				"tbRenderDepth={}, interior={}, mapMenu={}, fullScreenMenu={}, frame={}, attemptedFrame={}",
 				a1,
 				a2,
 				shaderCacheEnabled,
@@ -4286,6 +4327,7 @@ void StreamLOD::RenderDepthPrepass(bool a1, bool a2)
 				streamlod::host::GetTerrainBlendingRenderDepthState(),
 				isInterior,
 				isMapMenu,
+				isFullScreenMenu,
 				globals::state ? globals::state->frameCount : 0u,
 				prepassAttemptedFrame_);
 		}
@@ -4459,6 +4501,9 @@ void StreamLOD::RenderWorldMapPass(
 
 void StreamLOD::RenderDeferred()
 {
+	postDeferredValidFrame_ = UINT32_MAX;
+	postDeferredPerFrameValid_ = false;
+
 	if (!loaded || !resourcesReady_ || !settings.Enabled) {
 		return;
 	}
@@ -4476,13 +4521,19 @@ void StreamLOD::RenderDeferred()
 	const bool reverseZ = streamlod::host::IsReverseZActive();
 	lastReverseZ_ = reverseZ;
 
-	// M6 3D World Map rendering (runs even when opened from an interior if worldspace atlas is active!)
+	// M6 3D World Map rendering (runs even when opened from an interior if worldspace atlas is active!).
+	// Checked BEFORE IsFullScreenOrLoadingMenuOpen() because upstream CS's IsFullScreenMenuOpen()
+	// includes `isMapMenuOpen`, whereas 3D perspective World Map LOD is gated explicitly below.
 	if (globals::state->isMapMenuOpen) {
 		if (!settings.EnableTestScene && settings.EnableWorldMapLOD && settings.EnableTerrainLOD &&
 			streamlod::host::IsWorldMapPerspectiveActive(cam)) {
 			PollWorldDataAndActivateWorldspace(device, ctx);
 			RenderWorldMapPass(device, ctx, cam, reverseZ);
 		}
+		return;
+	}
+
+	if (streamlod::host::IsFullScreenOrLoadingMenuOpen()) {
 		return;
 	}
 
@@ -4496,8 +4547,75 @@ void StreamLOD::RenderDeferred()
 	           settings.EnableTerrainLOD || settings.EnableStaticObjectLOD ||
 	           settings.EnableDistantLights || settings.EnableDistantVfx ||
 	           settings.EnableDistantGrassLOD) {
+		const auto pfCheck = streamlod::host::ValidatePerFrameCamera(*cam, reverseZ);
+		const bool livePerFramePtrValid = (globals::game::perFrame.get() && *globals::game::perFrame.get());
+		const bool shadowCamReady = streamlod::host::IsShadowStateCameraReady(*cam, reverseZ);
+
+		ID3D11Buffer* deferredPerFrameOverride = nullptr;
+		if (!pfCheck.valid || !livePerFramePtrValid) {
+			if (!prepassPerFrameCB_) {
+				return;
+			}
+			streamlod::host::FallbackPerFrameCB fallbackCB{};
+			if (!streamlod::host::BuildFallbackPerFrameBuffer(cam, reverseZ, fallbackCB)) {
+				if (!deferredFallbackLogged_) {
+					deferredFallbackLogged_ = true;
+					logger::warn(
+						"[StreamLOD] RenderDeferred skipped (non-world b12 & fallback build failed): "
+						"pfCached={}, eyeDist={:.2f}, orient={} (fwd={:.3f}, up={:.3f}), fov={}, persp={}, rev={}, "
+						"shadowCamReady={}, shadowDS={}, reverseZ={}",
+						pfCheck.hasCachedFrameBuffer,
+						pfCheck.eyeDist,
+						pfCheck.orientMatch,
+						pfCheck.fwdDot,
+						pfCheck.upDot,
+						pfCheck.fovMatch,
+						pfCheck.perspective,
+						pfCheck.reversed,
+						shadowCamReady,
+						pfCheck.shadowDepthStencil,
+						reverseZ);
+				}
+				return;
+			}
+			prepassPerFrameCB_->Update(fallbackCB);
+			deferredPerFrameOverride = prepassPerFrameCB_->CB();
+			if (postDeferredPerFrameCB_) {
+				postDeferredPerFrameCB_->Update(fallbackCB);
+				postDeferredPerFrameValid_ = true;
+			}
+			if (!deferredFallbackLogged_) {
+				deferredFallbackLogged_ = true;
+				logger::info(
+					"[StreamLOD] RenderDeferred used verified WorldRootCamera fallback b12: "
+					"eyeDist={:.2f}, orient={} (fwd={:.3f}, up={:.3f}), fov={}, persp={}, rev={}, shadowCamReady={}, reverseZ={}",
+					pfCheck.eyeDist,
+					pfCheck.orientMatch,
+					pfCheck.fwdDot,
+					pfCheck.upDot,
+					pfCheck.fovMatch,
+					pfCheck.perspective,
+					pfCheck.reversed,
+					shadowCamReady,
+					reverseZ);
+			}
+		} else {
+			if (postDeferredPerFrameCB_) {
+				streamlod::host::FallbackPerFrameCB snapshotCB{};
+				if (streamlod::host::SnapshotCachedFrameBuffer(snapshotCB)) {
+					postDeferredPerFrameCB_->Update(snapshotCB);
+					postDeferredPerFrameValid_ = true;
+				}
+			}
+			if (!shadowCamReady && globals::game::graphicsState) {
+				// Keep shadowState and ReverseZ::g_projectionReversed synced to WorldRootCamera
+				// before binding depth-stencil states so auto-flip matches kMAIN depth.
+				globals::game::graphicsState->SetCameraData(cam, 1);
+			}
+		}
+
 		PollWorldDataAndActivateWorldspace(device, ctx);
-		RenderWorldPass(device, ctx, cam, TreePassKind::DeferredColor, reverseZ);
+		RenderWorldPass(device, ctx, cam, TreePassKind::DeferredColor, reverseZ, deferredPerFrameOverride);
 	}
 }
 
@@ -4509,17 +4627,27 @@ void StreamLOD::RenderPostDeferred()
 	if (!settings.EnableDistantVfx && !settings.EnableDistantLights) {
 		return;
 	}
-	if (!globals::shaderCache->IsEnabled() || !globals::state->inWorld || Util::IsInterior() || globals::state->isMapMenuOpen) {
+	if (!globals::shaderCache->IsEnabled() || !globals::state->inWorld ||
+	    Util::IsInterior() || globals::state->isMapMenuOpen ||
+	    streamlod::host::IsFullScreenOrLoadingMenuOpen()) {
+		postDeferredValidFrame_ = UINT32_MAX;
+		postDeferredPerFrameValid_ = false;
 		return;
 	}
 	const uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
 	if (postDeferredValidFrame_ != currentFrame) {
 		return;
 	}
+	// Consume single-shot snapshot immediately so repeated invocations or paused-frame
+	// retries can never double-draw stale post-deferred overlays.
+	postDeferredValidFrame_ = UINT32_MAX;
+	const bool hasSnapshotPerFrame = postDeferredPerFrameValid_ && (postDeferredPerFrameCB_ != nullptr);
+	postDeferredPerFrameValid_ = false;
 
 	auto* device = globals::d3d::device;
 	auto* ctx = globals::d3d::context;
-	if (!device || !ctx || !renderParamsCB_ || !cellFadeCB_) {
+	auto* cam = RE::Main::WorldRootCamera();
+	if (!device || !ctx || !cam || !renderParamsCB_ || !cellFadeCB_) {
 		return;
 	}
 
@@ -4538,61 +4666,160 @@ void StreamLOD::RenderPostDeferred()
 		return;
 	}
 
-	// Full D3D11 pipeline state guard (RTV/DSV/OM/RS/VP/IA/VS/PS/CB/SRV/Sampler) so Skyrim's
-	// post-world Sky/Water/Bloom/Upscaling passes see zero leaked bindings from DistantVfx/DistantLights.
-	streamlod::host::ScopedD3D11StateGuard stateGuard(ctx);
+	// By the time Main_RenderWorld returns, later passes (water reflections/cubemaps,
+	// displacement, shadow/skylighting, first-person, or paused Console/Menu paths) can leave
+	// a non-world camera in `*globals::game::perFrame` (`b12`) or turn off Reverse-Z projection
+	// reversal. Validate live `b12` against `WorldRootCamera` (eye + orientation + FOV + Reverse-Z)
+	// and prefer the verified `WorldRootCamera` snapshot captured during RenderDeferred().
+	const auto pfCheck = streamlod::host::ValidatePerFrameCamera(*cam, postDeferredReverseZ_);
+	const bool livePerFramePtrValid = (globals::game::perFrame.get() && *globals::game::perFrame.get());
+	const bool liveValid = pfCheck.valid && livePerFramePtrValid;
 
-	if (streamlod::host::BindMainColorAndReadOnlyDepthTarget(ctx)) {
-		const auto [screenW, screenH] = globals::game::renderer->GetScreenSize();
-		const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
-		D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
-		ctx->RSSetViewports(1, &vp);
-
-		if (wantVfx) {
-			(void)distantVfxManager_.Tick(device, ctx, postDeferredTimer_, 4u);
-			if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantVfx");
-			streamlod::adapter::DistantVfxRenderInput vi{};
-			vi.renderParamsCB = renderParamsCB_->CB();
-			vi.cellFadeCB = cellFadeCB_->CB();
-			vi.activeCells = postDeferredCullGrid_;
-			vi.frustum = postDeferredFrustum_;
-			vi.enableFrustumCull = settings.EnableFrustumCulling;
-			vi.enableActiveCellCull = settings.EnableActiveCellCulling;
-			vi.reverseZ = postDeferredReverseZ_;
-			vi.maxDistance = std::min(settings.DistantVfxMaxDistance, settings.MaxRenderDistance);
-			vi.minDistance = 2048.0f; // WaterSurface river rapids enforce >= 8192u + per-pixel cell cutout in DistantVfx.hlsl
-			vi.globalAlphaScale = settings.DistantVfxAlpha;
-			(void)distantVfxManager_.Render(ctx, vi);
-			if (globals::profiler) globals::profiler->EndPass();
-			const uint32_t vDraws = distantVfxManager_.GetStats().lastSubmittedDraws;
-			lastVfxDraws_ = vDraws;
-			lastFrameDrawCalls_ += vDraws;
-		} else if (globals::profiler) {
-			globals::profiler->MarkPassSkipped("StreamLOD::DistantVfx");
+	ID3D11Buffer* postPerFrameOverride = nullptr;
+	if (hasSnapshotPerFrame) {
+		postPerFrameOverride = postDeferredPerFrameCB_->CB();
+		if (!liveValid && !postDeferredFallbackLogged_) {
+			postDeferredFallbackLogged_ = true;
+			logger::info(
+				"[StreamLOD] RenderPostDeferred overrode non-world live b12 with verified Deferred snapshot (frame {}): "
+				"eyeDist={:.2f}, orient={} (fwd={:.3f}, up={:.3f}), fov={}, persp={}, rev={}, shadowProjRev={}, reverseZ={}",
+				currentFrame,
+				pfCheck.eyeDist,
+				pfCheck.orientMatch,
+				pfCheck.fwdDot,
+				pfCheck.upDot,
+				pfCheck.fovMatch,
+				pfCheck.perspective,
+				pfCheck.reversed,
+				streamlod::host::IsShadowStateProjectionReversed(),
+				postDeferredReverseZ_);
 		}
-
-		if (wantLights) {
-			if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantLights");
-			streamlod::adapter::DistantLightRenderInput li{};
-			li.renderParamsCB = renderParamsCB_->CB();
-			li.cellFadeCB = cellFadeCB_->CB();
-			li.activeCells = postDeferredCullGrid_;
-			li.enableActiveCellCull = settings.EnableActiveCellCulling;
-			li.reverseZ = postDeferredReverseZ_;
-			li.maxDistance = std::min(settings.DistantLightsMaxDistance, settings.MaxRenderDistance);
-			li.minDistance = 3072.0f;
-			li.nightFactor = streamlod::host::ComputeSkyrimNightFactor();
-			li.intensityScale = settings.DistantLightsIntensity;
-			li.sizeScale = settings.DistantLightsSize;
-			const bool drewLights = distantLightManager_.Render(ctx, li);
-			if (globals::profiler) globals::profiler->EndPass();
-			if (drewLights) {
-				lastLightDraws_ = 1u;
-				lastFrameDrawCalls_ += 1u;
+	} else if (!liveValid) {
+		if (!postDeferredPerFrameCB_) {
+			return;
+		}
+		streamlod::host::FallbackPerFrameCB fallbackCB{};
+		if (!streamlod::host::BuildFallbackPerFrameBuffer(cam, postDeferredReverseZ_, fallbackCB)) {
+			if (!postDeferredFallbackLogged_) {
+				postDeferredFallbackLogged_ = true;
+				logger::warn(
+					"[StreamLOD] RenderPostDeferred skipped (non-world b12 & fallback build failed, frame {}): "
+					"eyeDist={:.2f}, orient={} (fwd={:.3f}, up={:.3f}), fov={}, persp={}, rev={}, shadowProjRev={}, reverseZ={}",
+					currentFrame,
+					pfCheck.eyeDist,
+					pfCheck.orientMatch,
+					pfCheck.fwdDot,
+					pfCheck.upDot,
+					pfCheck.fovMatch,
+					pfCheck.perspective,
+					pfCheck.reversed,
+					streamlod::host::IsShadowStateProjectionReversed(),
+					postDeferredReverseZ_);
 			}
-		} else if (globals::profiler) {
-			globals::profiler->MarkPassSkipped("StreamLOD::DistantLights");
+			return;
 		}
+		postDeferredPerFrameCB_->Update(fallbackCB);
+		postPerFrameOverride = postDeferredPerFrameCB_->CB();
+		if (!postDeferredFallbackLogged_) {
+			postDeferredFallbackLogged_ = true;
+			logger::info(
+				"[StreamLOD] RenderPostDeferred rebuilt fallback b12 (frame {}): "
+				"eyeDist={:.2f}, orient={} (fwd={:.3f}, up={:.3f}), fov={}, persp={}, rev={}, reverseZ={}",
+				currentFrame,
+				pfCheck.eyeDist,
+				pfCheck.orientMatch,
+				pfCheck.fwdDot,
+				pfCheck.upDot,
+				pfCheck.fovMatch,
+				pfCheck.perspective,
+				pfCheck.reversed,
+				postDeferredReverseZ_);
+		}
+	}
+
+	// Compute manual Reverse-Z depth-stencil override AFTER any fallback SetCameraData call:
+	// if ReverseZ's `g_projectionReversed` is currently false because a non-world pass ran
+	// after RenderDeferred(), ReverseZ will not auto-flip `LESS_EQUAL -> GREATER_EQUAL`, so
+	// DistantVfx & DistantLights bind `GREATER_EQUAL` directly against kMAIN depth.
+	const bool forceManualReverseDS = postDeferredReverseZ_ &&
+		(!streamlod::host::HostAutoFlipsDepthStencilState() || !streamlod::host::IsShadowStateProjectionReversed());
+
+	{
+		// Full D3D11 pipeline state guard (RTV/DSV/OM/RS/VP/IA/VS/PS/CB/SRV/Sampler) so Skyrim's
+		// post-world Sky/Water/Bloom/Upscaling passes see zero leaked bindings from DistantVfx/DistantLights.
+		streamlod::host::ScopedD3D11StateGuard stateGuard(ctx);
+
+		if (streamlod::host::BindMainColorAndReadOnlyDepthTarget(ctx)) {
+			// Re-upload primary-view RenderParamsCB & CellFadeCB in case RenderReflections()
+			// overwrote them between RenderDeferred() and RenderPostDeferred().
+			renderParamsCB_->Update(postDeferredRenderParams_);
+			cellFadeCB_->Update(postDeferredCellFade_);
+
+			const auto [screenW, screenH] = globals::game::renderer->GetScreenSize();
+			const float2 renderSize = Util::ConvertToDynamic({ static_cast<float>(screenW), static_cast<float>(screenH) });
+			D3D11_VIEWPORT vp{ 0.0f, 0.0f, std::max(1.0f, renderSize.x), std::max(1.0f, renderSize.y), 0.0f, 1.0f };
+			ctx->RSSetViewports(1, &vp);
+
+			if (wantVfx) {
+				(void)distantVfxManager_.Tick(device, ctx, postDeferredTimer_, 4u);
+				if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantVfx");
+				streamlod::adapter::DistantVfxRenderInput vi{};
+				vi.renderParamsCB = renderParamsCB_->CB();
+				vi.cellFadeCB = cellFadeCB_->CB();
+				vi.perFrameCBOverride = postPerFrameOverride;
+				vi.activeCells = postDeferredCullGrid_;
+				vi.frustum = postDeferredFrustum_;
+				vi.enableFrustumCull = settings.EnableFrustumCulling;
+				vi.enableActiveCellCull = settings.EnableActiveCellCulling;
+				vi.reverseZ = postDeferredReverseZ_;
+				vi.forceManualReverseDS = forceManualReverseDS;
+				vi.maxDistance = std::min(settings.DistantVfxMaxDistance, settings.MaxRenderDistance);
+				vi.minDistance = 2048.0f; // WaterSurface river rapids enforce >= 8192u + per-pixel cell cutout in DistantVfx.hlsl
+				vi.globalAlphaScale = settings.DistantVfxAlpha;
+				(void)distantVfxManager_.Render(ctx, vi);
+				if (globals::profiler) globals::profiler->EndPass();
+				const uint32_t vDraws = distantVfxManager_.GetStats().lastSubmittedDraws;
+				lastVfxDraws_ = vDraws;
+				lastFrameDrawCalls_ += vDraws;
+			} else if (globals::profiler) {
+				globals::profiler->MarkPassSkipped("StreamLOD::DistantVfx");
+			}
+
+			if (wantLights) {
+				if (globals::profiler) globals::profiler->BeginPass("StreamLOD::DistantLights");
+				streamlod::adapter::DistantLightRenderInput li{};
+				li.renderParamsCB = renderParamsCB_->CB();
+				li.cellFadeCB = cellFadeCB_->CB();
+				li.perFrameCBOverride = postPerFrameOverride;
+				li.activeCells = postDeferredCullGrid_;
+				li.enableActiveCellCull = settings.EnableActiveCellCulling;
+				li.reverseZ = postDeferredReverseZ_;
+				li.forceManualReverseDS = forceManualReverseDS;
+				li.maxDistance = std::min(settings.DistantLightsMaxDistance, settings.MaxRenderDistance);
+				li.minDistance = 3072.0f;
+				li.nightFactor = streamlod::host::ComputeSkyrimNightFactor();
+				li.intensityScale = settings.DistantLightsIntensity;
+				li.sizeScale = settings.DistantLightsSize;
+				const bool drewLights = distantLightManager_.Render(ctx, li);
+				if (globals::profiler) globals::profiler->EndPass();
+				if (drewLights) {
+					lastLightDraws_ = 1u;
+					lastFrameDrawCalls_ += 1u;
+				}
+			} else if (globals::profiler) {
+				globals::profiler->MarkPassSkipped("StreamLOD::DistantLights");
+			}
+		}
+	}
+
+	if (globals::game::stateUpdateFlags) {
+		globals::game::stateUpdateFlags->set(
+			RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET,
+			RE::BSGraphics::ShaderFlags::DIRTY_ALPHA_BLEND,
+			RE::BSGraphics::ShaderFlags::DIRTY_DEPTH_MODE,
+			RE::BSGraphics::ShaderFlags::DIRTY_RASTER_CULL_MODE,
+			RE::BSGraphics::ShaderFlags::DIRTY_VERTEX_DESC,
+			RE::BSGraphics::ShaderFlags::DIRTY_PRIMITIVE_TOPO);
 	}
 }
 
@@ -4601,7 +4828,8 @@ void StreamLOD::RenderReflections(RE::NiCamera* reflectionCamera)
 	if (!loaded || !resourcesReady_ || !settings.Enabled || !settings.EnableReflectionsPass) {
 		return;
 	}
-	if (!globals::shaderCache->IsEnabled() || Util::IsInterior() || globals::state->isMapMenuOpen) {
+	if (!globals::shaderCache->IsEnabled() || Util::IsInterior() || globals::state->isMapMenuOpen ||
+	    streamlod::host::IsFullScreenOrLoadingMenuOpen()) {
 		return;
 	}
 
@@ -5184,6 +5412,8 @@ void StreamLOD::RenderWorldPass(
 			postDeferredFrustum_ = frustum;
 			postDeferredTimer_ = passTimer;
 			postDeferredReverseZ_ = reverseZ;
+			postDeferredRenderParams_ = rcb;
+			postDeferredCellFade_ = fadeCB;
 		}
 
 		bool targetsBound = anythingToDraw && (activePerFrame != nullptr);
@@ -5209,7 +5439,9 @@ void StreamLOD::RenderWorldPass(
 		if (targetsBound) {
 			drewSuccessfully = true;
 			const float blendFactor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-			const bool manualReverseDS = reverseZ && !streamlod::host::HostAutoFlipsDepthStencilState();
+			const bool manualReverseDS = reverseZ &&
+				(!streamlod::host::HostAutoFlipsDepthStencilState() ||
+				 (isPrimaryView && !streamlod::host::IsShadowStateProjectionReversed()));
 			ctx->OMSetBlendState(blendStateOpaque_.get(), blendFactor, 0xFFFFFFFFu);
 			ctx->OMSetDepthStencilState(manualReverseDS ? dsStateReverseZ_.get() : dsStateStandardZ_.get(), 0u);
 			ctx->IASetInputLayout(nullptr);
